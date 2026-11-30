@@ -1,0 +1,61 @@
+name: copilot-plugin-compat
+
+# 已发布插件兼容检查：用候选 head 构建宿主，加载从已发布树
+# （3a087bbed8850ec5a6a4b7c67c8eed72fc36e21f / v1-lts-0.2.10）源码构建的
+# cpa-provider-copilot 0.1.4 动态库，验证插件 ABI 未被宿主演进破坏。
+# 只读 job：不发布任何制品。动态加载仅在 Linux/CGO、非 race 模式执行。
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/copilot-plugin-compat.yml'
+      - 'internal/pluginhost/**'
+      - 'sdk/pluginabi/**'
+      - 'sdk/pluginapi/**'
+      - 'sdk/cliproxy/usage/**'
+      - 'sdk/auth/**'
+      - 'examples/plugin/copilot/**'
+      - 'test/copilot_plugin_compat_test.go'
+
+permissions:
+  contents: read
+
+jobs:
+  copilot-plugin-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout candidate head
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Checkout released Copilot plugin source
+        uses: actions/checkout@v4
+        with:
+          repository: BlueSkyXN/CPA-Core-LTS
+          ref: 3a087bbed8850ec5a6a4b7c67c8eed72fc36e21f
+          path: compat-source
+          persist-credentials: false
+      - name: Build Copilot 0.1.4 dynamic library from released source
+        working-directory: compat-source
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/copilot-compat"
+          go build -buildmode=c-shared \
+            -o "$RUNNER_TEMP/copilot-compat/copilot-v0.1.4.so" \
+            ./examples/plugin/copilot/go
+          test -s "$RUNNER_TEMP/copilot-compat/copilot-v0.1.4.so"
+      - name: Run released-plugin compatibility test
+        env:
+          CGO_ENABLED: '1'
+          CPA_COPILOT_COMPAT_LIBRARY: ${{ runner.temp }}/copilot-compat/copilot-v0.1.4.so
+        run: |
+          set -euo pipefail
+          test -s "$CPA_COPILOT_COMPAT_LIBRARY"
+          go test -count=1 -timeout=15m -v ./test -run '^TestCopilotPluginCompat$'
