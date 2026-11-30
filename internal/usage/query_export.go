@@ -84,7 +84,7 @@ func (s *RequestStatistics) exportIndex(ctx context.Context, q QueryRequest, key
 	defer func() { c.mu.Lock(); c.active--; c.mu.Unlock() }()
 
 	s.mu.RLock()
-	capacity := min(s.totalRequests, int64(exportIndexRows))
+	capacity := min(s.totalRequests-int64(s.retention.evicted), int64(exportIndexRows))
 	s.mu.RUnlock()
 	refs := make([]exportRef, 0, int(capacity))
 	err := s.walkQueryRows(ctx, &q, func(api, model string, bucket *modelStats, offset int, d RequestDetail) error {
@@ -157,14 +157,14 @@ func (s *RequestStatistics) QueryExport(ctx context.Context, q QueryRequest) (*Q
 	}
 	q.Limit = limit
 	s.mu.RLock()
-	boundary := queryBound{s.queryGeneration, s.querySequence}
+	boundary := s.queryBoundLocked()
 	s.mu.RUnlock()
 	if q.Bound != "" {
 		var supplied queryBound
 		if err := queryDecode(q.Bound, &supplied); err != nil {
 			return nil, err
 		}
-		if supplied.Generation != boundary.Generation || supplied.Sequence > boundary.Sequence {
+		if supplied.Generation != boundary.Generation || supplied.Evicted != boundary.Evicted || supplied.Sequence > boundary.Sequence {
 			return nil, ErrQueryExpired
 		}
 		boundary = supplied
@@ -220,6 +220,10 @@ func (s *RequestStatistics) QueryExport(ctx context.Context, q QueryRequest) (*Q
 	}
 	result := &QueryExportPage{Version: QueryVersion, Bound: q.Bound, Total: total, Items: make([]QueryItem, min(len(refs), limit))}
 	s.mu.RLock()
+	if boundary.Evicted != s.retention.evicted {
+		s.mu.RUnlock()
+		return nil, ErrQueryExpired
+	}
 	for i := range result.Items {
 		ref := refs[i]
 		result.Items[i] = QueryItem{ID: strconv.FormatUint(ref.sequence, 10), API: ref.api, Model: ref.model, Detail: ref.bucket.Details[ref.offset]}

@@ -15,9 +15,10 @@ import (
 )
 
 type usageExportPayload struct {
-	Version    int                      `json:"version"`
-	ExportedAt time.Time                `json:"exported_at"`
-	Usage      usage.StatisticsSnapshot `json:"usage"`
+	EvictedDetails uint64                   `json:"evicted_details,omitempty"`
+	Version        int                      `json:"version"`
+	ExportedAt     time.Time                `json:"exported_at"`
+	Usage          usage.StatisticsSnapshot `json:"usage"`
 }
 
 type usageImportPayload struct {
@@ -52,16 +53,18 @@ func (h *Handler) GetUsageStatistics(c *gin.Context) {
 	})
 }
 
-// ExportUsageStatistics returns a complete usage snapshot for backup/migration.
+// ExportUsageStatistics returns all retained details and their matching aggregates.
 func (h *Handler) ExportUsageStatistics(c *gin.Context) {
 	var snapshot usage.StatisticsSnapshot
+	var evicted uint64
 	if h != nil && h.usageStats != nil {
-		snapshot = h.usageStats.Snapshot()
+		snapshot, evicted = h.usageStats.ExportSnapshot()
 	}
 	c.JSON(http.StatusOK, usageExportPayload{
-		Version:    usage.CanonicalExportVersion,
-		ExportedAt: time.Now().UTC(),
-		Usage:      snapshot,
+		EvictedDetails: evicted,
+		Version:        usage.CanonicalExportVersion,
+		ExportedAt:     time.Now().UTC(),
+		Usage:          snapshot,
 	})
 }
 
@@ -165,6 +168,10 @@ func (h *Handler) ImportUsageStatistics(c *gin.Context) {
 
 	result, err := h.usageStats.MergeSnapshot(payload.Usage)
 	if err != nil {
+		if errors.Is(err, usage.ErrUsageImportEvicted) {
+			c.JSON(http.StatusConflict, gin.H{"code": "usage_detail_history_overlap", "error": err.Error()})
+			return
+		}
 		if errors.Is(err, usage.ErrUsageAggregateOverflow) {
 			writeUsageImportError(c, usageCodeAggregateOverflow, usage.ErrUsageAggregateOverflow.Error())
 			return

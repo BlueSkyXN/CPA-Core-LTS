@@ -127,6 +127,9 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 		cfg.ErrorLogsMaxFiles = 10
 	}
 
+	if cfg.UsageDetailMaxRecords < 0 {
+		return nil, fmt.Errorf("usage-detail-max-records must be non-negative")
+	}
 	if cfg.RedisUsageQueueRetentionSeconds <= 0 {
 		cfg.RedisUsageQueueRetentionSeconds = 60
 	} else if cfg.RedisUsageQueueRetentionSeconds > 3600 {

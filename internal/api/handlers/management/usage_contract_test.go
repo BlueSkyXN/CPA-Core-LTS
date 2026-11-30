@@ -17,6 +17,32 @@ import (
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
+func TestUsageManagementRetainedExportRoundTrip(t *testing.T) {
+	stats, h, original := seededUsageImportHandler()
+	stats.SetDetailLimit(1)
+	stats.Record(context.Background(), coreusage.Record{APIKey: "second", Model: "m", RequestedAt: time.Date(2026, 7, 22, 0, 0, 0, 0, time.UTC), Detail: coreusage.Detail{TotalTokens: 10}})
+	live, _ := readUsageStatisticsResponse(t, h)
+	export := exportUsageStatistics(t, h)
+	if live.Usage.TotalRequests != 2 || live.Usage.TotalTokens != 16 || export.EvictedDetails != 1 || export.Usage.TotalRequests != 1 || export.Usage.TotalTokens != 10 {
+		t.Fatal("capped export must describe only restorable rows; live totals must not change")
+	}
+	other := &Handler{}
+	other.SetUsageStatistics(usage.NewRequestStatistics())
+	raw, err := json.Marshal(export)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := performUsageImport(other, raw)
+	restored, _ := readUsageStatisticsResponse(t, other)
+	if resp.Code != http.StatusOK || restored.Usage.TotalTokens != 10 {
+		t.Fatalf("restore: %d %s", resp.Code, resp.Body.String())
+	}
+	resp = performUsageImport(h, mustMarshalUsagePayload(t, map[string]any{"version": 3, "usage": original}))
+	if resp.Code != http.StatusConflict || !bytes.Contains(resp.Body.Bytes(), []byte("usage_detail_history_overlap")) {
+		t.Fatalf("overlap: %d %s", resp.Code, resp.Body.String())
+	}
+}
+
 func TestUsageManagementResponseShapeAndImportExportRoundTrip(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	prevEnabled := usage.StatisticsEnabled()

@@ -70,9 +70,15 @@ type QueryRequest struct {
 }
 
 type queryBound struct {
+	Evicted    uint64 `json:"e,omitempty"`
 	Generation string `json:"g"`
 	Sequence   uint64 `json:"s"`
 }
+
+func (s *RequestStatistics) queryBoundLocked() queryBound {
+	return queryBound{Generation: s.queryGeneration, Sequence: s.querySequence, Evicted: s.retention.evicted}
+}
+
 type queryCursor struct {
 	Bound     string `json:"b"`
 	Filter    string `json:"f"`
@@ -128,7 +134,7 @@ func (s *RequestStatistics) QueryCapabilities() QueryCapabilities {
 	}
 	sort.Strings(models)
 	return QueryCapabilities{
-		Version: QueryVersion, Bound: queryEncode(queryBound{s.queryGeneration, s.querySequence}),
+		Version: QueryVersion, Bound: queryEncode(s.queryBoundLocked()),
 		NowMS: time.Now().UnixMilli(), Models: models, MaxPageSize: MaxQueryPageSize,
 		AnalyticsVersion: AnalyticsVersion, MaxAnalyticsRows: MaxAnalyticsRows,
 		RequestSizeVersion: coreusage.RequestSizeVersionV1, CacheObservationVersion: 1,
@@ -485,13 +491,13 @@ func (s *RequestStatistics) walkQueryRows(ctx context.Context, q *QueryRequest, 
 		length     int
 	}
 	s.mu.RLock()
-	bound := queryBound{s.queryGeneration, s.querySequence}
+	bound := s.queryBoundLocked()
 	if q.Bound != "" {
 		if err := queryDecode(q.Bound, &bound); err != nil {
 			s.mu.RUnlock()
 			return err
 		}
-		if bound.Generation != s.queryGeneration || bound.Sequence > s.querySequence {
+		if bound.Generation != s.queryGeneration || bound.Evicted != s.retention.evicted || bound.Sequence > s.querySequence {
 			s.mu.RUnlock()
 			return ErrQueryExpired
 		}
@@ -512,6 +518,10 @@ func (s *RequestStatistics) walkQueryRows(ctx context.Context, q *QueryRequest, 
 				return err
 			}
 			s.mu.RLock()
+			if bound.Evicted != s.retention.evicted {
+				s.mu.RUnlock()
+				return ErrQueryExpired
+			}
 			n := copy(block[:], p.bucket.Details[offset:min(offset+len(block), p.length)])
 			s.mu.RUnlock()
 			for i, d := range block[:n] {
