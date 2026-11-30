@@ -41,15 +41,15 @@ jobs:
           path: compat-source
           persist-credentials: false
       - name: Build Copilot 0.1.4 dynamic library from released source
-        working-directory: compat-source
+        # 插件是嵌套 Go module（go.mod 的 replace 指向旧树自身），必须在模块目录内构建。
+        working-directory: compat-source/examples/plugin/copilot/go
         env:
           CGO_ENABLED: '1'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/copilot-compat"
           go build -buildmode=c-shared \
-            -o "$RUNNER_TEMP/copilot-compat/copilot-v0.1.4.so" \
-            ./examples/plugin/copilot/go
+            -o "$RUNNER_TEMP/copilot-compat/copilot-v0.1.4.so" .
           test -s "$RUNNER_TEMP/copilot-compat/copilot-v0.1.4.so"
       - name: Run released-plugin compatibility test
         env:
