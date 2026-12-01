@@ -100,6 +100,9 @@ type Config struct {
 	// UsageStatisticsEnabled toggles in-memory usage aggregation; when false, usage data is discarded.
 	UsageStatisticsEnabled bool `yaml:"usage-statistics-enabled" json:"usage-statistics-enabled"`
 
+	// UsageDetailMaxRecords bounds retained details across the entire instance. Zero is unlimited.
+	UsageDetailMaxRecords int `yaml:"usage-detail-max-records" json:"usage-detail-max-records"`
+
 	// RedisUsageQueueRetentionSeconds controls how long usage queue items are retained
 	// in memory for Management API consumers.
 	// Default: 60. Max: 3600.

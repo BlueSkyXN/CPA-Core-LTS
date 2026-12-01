@@ -74,6 +74,7 @@ func StatisticsEnabled() bool { return statisticsEnabled.Load() }
 // RequestStatistics maintains aggregated request metrics in memory.
 type RequestStatistics struct {
 	mu              sync.RWMutex
+	retention       detailRetention
 	queryGeneration string
 	querySequence   uint64
 	analytics       analyticsCache
@@ -101,9 +102,10 @@ type apiStats struct {
 
 // modelStats holds aggregated metrics for a specific model within an API.
 type modelStats struct {
-	TotalRequests int64
-	TotalTokens   int64
-	Details       []RequestDetail
+	detailAllocation int // backing array size tracked only while retention is enabled
+	TotalRequests    int64
+	TotalTokens      int64
+	Details          []RequestDetail
 }
 
 // RequestDetail stores request-level metadata and token usage for a single request.
@@ -759,7 +761,14 @@ func (s *RequestStatistics) updateAPIStats(stats *apiStats, model string, detail
 	}
 	modelStatsValue.TotalRequests++
 	modelStatsValue.TotalTokens = addNonNegativeTokenCounts(modelStatsValue.TotalTokens, detail.Tokens.TotalTokens)
+	grew := len(modelStatsValue.Details) == cap(modelStatsValue.Details)
 	modelStatsValue.Details = append(modelStatsValue.Details, cloneRequestDetail(detail))
+	if s.retention.limit > 0 {
+		if grew {
+			modelStatsValue.detailAllocation = cap(modelStatsValue.Details)
+		}
+		s.retention.appended(modelStatsValue)
+	}
 }
 
 // Counts reads the import receipt counters atomically without copying details.
@@ -774,9 +783,14 @@ func (s *RequestStatistics) Counts() (total, failed int64) {
 
 // Snapshot returns a copy of the aggregated metrics for external consumption.
 func (s *RequestStatistics) Snapshot() StatisticsSnapshot {
+	snapshot, _ := s.snapshotWithEvictions()
+	return snapshot
+}
+
+func (s *RequestStatistics) snapshotWithEvictions() (StatisticsSnapshot, uint64) {
 	result := StatisticsSnapshot{}
 	if s == nil {
-		return result
+		return result, 0
 	}
 
 	s.mu.RLock()
@@ -831,7 +845,7 @@ func (s *RequestStatistics) Snapshot() StatisticsSnapshot {
 		result.TokensByHour[key] = v
 	}
 
-	return result
+	return result, s.retention.evicted
 }
 
 type MergeResult struct {
@@ -915,6 +929,9 @@ func (s *RequestStatistics) MergeSnapshot(snapshot StatisticsSnapshot) (MergeRes
 		}
 	}
 
+	if err := s.retention.prepareImport(candidates); err != nil {
+		return MergeResult{}, err
+	}
 	if err := s.validateMergeCandidates(candidates); err != nil {
 		return MergeResult{}, err
 	}

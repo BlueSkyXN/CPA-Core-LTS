@@ -99,6 +99,10 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
 		}
 	}
 
+	if oldCfg == nil || oldCfg.UsageDetailMaxRecords != cfg.UsageDetailMaxRecords {
+		usage.GetRequestStatistics().SetDetailLimit(cfg.UsageDetailMaxRecords)
+	}
+
 	if oldCfg == nil || oldCfg.UsageStatisticsEnabled != cfg.UsageStatisticsEnabled {
 		usage.SetStatisticsEnabled(cfg.UsageStatisticsEnabled)
 		redisqueue.SetUsageStatisticsEnabled(cfg.UsageStatisticsEnabled)

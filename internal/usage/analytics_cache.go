@@ -51,14 +51,14 @@ func (s *RequestStatistics) QueryAnalytics(ctx context.Context, q QueryRequest) 
 		q.Timezone = "UTC"
 	}
 	s.mu.RLock()
-	boundary := queryBound{s.queryGeneration, s.querySequence}
+	boundary := s.queryBoundLocked()
 	s.mu.RUnlock()
 	if q.Bound != "" {
 		var supplied queryBound
 		if err := queryDecode(q.Bound, &supplied); err != nil {
 			return nil, err
 		}
-		if supplied.Generation != boundary.Generation || supplied.Sequence > boundary.Sequence {
+		if supplied.Generation != boundary.Generation || supplied.Evicted != boundary.Evicted || supplied.Sequence > boundary.Sequence {
 			return nil, ErrQueryExpired
 		}
 		boundary = supplied

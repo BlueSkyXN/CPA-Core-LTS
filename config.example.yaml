@@ -728,6 +728,10 @@ observability:
     usage:
         # When false, disable in-memory usage statistics aggregation
         usage-statistics-enabled: false
+        # Maximum in-memory request details across all keys/models (0 = unlimited).
+        # Oldest recorded details are evicted first; lifetime counters and the usage queue are unaffected.
+        # Queries and exports cover retained details only. Lowering this limit takes effect on reload.
+        usage-detail-max-records: 0
         # How long (in seconds) usage queue items are retained in memory for the Management API.
         # The local Redis RESP usage output is disabled.
         # Default: 60. Max: 3600.

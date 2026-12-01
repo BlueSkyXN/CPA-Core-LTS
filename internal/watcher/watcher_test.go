@@ -301,6 +301,58 @@ func TestReloadConfigIfChangedRetainsLastGoodConfigAfterInvalidCodexMetadata(t *
 	}
 }
 
+func TestStartAppliesUsageLimitSavedBeforeWatching(t *testing.T) {
+	dir := t.TempDir()
+	authDir := filepath.Join(dir, "auths")
+	if err := os.Mkdir(authDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	authFile := filepath.Join(authDir, "fixture.json")
+	if err := os.WriteFile(authFile, []byte(`{"type":"codex","email":"fixture@example.test"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.yaml")
+	writeLimit := func(limit int) {
+		t.Helper()
+		raw := fmt.Sprintf("oauth: {auth-dir: %q}\nobservability: {usage: {usage-detail-max-records: %d}}\n", authDir, limit)
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLimit(0)
+	initial, err := config.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var applied atomic.Int64
+	var calls atomic.Int64
+	w, err := NewWatcher(path, authDir, func(cfg *config.Config) {
+		applied.Store(int64(cfg.UsageDetailMaxRecords))
+		calls.Add(1)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Stop() })
+	w.SetConfig(initial)
+	writeLimit(2)
+	if err := w.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := applied.Load(); got != 2 {
+		t.Fatalf("startup applied limit %d, want the saved value 2", got)
+	}
+	w.ReloadConfigIfChanged()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("same saved revision was applied %d times", got)
+	}
+	w.clientsMutex.RLock()
+	defer w.clientsMutex.RUnlock()
+	if w.lastAuthHashes[w.normalizeAuthPath(authFile)] == "" {
+		t.Fatal("startup skipped the existing auth file")
+	}
+}
+
 func TestStartAndStopSuccess(t *testing.T) {
 	tmpDir := t.TempDir()
 	authDir := filepath.Join(tmpDir, "auth")
@@ -312,14 +364,18 @@ func TestStartAndStopSuccess(t *testing.T) {
 		t.Fatalf("failed to create config file: %v", err)
 	}
 
+	const inMemoryLimit = 7
 	var reloads int32
-	w, err := NewWatcher(configPath, authDir, func(*config.Config) {
+	w, err := NewWatcher(configPath, authDir, func(cfg *config.Config) {
+		if cfg.UsageDetailMaxRecords != inMemoryLimit {
+			t.Errorf("startup replaced in-memory limit %d with %d", inMemoryLimit, cfg.UsageDetailMaxRecords)
+		}
 		atomic.AddInt32(&reloads, 1)
 	})
 	if err != nil {
 		t.Fatalf("failed to create watcher: %v", err)
 	}
-	w.SetConfig(&config.Config{AuthDir: authDir})
+	w.SetConfig(&config.Config{AuthDir: authDir, UsageDetailMaxRecords: inMemoryLimit})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1469,7 +1525,7 @@ func TestReloadConfigUsesMirroredAuthDir(t *testing.T) {
 	}
 	w.SetConfig(&config.Config{AuthDir: authDir})
 
-	if ok := w.reloadConfig(); !ok {
+	if ok := w.reloadConfig(false); !ok {
 		t.Fatal("expected reloadConfig to succeed")
 	}
 
@@ -1525,7 +1581,7 @@ func TestReloadConfigFiltersAffectedOAuthProviders(t *testing.T) {
 	}
 	w.SetConfig(oldCfg)
 
-	if ok := w.reloadConfig(); !ok {
+	if ok := w.reloadConfig(false); !ok {
 		t.Fatal("expected reloadConfig to succeed")
 	}
 
@@ -1601,7 +1657,7 @@ func TestReloadConfigRedispatchesUnchangedAuthForGlobalOAuthExclusionChange(t *t
 	initial := nextUpdate("initial load")
 
 	// The credential is unchanged, so only the affected-provider refresh can trigger re-registration.
-	if ok := w.reloadConfig(); !ok {
+	if ok := w.reloadConfig(false); !ok {
 		t.Fatal("expected reloadConfig to succeed")
 	}
 	if reloaded := nextUpdate("global exclusion change"); reloaded.ID != initial.ID {
@@ -1654,7 +1710,7 @@ func TestReloadConfigTriggersCallbackForMaxRetryCredentialsChange(t *testing.T) 
 	}
 	w.SetConfig(oldCfg)
 
-	if ok := w.reloadConfig(); !ok {
+	if ok := w.reloadConfig(false); !ok {
 		t.Fatal("expected reloadConfig to succeed")
 	}
 
