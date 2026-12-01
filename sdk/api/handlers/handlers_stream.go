@@ -610,7 +610,12 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	}
 
 	bootstrapEligible := func(err error) bool {
-		if coreauth.IsContinuityTerminatedError(err) {
+		if coreauth.IsContinuityTerminatedError(err) ||
+			coreauth.IsRequestStopError(err) ||
+			coreauth.IsTOSViolationError(err) {
+			return false
+		}
+		if coreauth.IsAntigravityValidationRequiredError(err) && !coreauth.IsRequestScopedContinueError(err) {
 			return false
 		}
 		// 首包被拦截器丢弃后仍可能收到本地转换错误，不能按 502 再次生成。

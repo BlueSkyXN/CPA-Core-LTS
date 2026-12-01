@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -24,6 +25,11 @@ func discardStreamChunks(ch <-chan cliproxyexecutor.StreamChunk) {
 type streamBootstrapError struct {
 	cause   error
 	headers http.Header
+	// attemptID identifies the upstream attempt marker this wrapper was
+	// built from, so syncPreferredUpstreamError can tell a retry hint
+	// refreshed for the same attempt apart from one raised by a different
+	// credential attempt that surfaced an equal error value.
+	attemptID uint64
 }
 
 func cloneHTTPHeader(headers http.Header) http.Header {
@@ -39,16 +45,27 @@ func newStreamBootstrapError(err error, headers http.Header) error {
 	}
 	upstreamAttempt := hasUpstreamExecutionAttempt(err)
 	provider := upstreamAttemptProviderFromError(err)
+	var marked *upstreamExecutionAttemptError
+	attemptID := uint64(0)
+	if errors.As(err, &marked) && marked != nil {
+		attemptID = marked.attemptID
+	}
 	err = unwrapUpstreamExecutionAttempt(err)
-	if existing, ok := err.(*streamBootstrapError); ok {
-		err = existing.cause
-		if len(headers) == 0 {
-			headers = existing.headers
+	if existing, ok := err.(*streamBootstrapError); ok && existing != nil {
+		// Already wrapped: refresh the captured headers when the caller
+		// supplies a newer set, but never nest another wrapper.
+		if headers != nil {
+			existing.headers = cloneHTTPHeader(headers)
 		}
+		if upstreamAttempt {
+			return markUpstreamExecutionAttemptWithProvider(existing, provider)
+		}
+		return existing
 	}
 	bootstrapErr := &streamBootstrapError{
-		cause:   err,
-		headers: cloneHTTPHeader(headers),
+		cause:     err,
+		headers:   cloneHTTPHeader(headers),
+		attemptID: attemptID,
 	}
 	if upstreamAttempt {
 		return markUpstreamExecutionAttemptWithProvider(bootstrapErr, provider)
@@ -75,6 +92,51 @@ func (e *streamBootstrapError) Headers() http.Header {
 		return nil
 	}
 	return cloneHTTPHeader(e.headers)
+}
+
+// streamHeaderError attaches upstream response headers to an error that must be
+// returned directly (for example a request-fault bootstrap failure) without
+// becoming a streamBootstrapError. It exposes Headers() so the error path can
+// forward upstream diagnostic headers, while Unwrap preserves the original
+// error classification and status.
+type streamHeaderError struct {
+	cause   error
+	headers http.Header
+}
+
+func (e *streamHeaderError) Error() string {
+	if e == nil || e.cause == nil {
+		return ""
+	}
+	return e.cause.Error()
+}
+
+func (e *streamHeaderError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+func (e *streamHeaderError) Headers() http.Header {
+	if e == nil {
+		return nil
+	}
+	return cloneHTTPHeader(e.headers)
+}
+
+func newStreamHeaderError(err error, headers http.Header) error {
+	if err == nil {
+		return nil
+	}
+	if headers == nil {
+		return err
+	}
+	if existing, ok := err.(*streamHeaderError); ok && existing != nil {
+		existing.headers = cloneHTTPHeader(headers)
+		return existing
+	}
+	return &streamHeaderError{cause: err, headers: cloneHTTPHeader(headers)}
 }
 
 func streamErrorResult(headers http.Header, err error) *cliproxyexecutor.StreamResult {
@@ -176,6 +238,17 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		}
 		emit := func(chunk cliproxyexecutor.StreamChunk) bool {
 			if chunk.Err != nil && !failed {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					if retryAfterFromError(chunk.Err) != nil {
+						m.recordCanceledUpstreamCooldown(ctx, auth, provider, resultModel, routeModel, opts, chunk.Err, ephemeralResult, executionSeq)
+						failed = true
+						return false
+					}
+					if !isRequestScopedError(chunk.Err) {
+						failed = true
+						return false
+					}
+				}
 				failed = true
 				if !isRetryWithoutPenaltyError(chunk.Err) {
 					m.warnLogUpstreamFailure(ctx, logEntryWithRequestID(ctx), provider, resultModel, auth, time.Since(streamStart), chunk.Err, &opts, "")
@@ -194,6 +267,13 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 					action, okAction := matchRequestScopedErrorAction(auth, chunk.Err, m.requestScopedErrorConfig(ctx))
 					applyRequestScopedActionToResult(action, okAction, &result)
 					m.recordExecutionResult(ctx, result, auth, ephemeralResult)
+					if okAction && !isRequestTerminatedError(chunk.Err) && !isRequestStopError(chunk.Err) && !isTOSViolationError(chunk.Err) {
+						if isRequestScopedStop(action, okAction) {
+							chunk.Err = wrapRequestStopError(chunk.Err)
+						} else {
+							chunk.Err = wrapRequestScopedContinueError(chunk.Err)
+						}
+					}
 				}
 			}
 			if !forward {
@@ -263,7 +343,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				return
 			}
 		}
-		if !failed && (ephemeralResult || claudeOAuthRequestCancellation(ctx, auth, nil) == nil) {
+		if !failed && (ctx == nil || ctx.Err() == nil) && (ephemeralResult || claudeOAuthRequestCancellation(ctx, auth, nil) == nil) {
 			result := resultForAuthWithOptions(auth, provider, resultModel, true, nil, opts)
 			result.AccessToken = accessToken
 			result.RouteModel = routeModel
@@ -307,6 +387,19 @@ func streamPayloadCompletionFlags(payload []byte) (completed, incomplete bool) {
 	return completed, incomplete
 }
 
+// anthropicStopReasonFlags classifies an Anthropic stop_reason value with the
+// same allow/deny semantics for both streaming message_delta events and
+// non-streaming message payloads.
+func anthropicStopReasonFlags(stopReason string) (completed, incomplete bool) {
+	switch strings.ToLower(strings.TrimSpace(stopReason)) {
+	case "max_tokens", "stopsequencemaxtokens", "refusal", "model_context_window_exceeded", "pause_turn":
+		return false, true
+	case "end_turn", "stop_sequence", "tool_use":
+		return true, false
+	}
+	return false, false
+}
+
 func jsonObjectCompletionFlags(rawJSON []byte) (completed, incomplete bool) {
 	var obj map[string]any
 	if err := json.Unmarshal(rawJSON, &obj); err != nil || len(obj) == 0 {
@@ -342,10 +435,11 @@ func jsonObjectCompletionFlags(rawJSON []byte) (completed, incomplete bool) {
 	case "message_delta":
 		if deltaObj, ok := obj["delta"].(map[string]any); ok {
 			if sr, okSR := deltaObj["stop_reason"].(string); okSR {
-				switch strings.ToLower(strings.TrimSpace(sr)) {
-				case "max_tokens", "StopSequenceMaxTokens":
+				deltaCompleted, deltaIncomplete := anthropicStopReasonFlags(sr)
+				if deltaIncomplete {
 					incomplete = true
-				case "end_turn", "stop_sequence", "tool_use":
+				}
+				if deltaCompleted {
 					completed = true
 				}
 			}
@@ -426,8 +520,14 @@ func isCompletedExecutionPayload(payload []byte) bool {
 		return true
 	}
 	if objType, _ := obj["type"].(string); strings.TrimSpace(objType) == "message" {
-		if stopReason, ok := obj["stop_reason"].(string); ok && strings.TrimSpace(stopReason) != "" {
-			return true
+		if stopReason, ok := obj["stop_reason"].(string); ok {
+			msgCompleted, msgIncomplete := anthropicStopReasonFlags(stopReason)
+			if msgIncomplete {
+				return false
+			}
+			if msgCompleted {
+				return true
+			}
 		}
 	}
 	if output, ok := obj["output"].([]any); ok && len(output) > 0 && status == "" {
@@ -459,6 +559,14 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 		var errIntercept error
 		execReq, execOpts, errIntercept = m.applyRequestAfterAuthInterceptor(ctx, executor, auth, provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
 		if errIntercept != nil {
+			if isCredentialTerminatedError(errIntercept) {
+				if auth != nil {
+					recordRequestRefusedAuth(ctx, auth.ID)
+				}
+				if upstreamErr != nil {
+					return nil, preferredExecutionAttemptError(lastErr, upstreamErr)
+				}
+			}
 			return nil, errIntercept
 		}
 		if allowed, confirmed := m.codexRateLimitContinuityDispatchDisposition(ctx); !allowed {
@@ -487,6 +595,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 		execOpts.Metadata = ensureCanonicalSessionMetadata(execOpts.Metadata, execOpts.Headers, payload)
 		ctx = syncMetadataSessionToContext(ctx, execOpts.Metadata)
 		executionSeq := m.nextExecutionSeq()
+		accessToken := authAccessTokenForRequest(ctx, auth, execOpts.Headers)
 		startStream := time.Now()
 		if !selectedPublished {
 			publishSelectedAuthMetadata(execOpts.Metadata, auth)
@@ -517,6 +626,9 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 					auth = refreshed
 					ctx = contextWithAuthGeneration(ctx, auth)
 					didRefreshOnUnauthorized = true
+					// issue7731: retry results must snapshot the refreshed token,
+					// not the stale per-attempt capture from the failed attempt.
+					accessToken = authAccessTokenForRequest(ctx, auth, execOpts.Headers)
 					ctx = m.newUpstreamAttemptContext(ctx)
 					admittedRetryCtx, errRetryAdmission := m.admitFlowExecution(ctx, executor, auth, execReq, execOpts)
 					if errRetryAdmission != nil {
@@ -570,7 +682,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			rerr := resultErrorFromError(errStream)
 			action, okAction := matchRequestScopedErrorAction(auth, errStream, m.requestScopedErrorConfig(ctx))
 			result := resultForAuthWithOptions(auth, provider, resultModel, false, rerr, execOpts)
-			result.AccessToken = authAccessTokenForRequest(ctx, auth, execOpts.Headers)
+			result.AccessToken = accessToken
 			result.RouteModel = routeModel
 			result.ExecutionSeq = executionSeq
 			result.CredentialVersion = auth.CredentialVersion
@@ -584,6 +696,9 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			m.recordExecutionResult(ctx, result, auth, ephemeralResult)
 			errStream = annotateTrustedRetryAfterByHint(errStream)
 			syncPreferredUpstreamError(&upstreamErr, errStream)
+			if isRequestTerminatedError(errStream) || isRequestStopError(errStream) || isTOSViolationError(errStream) {
+				return nil, errStream
+			}
 			if okAction {
 				if isRequestScopedStop(action, okAction) {
 					return nil, wrapRequestStopError(errStream)
@@ -629,6 +744,9 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 					auth = refreshed
 					ctx = contextWithAuthGeneration(ctx, auth)
 					didRefreshOnUnauthorized = true
+					// issue7731: retry results must snapshot the refreshed token,
+					// not the stale per-attempt capture from the failed attempt.
+					accessToken = authAccessTokenForRequest(ctx, auth, execOpts.Headers)
 					ctx = m.newUpstreamAttemptContext(ctx)
 					admittedRetryCtx, errRetryAdmission := m.admitFlowExecution(ctx, executor, auth, execReq, execOpts)
 					if errRetryAdmission != nil {
@@ -639,6 +757,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 						return nil, errRetryAdmission
 					}
 					ctx = admittedRetryCtx
+					ctx = syncMetadataSessionToContext(ctx, execOpts.Metadata)
 					m.commitPreDispatchSelection(auth, execOpts)
 					publishSelectedAuthMetadata(execOpts.Metadata, auth)
 					executionSeq = m.nextExecutionSeq()
@@ -660,6 +779,11 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 						streamResult = retryStream
 						buffered, closed, bootstrapErr = readStreamBootstrap(ctx, streamResult.Chunks)
 						bootstrapErr = markUpstreamExecutionAttemptFromContext(ctx, bootstrapErr)
+						if errCtx := ctx.Err(); errCtx != nil {
+							m.recordCanceledUpstreamCooldown(ctx, auth, provider, resultModel, routeModel, execOpts, bootstrapErr, ephemeralResult, executionSeq)
+							discardStreamChunks(streamResult.Chunks)
+							return nil, errCtx
+						}
 						if bootstrapErr != nil {
 							m.warnLogUpstreamFailure(ctx, entry, provider, execModel, auth, time.Since(startRetry), bootstrapErr, &execOpts, "")
 						}
@@ -689,7 +813,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			if okAction {
 				rerr := resultErrorFromError(bootstrapErr)
 				result := resultForAuthWithOptions(auth, provider, resultModel, false, rerr, execOpts)
-				result.AccessToken = authAccessTokenForRequest(ctx, auth, execOpts.Headers)
+				result.AccessToken = accessToken
 				result.RouteModel = routeModel
 				result.ExecutionSeq = executionSeq
 				result.RetryAfter = retryAfterFromError(bootstrapErr)
@@ -703,20 +827,23 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 				bootstrapErr = newStreamBootstrapError(bootstrapErr, streamResult.Headers)
 				syncPreferredUpstreamError(&upstreamErr, bootstrapErr)
 				discardStreamChunks(streamResult.Chunks)
+				if isRequestTerminatedError(bootstrapErr) || isRequestStopError(bootstrapErr) || isTOSViolationError(bootstrapErr) {
+					return nil, bootstrapErr
+				}
 				if isRequestScopedStop(action, okAction) {
 					return nil, wrapRequestStopError(bootstrapErr)
 				}
 				lastErr = bootstrapErr
 				if result.CredentialScope {
-					currentErr := newStreamBootstrapError(bootstrapErr, streamResult.Headers)
+					currentErr := bootstrapErr
 					return nil, preferredExecutionAttemptError(currentErr, upstreamErr)
 				}
 				continue
 			}
-			if isRequestInvalidError(bootstrapErr) || cliproxyexecutor.IsUpstreamWebsocketTurnError(bootstrapErr) {
+			if isRequestTerminatedError(bootstrapErr) || isRequestStopError(bootstrapErr) || isTOSViolationError(bootstrapErr) || isRequestInvalidError(bootstrapErr) || cliproxyexecutor.IsUpstreamWebsocketTurnError(bootstrapErr) {
 				rerr := resultErrorFromError(bootstrapErr)
 				result := resultForAuthWithOptions(auth, provider, resultModel, false, rerr, execOpts)
-				result.AccessToken = authAccessTokenForRequest(ctx, auth, execOpts.Headers)
+				result.AccessToken = accessToken
 				result.RouteModel = routeModel
 				result.ExecutionSeq = executionSeq
 				result.RetryAfter = retryAfterFromError(bootstrapErr)
@@ -728,12 +855,12 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 				bootstrapErr = annotateTrustedRetryAfterByHint(bootstrapErr)
 				syncPreferredUpstreamError(&upstreamErr, bootstrapErr)
 				discardStreamChunks(streamResult.Chunks)
-				return nil, bootstrapErr
+				return nil, newStreamHeaderError(bootstrapErr, streamResult.Headers)
 			}
 			if idx < len(execModels)-1 {
 				rerr := resultErrorFromError(bootstrapErr)
 				result := resultForAuthWithOptions(auth, provider, resultModel, false, rerr, execOpts)
-				result.AccessToken = authAccessTokenForRequest(ctx, auth, execOpts.Headers)
+				result.AccessToken = accessToken
 				result.RouteModel = routeModel
 				result.ExecutionSeq = executionSeq
 				result.RetryAfter = retryAfterFromError(bootstrapErr)
@@ -759,7 +886,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			}
 			rerr := resultErrorFromError(bootstrapErr)
 			result := resultForAuthWithOptions(auth, provider, resultModel, false, rerr, execOpts)
-			result.AccessToken = authAccessTokenForRequest(ctx, auth, execOpts.Headers)
+			result.AccessToken = accessToken
 			result.RouteModel = routeModel
 			result.ExecutionSeq = executionSeq
 			result.RetryAfter = retryAfterFromError(bootstrapErr)
@@ -772,7 +899,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			bootstrapErr = newStreamBootstrapError(bootstrapErr, streamResult.Headers)
 			syncPreferredUpstreamError(&upstreamErr, bootstrapErr)
 			discardStreamChunks(streamResult.Chunks)
-			currentErr := newStreamBootstrapError(bootstrapErr, streamResult.Headers)
+			currentErr := bootstrapErr
 			return nil, preferredExecutionAttemptError(currentErr, upstreamErr)
 		}
 
@@ -784,6 +911,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			}
 			m.warnLogUpstreamFailure(ctx, entry, provider, execModel, auth, time.Since(startStream), emptyErr, &execOpts, "")
 			result := resultForAuthWithOptions(auth, provider, resultModel, false, resultErrorFromError(emptyErr), execOpts)
+			result.AccessToken = accessToken
 			result.RouteModel = routeModel
 			result.ExecutionSeq = executionSeq
 			m.recordExecutionResult(ctx, result, auth, ephemeralResult)

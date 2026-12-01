@@ -318,10 +318,14 @@ type Manager struct {
 	// save can roll back; its channel signals when the surviving grant is known.
 	replacingCredentials map[string]chan struct{}
 
-	requestPrepareLocks sync.Map
-	// refreshLocks serializes credential refresh per auth ID so concurrent
-	// 401 recoveries and auto-refresh workers do not race the same refresh_token.
+	// refreshLocks serializes credential refresh and request-auth preparation
+	// per auth ID so concurrent refreshes, 401 recoveries, and preparations do
+	// not race the same credential.
 	refreshLocks sync.Map
+	// homePrepareMu guards homePrepareFlights for coalescing concurrent Home
+	// snapshot preparations without reading or mutating local auth state.
+	homePrepareMu      sync.Mutex
+	homePrepareFlights map[string]*homeAuthPrepareFlight
 	// persistLocks serializes disk persistence per auth ID, orders writes, and
 	// keeps Manager.mu out of store I/O.
 	persistLocks sync.Map
@@ -359,6 +363,7 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 		providerOffsets:          make(map[string]int),
 		modelPoolOffsets:         make(map[string]int),
 		codexRateLimitContinuity: newCodexRateLimitContinuityStore(),
+		homePrepareFlights:       make(map[string]*homeAuthPrepareFlight),
 	}
 	manager.flowControl, _ = flowcontrol.New(flowcontrol.Config{})
 	// atomic.Value requires non-nil initial value.

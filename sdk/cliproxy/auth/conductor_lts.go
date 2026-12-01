@@ -392,6 +392,15 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 		if isRequestTerminatedError(errExec) || isRequestStopError(errExec) {
 			return cliproxyexecutor.Response{}, errExec
 		}
+		if isCredentialTerminatedError(errExec) {
+			// A credential-terminated failure ends the credential, not the request:
+			// fail fast without a preferred upstream error, else fall through to the
+			// post-loop preferred error.
+			if preferredUpstreamErr == nil {
+				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
+			}
+			break
+		}
 		if !continuitySession.priorAttemptSeen && lastErr == nil && preferredUpstreamErr == nil && !upstreamAttempted && isPreAdmissionContinuityError(errExec) {
 			outcome, errContinuity := m.runCodexContinuityGate(ctx, continuitySession, "pre_admission", normalized, retryModel, opts, attempt, false, defaultRequestRetry)
 			if errContinuity != nil {
@@ -418,6 +427,15 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 		if isRequestTerminatedError(errExec) || isRequestStopError(errExec) {
 			return cliproxyexecutor.Response{}, errExec
 		}
+		if isCredentialTerminatedError(errExec) {
+			// A credential-terminated failure ends the credential, not the request:
+			// fail fast without a preferred upstream error, else fall through to the
+			// post-loop preferred error.
+			if preferredUpstreamErr == nil {
+				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
+			}
+			break
+		}
 		// Upstream: executeMixedOnce marks errors whose retry round ended in a
 		// scheduler reject, so post-loop fallbacks must stay skipped even when
 		// the returned error itself is the round's upstream failure.
@@ -428,7 +446,7 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 		observeSelectionCooldownDeadline(&selectionCooldownDeadline, errExec, time.Now())
 		continuitySession.priorAttemptSeen = true
 		lastErr = errExec
-		if handled, outcome, errContinuity := m.runCodexPostAttemptContinuity(ctx, continuitySession, errExec, roundAttempted, normalized, retryModel, opts, attempt, defaultRequestRetry); handled {
+		if handled, outcome, errContinuity := m.runCodexPostAttemptContinuity(ctx, continuitySession, errExec, roundAttempted, normalized, retryModel, opts, attempt, defaultRequestRetry, -1); handled {
 			if errContinuity != nil {
 				return cliproxyexecutor.Response{}, errContinuity
 			}
@@ -480,7 +498,7 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 						retryWithoutPenaltyUsage.Add(detail)
 					}
 				}
-				if handled, quotaOutcome, errContinuity := m.runCodexPostAttemptContinuity(ctx, continuitySession, outcome.err, roundAttempted, normalized, retryModel, opts, attempt, defaultRequestRetry); handled {
+				if handled, quotaOutcome, errContinuity := m.runCodexPostAttemptContinuity(ctx, continuitySession, outcome.err, roundAttempted, normalized, retryModel, opts, attempt, defaultRequestRetry, -1); handled {
 					if errContinuity != nil {
 						return cliproxyexecutor.Response{}, errContinuity
 					}
@@ -660,6 +678,12 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 		if isRequestTerminatedError(errStream) || isRequestStopError(errStream) {
 			return nil, errStream
 		}
+		if isCredentialTerminatedError(errStream) {
+			if preferredUpstreamErr == nil {
+				return nil, unwrapExecutionBoundaryError(errStream)
+			}
+			break
+		}
 		if !continuitySession.priorAttemptSeen && lastErr == nil && preferredUpstreamErr == nil && !upstreamAttempted && isPreAdmissionContinuityError(errStream) {
 			outcome, errContinuity := m.runCodexContinuityGate(ctx, continuitySession, "pre_admission", normalized, retryModel, opts, attempt, false, defaultRequestRetry)
 			if errContinuity != nil {
@@ -715,9 +739,15 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 		if isRequestTerminatedError(errStream) || isRequestStopError(errStream) {
 			return nil, errStream
 		}
+		if isCredentialTerminatedError(errStream) {
+			if preferredUpstreamErr == nil {
+				return nil, unwrapExecutionBoundaryError(errStream)
+			}
+			break
+		}
 		continuitySession.priorAttemptSeen = true
 		lastErr = errStream
-		if handled, outcome, errContinuity := m.runCodexPostAttemptContinuity(ctx, continuitySession, errStream, roundAttempted, normalized, retryModel, opts, attempt, defaultRequestRetry); handled {
+		if handled, outcome, errContinuity := m.runCodexPostAttemptContinuity(ctx, continuitySession, errStream, roundAttempted, normalized, retryModel, opts, attempt, defaultRequestRetry, homeRetryLimit); handled {
 			if errContinuity != nil {
 				return nil, errContinuity
 			}
@@ -770,7 +800,7 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 						retryWithoutPenaltyUsage.Add(detail)
 					}
 				}
-				if handled, quotaOutcome, errContinuity := m.runCodexPostAttemptContinuity(ctx, continuitySession, outcome.err, roundAttempted, normalized, retryModel, opts, attempt, defaultRequestRetry); handled {
+				if handled, quotaOutcome, errContinuity := m.runCodexPostAttemptContinuity(ctx, continuitySession, outcome.err, roundAttempted, normalized, retryModel, opts, attempt, defaultRequestRetry, -1); handled {
 					if errContinuity != nil {
 						return nil, errContinuity
 					}
@@ -871,6 +901,7 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 				return nil, errCredits
 			} else if ok {
 				return result, nil
+			} else {
 			}
 		}
 		if !m.HomeEnabled() {

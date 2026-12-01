@@ -1956,10 +1956,12 @@ func (m *Manager) retryAllowedForRequest(ctx context.Context, attempt int, provi
 			continue
 		}
 		if model != "" && !m.authSupportsRouteModel(registryRef, auth, model) {
+			fmt.Printf("DEBUG-D auth=%s model-unsupported\n", auth.ID)
 			continue
 		}
 		effectiveRetry := effectiveRequestRetryLimit(auth, defaultRequestRetry)
 		if attempt >= effectiveRetry {
+			fmt.Printf("DEBUG-D auth=%s attempt-limit\n", auth.ID)
 			continue
 		}
 		checkModel := model
@@ -1969,7 +1971,9 @@ func (m *Manager) retryAllowedForRequest(ctx context.Context, attempt int, provi
 		if retryEligible, _ := retryRoundAvailabilityForAuthForRequest(ctx, auth, checkModel, now, clientHeaders...); retryEligible {
 			return true
 		}
+		fmt.Printf("DEBUG-D auth=%s not-retry-eligible\n", auth.ID)
 	}
+	fmt.Printf("DEBUG-D no auth allowed\n")
 	return false
 }
 
@@ -2031,7 +2035,7 @@ func (m *Manager) shouldRetryAfterErrorWithAttemptedRetryPolicy(ctx context.Cont
 	if status == http.StatusOK {
 		return 0, false, nil
 	}
-	if isRequestInvalidError(err) || isRequestStopError(err) || isSchedulerRejectError(err) {
+	if isRequestInvalidError(err) || isRequestStopError(err) || isSchedulerRejectError(err) || isCredentialTerminatedError(err) {
 		return 0, false, nil
 	}
 	if m.HomeEnabled() {

@@ -2,9 +2,11 @@ package handlers
 
 import (
 	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	log "github.com/sirupsen/logrus"
 )
 
 const defaultMaxRequestBodyBytes int64 = sdkconfig.DefaultAPIRequestBodyMaxBytes
@@ -72,6 +75,9 @@ func readRequestBodyWithLimit(c *gin.Context, limit int64) ([]byte, error) {
 		}
 		return nil, err
 	}
+	// The body is now plaintext: drop Content-Encoding so nothing downstream
+	// (executors, plugins, header passthrough) decodes or forwards it again.
+	c.Request.Header.Del("Content-Encoding")
 	return decoded, nil
 }
 
@@ -93,11 +99,42 @@ func decodeRequestBodyWithLimit(raw []byte, encoding string, limit int64) ([]byt
 				return nil, err
 			}
 			body = decoded
+		case "gzip", "x-gzip":
+			decoded, err := decodeGzipRequestBody(body, limit)
+			if err != nil {
+				return nil, err
+			}
+			body = decoded
 		default:
 			return nil, fmt.Errorf("unsupported request content encoding: %s", enc)
 		}
 	}
 	return body, nil
+}
+
+func decodeGzipRequestBody(raw []byte, maxBytes int64) ([]byte, error) {
+	gzReader, errNewReader := gzip.NewReader(bytes.NewReader(raw))
+	if errNewReader != nil {
+		return nil, fmt.Errorf("failed to create gzip request decoder: %w", errNewReader)
+	}
+	defer func() {
+		if errClose := gzReader.Close(); errClose != nil {
+			log.Warnf("failed to close gzip request decoder: %v", errClose)
+		}
+	}()
+
+	var reader io.Reader = gzReader
+	if maxBytes > 0 && maxBytes < math.MaxInt64 {
+		reader = io.LimitReader(gzReader, maxBytes+1)
+	}
+	decoded, errReadAll := io.ReadAll(reader)
+	if errReadAll != nil {
+		return nil, fmt.Errorf("failed to decode gzip request body: %w", errReadAll)
+	}
+	if maxBytes > 0 && int64(len(decoded)) > maxBytes {
+		return nil, &http.MaxBytesError{Limit: maxBytes}
+	}
+	return decoded, nil
 }
 
 func decodeZstdRequestBody(raw []byte) ([]byte, error) {
