@@ -45,7 +45,7 @@ Copilot 插件（`cpa-provider-copilot`，0.2.0）以 Provider 身份 `copilot` 
 
 插件按账号读取模型目录。模型保留原有名称和别名。除 embeddings 外，模型须声明 `supported_endpoints` 才会注册。Core 选定账号后优先使用该模型开放的 `/chat/completions`，仅开放 `/v1/messages` 或 `/responses` 时走对应协议。首次输出前换账号会重新选路。`/v1/embeddings` 继续直达插件，usage 记录实际执行账号，配额由插件查询 `copilot_internal/user`。目录声明的 `policy` 须为 `enabled`，管理员配置的排除前缀继续生效。
 
-`previous_response_id` 需要原账号、原会话和 Responses 端点。切换账号、协议或丢失续接记录时，请移除该字段并重发完整历史。Copilot 插件 0.2.0 使用 schema 11。回退到 `v1-lts-0.2.10` 时，请同时恢复该版的 0.1.4 插件，继续使用原账号文件。
+`previous_response_id` 需要原账号、原会话和 Responses 端点。切换账号、协议或丢失续接记录时，请移除该字段并重发完整历史。Copilot 插件 0.2.0 使用 schema 11。回退到 `v1-lts-0.2.10` 时，请恢复该发行包的 Copilot 0.1.4 动态库，继续使用原账号文件。如果一并更新了 Qoder 0.3.1 或 CodeBuddy 0.2.2，也须恢复旧发行包里的对应动态库。这两个插件在新旧包中的版本号相同，新构建的注册 schema 为 11，旧宿主支持到 10。
 
 Chat 路径上，上游结束或读尽但没有正文、推理或工具片段时，插件在同一账号内补试一次，两次尝试的 usage 合并到该请求。已有输出的截断流直接报错；`length` 和 `content_filter` 保留原终结语义。客户端的 `reasoning_effort` 与 `tool_choice` 沿用 Core 转换和配置规则。
 

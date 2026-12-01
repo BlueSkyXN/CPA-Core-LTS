@@ -25,7 +25,9 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	claudehandler "github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -68,6 +70,10 @@ func testCopilotPluginAccountRoutes(t *testing.T, library string) {
 	const dynamic = "new-account-model"
 	const claude = "claude-opus-5.5"
 	catalogs := map[string]map[string][]string{
+		"sse-messages":      {shared: {"/v1/messages"}},
+		"sse-responses":     {shared: {"/responses"}},
+		"done-items":        {shared: {"/responses"}},
+		"flat-error":        {shared: {"/responses"}},
 		"partial-responses": {shared: {"/responses"}},
 		"partial-messages":  {shared: {"/v1/messages"}},
 		"chat":              {shared: {"/chat/completions"}},
@@ -100,6 +106,44 @@ func testCopilotPluginAccountRoutes(t *testing.T, library string) {
 			calls = append(calls, copilotWireCall{path: r.URL.Path, account: account, previous: root.Get("previous_response_id").String(), limit: root.Get("max_tokens").Int(), hasToolOutput: root.Get(`input.#(type=="function_call_output").call_id`).String() == "call_fixture"})
 			id := fmt.Sprintf("resp_fixture_%d", len(calls))
 			mu.Unlock()
+			switch account {
+			case "sse-messages":
+				if r.URL.Path != "/v1/messages" || !strings.Contains(root.Get("messages").Raw, `"hi"`) {
+					http.Error(w, "expected Messages endpoint and user prompt", http.StatusBadRequest)
+					return
+				}
+				sendCopilotRouteEvents(w,
+					`{"type":"message_start","message":{"type":"message","id":"m","role":"assistant","model":"gpt-6.2-sol","content":[],"stop_reason":null,"usage":{"input_tokens":3,"output_tokens":0}}}`,
+					`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+					`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"wire-ok"}}`,
+					`{"type":"content_block_stop","index":0}`,
+					`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`,
+					`{"type":"message_stop"}`)
+				return
+			case "sse-responses":
+				if r.URL.Path != "/responses" || !strings.Contains(root.Get("input").Raw, `"hi"`) {
+					http.Error(w, "expected Responses endpoint and user input", http.StatusBadRequest)
+					return
+				}
+				sendCopilotRouteEvents(w,
+					`{"type":"response.created","response":{"object":"response","id":"r","model":"gpt-6.2-sol","status":"in_progress","output":[]}}`,
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"m","type":"message","role":"assistant","content":[]}}`,
+					`{"type":"response.content_part.added","output_index":0,"content_index":0,"item_id":"m","part":{"type":"output_text","text":""}}`,
+					`{"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"m","delta":"wire-ok"}`,
+					`{"type":"response.output_text.done","output_index":0,"content_index":0,"item_id":"m","text":"wire-ok"}`,
+					`{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","id":"m","content":[{"type":"output_text","text":"wire-ok"}]}}`,
+					`{"type":"response.completed","response":{"id":"r","object":"response","model":"gpt-6.2-sol","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}`)
+				return
+			case "done-items":
+				sendCopilotRouteEvents(w,
+					`{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc","call_id":"call_fixture","name":"lookup","arguments":"{}"}}`,
+					`{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"m","role":"assistant","content":[]}}`,
+					`{"type":"response.completed","response":{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}`)
+				return
+			case "flat-error":
+				sendCopilotRouteEvents(w, `{"type":"error","code":"rate_limit_exceeded","message":"fixture-private-detail","param":null}`)
+				return
+			}
 			if account == "partial-responses" || account == "partial-messages" {
 				w.Header().Set("Content-Type", "text/event-stream")
 				if account == "partial-responses" {
@@ -230,6 +274,64 @@ data: {"type":"error","error":{"message":"fixture-private-detail"}}
 			}
 		})
 	}
+	for _, account := range []string{"sse-messages", "sse-responses"} {
+		for _, apiPath := range []string{"/v1/chat/completions", "/v1/responses", "/v1/messages"} {
+			for _, stream := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s%s/stream=%t", account, apiPath, stream), func(t *testing.T) {
+					api := client(t, account)
+					body := `{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"hi"}],"max_tokens":32,"stream":%t}`
+					handle := claudehandler.NewClaudeCodeAPIHandler(api.BaseAPIHandler).ClaudeMessages
+					terminal := "message_stop"
+					switch apiPath {
+					case "/v1/responses":
+						body = `{"model":"gpt-6.2-sol","input":"hi","stream":%t}`
+						handle, terminal = api.Responses, "response.completed"
+					case "/v1/chat/completions":
+						handle, terminal = openai.NewOpenAIAPIHandler(api.BaseAPIHandler).ChatCompletions, "[DONE]"
+					}
+					out := httptest.NewRecorder()
+					ctx, _ := gin.CreateTestContext(out)
+					ctx.Request = httptest.NewRequest(http.MethodPost, apiPath, strings.NewReader(fmt.Sprintf(body, stream)))
+					handle(ctx)
+					payload := out.Body.String()
+					if out.Code != http.StatusOK || !strings.Contains(payload, "wire-ok") || (stream && !strings.Contains(payload, terminal)) || (!stream && !json.Valid(out.Body.Bytes())) {
+						t.Fatalf("HTTP %d: %s", out.Code, payload)
+					}
+					if stream {
+						for frame := range strings.SplitSeq(strings.ReplaceAll(payload, "\r\n", "\n"), "\n\n") {
+							data := common.SSEDataPayload([]byte(frame))
+							if len(data) > 0 && !bytes.Equal(data, []byte("[DONE]")) && !json.Valid(data) {
+								t.Fatalf("invalid SSE event: %s", frame)
+							}
+						}
+					}
+					select {
+					case rec := <-sink:
+						if rec.AuthIndex != account+"-index" || rec.Failed || rec.Detail.InputTokens != 3 || rec.Detail.OutputTokens != 2 || rec.Detail.TotalTokens != 5 {
+							t.Fatalf("usage: index=%s failed=%t detail=%+v", rec.AuthIndex, rec.Failed, rec.Detail)
+						}
+					case <-time.After(3 * time.Second):
+						t.Fatal("missing stream usage")
+					}
+				})
+			}
+		}
+	}
+	t.Run("terminal tool output", func(t *testing.T) {
+		out := post(client(t, "done-items"), map[string]any{"model": shared, "input": "hi"})
+		output := ojson.GetBytesNoCopy(out.Body.Bytes(), "output")
+		if out.Code != http.StatusOK || len(output.Array()) != 2 || output.Get("0.id").String() != "m" || output.Get("1.call_id").String() != "call_fixture" || output.Get("1.name").String() != "lookup" || output.Get("1.arguments").String() != "{}" {
+			t.Fatalf("HTTP %d output=%s", out.Code, output.Raw)
+		}
+	})
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("flat rate limit/stream=%t", stream), func(t *testing.T) {
+			out := post(client(t, "flat-error"), map[string]any{"model": shared, "input": "hi", "stream": stream})
+			if out.Code != http.StatusTooManyRequests || strings.Contains(out.Body.String(), "fixture-private-detail") {
+				t.Fatalf("HTTP %d: %s", out.Code, out.Body)
+			}
+		})
+	}
 	t.Run("continuation", func(t *testing.T) {
 		api := client(t, "responses")
 		first := post(api, map[string]any{"model": shared, "input": "lookup", "tools": []map[string]any{{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object"}}}})
@@ -318,4 +420,11 @@ data: {"type":"error","error":{"message":"fixture-private-detail"}}
 			}
 		}
 	})
+}
+
+func sendCopilotRouteEvents(w http.ResponseWriter, events ...string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	for _, event := range events {
+		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ojson.Get(event, "type").String(), event)
+	}
 }

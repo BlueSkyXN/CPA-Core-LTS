@@ -85,3 +85,15 @@ func TestPrepareExecutorCallEffortPolicyKeepsTopLevelBody(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareExecutorCallPreservesWrappedGeminiOutsideHome(t *testing.T) {
+	adapter := newCurrentExecutorAdapterForTest(New(), "gemini-plugin", &fakeExecutor{identifier: "gemini"}, []sdktranslator.Format{sdktranslator.FormatGemini}, []sdktranslator.Format{sdktranslator.FormatGemini})
+	body := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)
+	prepared, err := adapter.prepareExecutorCall(t.Context(), coreexecutor.Request{Model: "fixture", Payload: body}, coreexecutor.Options{SourceFormat: sdktranslator.FormatGemini, OriginalRequest: body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ojson.GetBytesNoCopy(prepared.req.Payload, "request.contents.0.parts.0.text").String() != "hello" || ojson.GetBytesNoCopy(prepared.req.Payload, "request.request").Exists() {
+		t.Fatalf("plugin payload: %s", prepared.req.Payload)
+	}
+}

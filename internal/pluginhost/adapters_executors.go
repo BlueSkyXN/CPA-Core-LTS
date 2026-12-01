@@ -21,6 +21,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -713,7 +714,12 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 		if errEnvelope != nil {
 			return preparedExecutorCall{}, errEnvelope
 		}
-		translated := helps.TranslateRequestEnvelopeWithCodexMultiAgentV2(ctx, opts.Headers, runtimeCfg, inputRequested, inputFormat, envelope)
+		var translated sdktranslator.RequestEnvelope
+		if translators := executorTranslationRegistry(opts, inputRequested, inputFormat); translators != sdktranslator.Default() {
+			translated = helps.TranslateCopilotResponsesEnvelope(ctx, translators, opts.Headers, inputRequested, envelope)
+		} else {
+			translated = helps.TranslateRequestEnvelopeWithCodexMultiAgentV2(ctx, opts.Headers, runtimeCfg, inputRequested, inputFormat, envelope)
+		}
 		if translated.Err != nil {
 			return preparedExecutorCall{}, translated.Err
 		}
@@ -760,7 +766,7 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 	}
 	// LTS: the effort policy returns a rebuilt document instead of mutating in
 	// place, so only the wrapped Gemini case writes back into the envelope.
-	if wrappedGemini {
+	if local && wrappedGemini {
 		if errSet := doc.SetRaw("request", thinkingDoc.String()); errSet != nil {
 			return preparedExecutorCall{}, errSet
 		}
@@ -988,7 +994,11 @@ func (a *executorAdapter) translateExecutorResponse(ctx context.Context, prepare
 		}
 		return bytes.Join(frames, nil)
 	}
-	out := sdktranslator.TranslateNonStream(ctx, prepared.outputFormat, prepared.requestedFormat, prepared.req.Model, originalRequest, prepared.req.Payload, payload, param)
+	translators := executorTranslationRegistry(prepared.opts, prepared.requestedFormat, prepared.outputFormat)
+	if translators != sdktranslator.Default() && prepared.requestedFormat == sdktranslator.FormatClaude {
+		payload = helps.CopilotVisibleResponsesForClaude(payload)
+	}
+	out := translators.TranslateNonStream(ctx, prepared.outputFormat, prepared.requestedFormat, prepared.req.Model, originalRequest, prepared.req.Payload, payload, param)
 	if prepared.requestedFormat == sdktranslator.FormatOpenAIResponse {
 		out = helps.EnsureResponsesUsageDetails(out)
 	}
@@ -1005,7 +1015,19 @@ func (a *executorAdapter) translateExecutorStreamPayload(ctx context.Context, pr
 		originalRequest = prepared.req.Payload
 	}
 	payload = normalizeClaudeChatStreamPayload(prepared, payload)
-	frames := sdktranslator.TranslateStream(ctx, prepared.outputFormat, prepared.requestedFormat, prepared.req.Model, originalRequest, prepared.req.Payload, payload, param)
+	translators := executorTranslationRegistry(prepared.opts, prepared.requestedFormat, prepared.outputFormat)
+	if translators != sdktranslator.Default() {
+		data := common.SSEDataPayload(payload)
+		if prepared.requestedFormat == sdktranslator.FormatClaude {
+			data = helps.CopilotVisibleResponsesForClaude(data)
+		}
+		if len(data) == 0 {
+			return nil
+		}
+		// These translators consume one data line. Plugin chunks carry the complete SSE event.
+		payload = append([]byte("data: "), data...)
+	}
+	frames := translators.TranslateStream(ctx, prepared.outputFormat, prepared.requestedFormat, prepared.req.Model, originalRequest, prepared.req.Payload, payload, param)
 	if executorStreamTranslationFellBack(prepared, payload, frames) {
 		return nil
 	}

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"net/http"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -12,8 +11,8 @@ import (
 )
 
 func validateRoutedJSON(format translator.Format, root ojson.Result) error {
-	if root.Get("error").IsObject() || root.Get("status").String() == "failed" || root.Get("type").String() == "error" {
-		return newPluginCallError("upstream_error", copilotRouteStreamFailed, http.StatusBadGateway, true)
+	if err := routedUpstreamError(root); err != nil {
+		return err
 	}
 	if format == translator.FormatClaude {
 		if root.Get("type").String() == "message" && root.Get("content").IsArray() {
@@ -31,7 +30,7 @@ func emitRoutedJSON(format translator.Format, root ojson.Result, emit func([]byt
 	if format == translator.FormatClaude {
 		sse, _ := common.ClaudeMessagesJSONToSSE([]byte(root.Raw))
 		for frame := range bytes.SplitSeq(sse, []byte("\n\n")) {
-			if payload := routedEventPayload(frame); len(payload) != 0 {
+			if payload := common.SSEDataPayload(frame); len(payload) != 0 {
 				if err := emit(common.SSEEventData(ojson.GetBytesNoCopy(payload, "type").String(), payload)); err != nil {
 					return err
 				}

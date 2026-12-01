@@ -150,3 +150,11 @@ func copilotPluginRouteMetadata(metadata map[string]any) map[string]any {
 	}
 	return out
 }
+
+// Select the extra Chat/Messages-to-Responses conversions only for a planned Copilot attempt.
+func executorTranslationRegistry(opts coreexecutor.Options, client, wire sdktranslator.Format) *sdktranslator.Registry {
+	if plan, ok := copilotPluginRoutePlan(opts); ok && plan.route.Format == wire {
+		return helps.CopilotTranslationRegistry(client, wire)
+	}
+	return sdktranslator.Default()
+}

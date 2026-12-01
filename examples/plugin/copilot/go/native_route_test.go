@@ -10,9 +10,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -123,7 +125,8 @@ func TestNativeRoutedResponsesStreamPassesEventsThrough(t *testing.T) {
 		if path != copilot.Responses {
 			t.Errorf("unexpected inference path %s", path)
 		}
-		sse(w, routedResponsesStream)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, routedResponsesStream)
 	})
 	req := routedReq("responses-stream", routedResponsesAuth, pluginapi.ExecutorRequest{
 		Model: "copilot/gpt-5-codex", Format: "openai-response", Stream: true, SourceFormat: "openai-response",
@@ -187,7 +190,12 @@ func TestNativeRoutedResponsesNonStreamReturnsCompletedResponse(t *testing.T) {
 					fmt.Fprint(w, tc.stream)
 					return
 				}
-				sse(w, tc.stream)
+				if strings.HasPrefix(tc.stream, "event:") {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, tc.stream)
+				} else {
+					sse(w, tc.stream)
+				}
 			})
 			req := routedReq("responses-"+tc.name, routedResponsesAuth, pluginapi.ExecutorRequest{
 				Model: "gpt-5-codex", Format: "openai-response", SourceFormat: "openai",
@@ -441,7 +449,7 @@ func TestNativeRoutedJSONStreamPreservesItemsAndTerminal(t *testing.T) {
 			var last string
 			var total int64
 			for i, frame := range host.emitted {
-				event := ojson.ParseBytes(routedEventPayload(frame))
+				event := ojson.ParseBytes(common.SSEDataPayload(frame))
 				last = event.Get("type").String()
 				if tc.name == "responses" {
 					if event.Get("sequence_number").Int() != int64(i) {
@@ -496,5 +504,50 @@ func TestNativeRoutedMessagesToolReplayStaysWithOriginalCredentialAndSession(t *
 		if got := ojson.GetBytesNoCopy(calls[i+1].Body, "messages.1.content.0.signature").String(); got != want {
 			t.Fatalf("attempt %d restored signature=%q, want %q", i+1, got, want)
 		}
+	}
+}
+
+func TestNativeRoutedFinishesAtProtocolTerminal(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			sent, release := make(chan struct{}), make(chan struct{})
+			r, host, _ := routedFixture(t, func(w http.ResponseWriter, _ string, _ []byte) {
+				sse(w, `{"type":"response.completed","response":{"id":"r","status":"completed","output":[]}}`)
+				w.(http.Flusher).Flush()
+				close(sent)
+				<-release
+			})
+			defer close(release)
+			req := routedReq("terminal", routedResponsesAuth, pluginapi.ExecutorRequest{Model: "gpt-5-codex", Format: "openai-response", SourceFormat: "openai-response", Stream: stream, Payload: []byte(`{"input":"hello"}`), Metadata: routedPlan("/responses", "openai-response", 0)})
+			raw := mustEncode(t, req)
+			done := make(chan error, 1)
+			go func() {
+				if stream {
+					_, err := r.executeStream(raw)
+					if err == nil {
+						if last := <-host.closed; last.Error != "" {
+							err = fmt.Errorf("stream close: %s", last.Error)
+						}
+					}
+					done <- err
+				} else {
+					_, err := r.execute(raw)
+					done <- err
+				}
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-sent:
+				case <-time.After(3 * time.Second):
+					t.Fatal("upstream terminal not written")
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("request still active after terminal")
+			}
+		})
 	}
 }

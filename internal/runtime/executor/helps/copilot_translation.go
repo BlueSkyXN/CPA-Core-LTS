@@ -61,11 +61,16 @@ func TranslateCopilotRequestPair(ctx context.Context, r *translator.Registry, he
 			}
 			return out, changed, err
 		}
-		// Neither private route takes Codex/Responses input.
-		if IsCodexUserAgent(headers) {
-			body = NormalizeCodexToolIntegerTypes(body, headers)
-		}
-		req := r.TranslateRequestEnvelope(ctx, from, to, translator.RequestEnvelope{Format: from, Model: model, Body: body, Stream: stream})
+		req := TranslateCopilotResponsesEnvelope(ctx, r, headers, from, translator.RequestEnvelope{Format: from, Model: model, Body: body, Stream: stream})
 		return req.Body, req.ConfigurationUpdatesChanged, req.Err
 	})
+}
+
+// TranslateCopilotResponsesEnvelope preserves the selected model and configured plugin hooks
+// when a Copilot account requires standard Responses wire for a Chat or Messages request.
+func TranslateCopilotResponsesEnvelope(ctx context.Context, r *translator.Registry, headers http.Header, from translator.Format, req translator.RequestEnvelope) translator.RequestEnvelope {
+	if IsCodexUserAgent(headers) {
+		req.Body = NormalizeCodexToolIntegerTypes(req.Body, headers)
+	}
+	return r.TranslateRequestEnvelope(ctx, from, translator.FormatOpenAIResponse, req)
 }

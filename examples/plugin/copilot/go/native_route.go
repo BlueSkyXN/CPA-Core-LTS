@@ -12,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -279,25 +280,26 @@ func (r *pluginRuntime) openRouted(req rpcExecutorRequest, exec *nativeExecution
 	return hostHTTPStreamResponse{}, turn, newPluginCallError("auth_expired", "Copilot authentication was rejected", http.StatusUnauthorized, false)
 }
 
-// routedUpstreamErrorEvent 识别流内错误事件；与 Chat 路径一致，不把上游错误正文透给下游。
-func routedUpstreamErrorEvent(format sdktranslator.Format, root ojson.Result) bool {
-	switch format {
-	case sdktranslator.FormatOpenAIResponse:
-		switch root.Get("type").String() {
-		case "error":
-			return root.Get("error").Exists()
-		case "response.failed":
-			return true
-		}
-	case sdktranslator.FormatClaude:
-		return root.Get("type").String() == "error"
+// Native errors can carry the code directly on the event, inside error, or on the failed response.
+func routedUpstreamError(root ojson.Result) error {
+	kind := root.Get("type").String()
+	if kind != "error" && kind != "response.failed" && root.Get("status").String() != "failed" &&
+		!root.Get("error").IsObject() && !root.Get("response.error").IsObject() {
+		return nil
 	}
-	return false
+	for _, path := range []string{"code", "error.code", "error.type", "response.error.code", "response.error.type"} {
+		switch root.Get(path).String() {
+		case "rate_limit_exceeded", "rate_limit_error":
+			return copilotUpstreamError(http.StatusTooManyRequests, nil)
+		}
+	}
+	return newPluginCallError("upstream_error", copilotRouteStreamFailed, http.StatusBadGateway, true)
 }
 
 // routedAggregator 把非流式调用的上游 SSE 还原成单份协议响应。
 type routedAggregator struct {
 	format   sdktranslator.Format
+	items    common.ResponsesOutputItems
 	response ojson.Result
 	message  map[string]any
 	blocks   map[int]map[string]any
@@ -314,10 +316,14 @@ func (a *routedAggregator) observe(event ojson.Result) {
 	switch a.format {
 	case sdktranslator.FormatOpenAIResponse:
 		switch event.Get("type").String() {
+		case "response.output_item.done":
+			a.items.RecordDone(event)
 		case "response.completed", "response.incomplete":
 			a.response, a.complete = event.Get("response"), true
-		case "response.failed":
-			a.response, a.complete = event.Get("response"), true
+			if a.response.IsObject() {
+				terminal := a.items.RestoreTerminal([]byte(event.Raw))
+				a.response = ojson.GetBytesNoCopy(terminal, "response")
+			}
 		}
 	case sdktranslator.FormatClaude:
 		index := int(event.Get("index").Int())
@@ -467,27 +473,21 @@ func (r *pluginRuntime) consumeRouted(exec *nativeExecution, upstream hostHTTPSt
 	var event bytes.Buffer
 	total := 0
 	flush := func() error {
-		raw := bytes.TrimSpace(event.Bytes())
-		event.Reset()
-		if len(raw) == 0 {
+		raw := event.Bytes()
+		defer event.Reset()
+		payload := common.SSEDataPayload(raw)
+		if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
 			return nil
 		}
-		if !bytes.Contains(raw, []byte("data:")) {
-			return nil
-		}
-		payload := routedEventPayload(raw)
-		if len(payload) == 0 {
-			return nil
+		if !json.Valid(payload) {
+			return nativeInvalidResponse()
 		}
 		root := ojson.ParseBytes(payload)
-		if aggregator.complete {
-			return nil
-		}
 		// A failed stream can close before any buffered content reaches the host.
 		// Keep cumulative counters for the terminal error in that case as well.
 		usage = observeRoutedUsage(usage, root)
-		if routedUpstreamErrorEvent(plan.format, root) {
-			return newPluginCallError("upstream_error", copilotRouteStreamFailed, http.StatusBadGateway, true)
+		if err := routedUpstreamError(root); err != nil {
+			return err
 		}
 		exec.turns.Observe(turn, plan.format, root)
 		if capture.responses != nil {
@@ -502,7 +502,8 @@ func (r *pluginRuntime) consumeRouted(exec *nativeExecution, upstream hostHTTPSt
 			capture.messages.Observe(ojson.GetBytesNoCopy(message, "content"))
 		}
 		if emit != nil {
-			return emit(raw)
+			// Scanner removed the blank line terminating this SSE event.
+			return emit(append(bytes.Clone(raw), '\n'))
 		}
 		return nil
 	}
@@ -515,6 +516,9 @@ func (r *pluginRuntime) consumeRouted(exec *nativeExecution, upstream hostHTTPSt
 		if len(line) == 0 {
 			if err := flush(); err != nil {
 				return nil, err
+			}
+			if aggregator.complete {
+				return aggregator.finish()
 			}
 			continue
 		}
@@ -534,22 +538,6 @@ func (r *pluginRuntime) consumeRouted(exec *nativeExecution, upstream hostHTTPSt
 		return nil, newPluginCallError("stream_truncated", copilotRouteStreamTruncated, http.StatusBadGateway, true)
 	}
 	return aggregator.finish()
-}
-
-// routedEventPayload 取事件里的第一条 data 行；[DONE] 之类非 JSON 结束标记返回空。
-func routedEventPayload(event []byte) []byte {
-	for _, line := range bytes.Split(event, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if !bytes.HasPrefix(line, []byte("data:")) {
-			continue
-		}
-		payload := bytes.TrimSpace(line[5:])
-		if bytes.Equal(payload, []byte("[DONE]")) || !json.Valid(payload) {
-			continue
-		}
-		return payload
-	}
-	return nil
 }
 
 // executeRouted 是 Messages/Responses 协议的执行入口（流式与非流式）。

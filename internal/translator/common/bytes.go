@@ -109,6 +109,20 @@ func ConvertJSONNodeKeys(node ojson.Result, transform func(string) string) []byt
 	return []byte(node.Raw)
 }
 
+// SSEDataPayload joins the data fields of one complete SSE event.
+func SSEDataPayload(event []byte) []byte {
+	var fields [][]byte
+	for line := range bytes.SplitSeq(event, []byte("\n")) {
+		if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			fields = append(fields, bytes.TrimPrefix(value, []byte(" ")))
+		}
+	}
+	if len(fields) == 1 {
+		return bytes.TrimSpace(fields[0])
+	}
+	return bytes.TrimSpace(bytes.Join(fields, []byte("\n")))
+}
+
 // SSEEventData builds one complete SSE frame. Each frame carries its own
 // blank-line terminator so concatenated frames stay separable downstream.
 func SSEEventData(event string, payload []byte) []byte {

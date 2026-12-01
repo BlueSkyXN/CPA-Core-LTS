@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
@@ -63,22 +62,20 @@ func flushResponsesSSE(w http.ResponseWriter) error {
 }
 
 type responsesSSEFramer struct {
-	pending              []byte
-	nextFramePrefix      []byte
-	nextFieldSuffix      []byte
-	syntheticBreaks      []int
-	outputItems          map[int][]byte
-	outputOrder          []int
-	unindexedOutputItems [][]byte
-	lastEvent            string
-	terminalEvent        string
-	terminalError        *interfaces.ErrorMessage
-	failureEvent         string
-	isCodexClient        bool
-	dataFrames           int
-	writeErr             error
-	canComplete          func() bool
-	plaintextTools       multiagentv2.PlaintextToolProvenance
+	pending         []byte
+	nextFramePrefix []byte
+	nextFieldSuffix []byte
+	syntheticBreaks []int
+	outputItems     translatorcommon.ResponsesOutputItems
+	lastEvent       string
+	terminalEvent   string
+	terminalError   *interfaces.ErrorMessage
+	failureEvent    string
+	isCodexClient   bool
+	dataFrames      int
+	writeErr        error
+	canComplete     func() bool
+	plaintextTools  multiagentv2.PlaintextToolProvenance
 }
 
 func (f *responsesSSEFramer) WriteChunk(w io.Writer, chunk []byte) {
@@ -337,9 +334,9 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 
 	switch eventType {
 	case "response.output_item.done":
-		f.recordOutputItem(payload)
+		f.outputItems.RecordDone(ojson.ParseBytes(payload))
 	case "response.completed":
-		repaired := f.repairCompletedPayload(payload)
+		repaired := f.outputItems.RestoreTerminal(payload)
 		if !bytes.Equal(repaired, payload) {
 			return responsesSSEFrameWithData(frame, repaired)
 		}
@@ -457,7 +454,7 @@ func (f *responsesSSEFramer) repairErrorPayload(payload []byte) []byte {
 	if failureEvent == "response.failed" {
 		chunk := handlers.BuildOpenAIResponsesStreamFailedChunk(status, errText, seq)
 		if isResponseFailedPayload && ojson.GetBytesNoCopy(payload, "response").IsObject() {
-			repaired := f.repairCompletedPayload(payload)
+			repaired := f.outputItems.RestoreTerminal(payload)
 			respDoc := ojson.NewDoc([]byte(ojson.GetBytesNoCopy(repaired, "response").Raw))
 			_ = respDoc.Set("status", "failed")
 			if sanitizedErr := ojson.GetBytesNoCopy(chunk, "response.error"); sanitizedErr.Exists() {
@@ -639,70 +636,6 @@ func responsesSSEFrameWithData(frame, payload []byte) []byte {
 	}
 	out.WriteByte('\n')
 	return out.Bytes()
-}
-
-func (f *responsesSSEFramer) recordOutputItem(payload []byte) {
-	var fieldsBuf [2]ojson.Result
-	fields := ojson.GetManyBytesNoCopy(fieldsBuf[:0], payload, "item", "output_index")
-	item := fields[0]
-	if !item.Exists() || !item.IsObject() || item.Get("type").String() == "" {
-		return
-	}
-
-	if outputIndex := fields[1]; outputIndex.Exists() {
-		index := int(outputIndex.Int())
-		if f.outputItems == nil {
-			f.outputItems = make(map[int][]byte)
-		}
-		if _, exists := f.outputItems[index]; !exists {
-			f.outputOrder = append(f.outputOrder, index)
-		}
-		f.outputItems[index] = append([]byte(nil), item.Raw...)
-		return
-	}
-
-	f.unindexedOutputItems = append(f.unindexedOutputItems, append([]byte(nil), item.Raw...))
-}
-
-func (f *responsesSSEFramer) repairCompletedPayload(payload []byte) []byte {
-	if len(f.outputOrder) == 0 && len(f.unindexedOutputItems) == 0 {
-		return payload
-	}
-	output := ojson.GetBytesNoCopy(payload, "response.output")
-	if output.Exists() && (!output.IsArray() || len(output.Array()) > 0) {
-		return payload
-	}
-
-	var outputJSON bytes.Buffer
-	outputJSON.WriteByte('[')
-	indexes := append([]int(nil), f.outputOrder...)
-	sort.Ints(indexes)
-	written := 0
-	for _, index := range indexes {
-		item, ok := f.outputItems[index]
-		if !ok {
-			continue
-		}
-		if written > 0 {
-			outputJSON.WriteByte(',')
-		}
-		outputJSON.Write(item)
-		written++
-	}
-	for _, item := range f.unindexedOutputItems {
-		if written > 0 {
-			outputJSON.WriteByte(',')
-		}
-		outputJSON.Write(item)
-		written++
-	}
-	outputJSON.WriteByte(']')
-
-	repaired, err := ojson.SetRawBytes(payload, "response.output", outputJSON.Bytes())
-	if err != nil {
-		return payload
-	}
-	return repaired
 }
 
 func responsesSSEFrameLen(chunk []byte) int {
