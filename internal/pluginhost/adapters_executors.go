@@ -747,10 +747,14 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 			return preparedExecutorCall{}, errThinking
 		}
 	}
-	if thinkingDoc != doc {
+	// LTS: the effort policy returns a rebuilt document instead of mutating in
+	// place, so only the wrapped Gemini case writes back into the envelope.
+	if wrappedGemini {
 		if errSet := doc.SetRaw("request", thinkingDoc.String()); errSet != nil {
 			return preparedExecutorCall{}, errSet
 		}
+	} else {
+		doc = thinkingDoc
 	}
 	// Payload rules match the suffix-free model and canonical client format.
 	// The approved model field is restored after these rules run.
