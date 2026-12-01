@@ -20,7 +20,7 @@ const exportCacheTTL = 4 * time.Minute
 var ErrQueryExportBusy = errors.New("usage export query busy")
 var errExportIndexLarge = errors.New("usage export index capacity exceeded")
 
-// 索引只引用 append-only 存储中的位置，不复制完整明细，也不固定旧 slice backing array。
+// 桶内偏移仅在该查询的淘汰计数仍匹配时有效。
 type exportRef struct {
 	api, model string
 	bucket     *modelStats
