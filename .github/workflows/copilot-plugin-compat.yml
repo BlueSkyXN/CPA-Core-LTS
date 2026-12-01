@@ -8,8 +8,12 @@ on:
   pull_request:
     paths:
       - '.github/workflows/copilot-plugin-compat.yml'
+      - 'internal/api/**'
+      - 'internal/config/**'
       - 'internal/pluginhost/**'
       - 'internal/registry/**'
+      - 'internal/watcher/**'
+      - 'sdk/api/**'
       - 'sdk/pluginabi/**'
       - 'sdk/pluginapi/**'
       - 'sdk/cliproxy/**'

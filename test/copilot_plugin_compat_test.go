@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -18,15 +19,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+	coreapi "github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
-	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 // 已发布 Copilot 插件兼容检查的固定坐标：动态库必须从该历史树构建，
@@ -136,6 +139,8 @@ func TestCopilotPluginCompatHelper(t *testing.T) {
 	var failNextStream atomic.Bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
+		case "/fixture-xai-version":
+			fmt.Fprint(w, `{"version":"1.0.0"}`)
 		case "/login/device/code":
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(w, `{"device_code":"dc-fixture-secret","user_code":"ABCD-1234","verification_uri":%q,"expires_in":900,"interval":0.01}`, "https://github.com/login/device")
@@ -195,7 +200,9 @@ func TestCopilotPluginCompatHelper(t *testing.T) {
 
 	// 阶段 A：候选宿主加载旧库，插件自报版本必须仍是已发布的 0.1.4。
 	pluginDir := filepath.Dir(library)
-	cfg := copilotCompatConfig(t, pluginDir, upstream.URL)
+	authDir := t.TempDir()
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := copilotCompatConfig(t, configPath, authDir, pluginDir, upstream.URL)
 	host := pluginhost.New()
 	host.ApplyConfig(ctx, cfg)
 	if !host.PluginRegistered("copilot") {
@@ -238,7 +245,6 @@ func TestCopilotPluginCompatHelper(t *testing.T) {
 	report("login-octocat-account")
 
 	// 阶段 C：旧账号落盘后用真实 FileTokenStore 读取，验证旧凭据文件兼容。
-	authDir := t.TempDir()
 	authPath := filepath.Join(authDir, poll.Auth.FileName)
 	if errWrite := os.WriteFile(authPath, poll.Auth.StorageJSON, 0o600); errWrite != nil {
 		t.Fatal(errWrite)
@@ -263,69 +269,82 @@ func TestCopilotPluginCompatHelper(t *testing.T) {
 	report("old-account-read-from-file")
 	host.ShutdownAll()
 
-	// 阶段 D：宿主重启（旧库卸载后重新加载），旧账号再次从文件读出并列出模型目录。
-	restarted := pluginhost.New()
-	defer restarted.ShutdownAll()
-	restarted.ApplyConfig(ctx, copilotCompatConfig(t, pluginDir, upstream.URL))
-	if !restarted.PluginRegistered("copilot") {
-		t.Fatal("released copilot library did not reload after restart")
+	// 服务从落盘的旧账号恢复目录，后续请求通过公开 HTTP 路由选择账号。
+	wantIndex := oldAuth.EnsureIndex()
+	if wantIndex == "" {
+		t.Fatal("old account has no stable auth index")
 	}
-	sdkauth.RegisterPluginAuthParser(restarted)
-	restartedStore := sdkauth.NewFileTokenStore()
-	restartedStore.SetBaseDir(authDir)
-	relisted, errRelist := restartedStore.List(ctx)
-	if errRelist != nil {
-		t.Fatalf("re-read old account file: %v", errRelist)
+	registry.SetLocalModelCatalogs(true)
+	defer helps.OverrideXAINPMRegistryURLForTest(upstream.URL + "/fixture-xai-version")()
+	sdkauth.RegisterTokenStore(store)
+	var handler http.Handler
+	ready := make(chan struct{})
+	service, errBuild := cliproxy.NewBuilder().WithConfig(cfg).WithConfigPath(configPath).
+		WithServerOptions(coreapi.WithEngineConfigurator(func(engine *gin.Engine) { handler = engine })).
+		WithHooks(cliproxy.Hooks{OnAfterStart: func(*cliproxy.Service) { close(ready) }}).Build()
+	if errBuild != nil {
+		t.Fatal(errBuild)
 	}
-	var auth *coreauth.Auth
-	for _, candidate := range relisted {
-		if candidate.Provider == "copilot" {
-			auth = candidate
-			break
+	runCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var runErr error
+	go func() {
+		defer close(done)
+		runErr = service.Run(runCtx)
+	}()
+	defer func() {
+		stop()
+		<-done
+		if runErr != nil && !errors.Is(runErr, context.Canceled) {
+			t.Errorf("service stopped: %v", runErr)
 		}
+	}()
+	select {
+	case <-ready:
+	case <-done:
+		t.Fatalf("service startup: %v", runErr)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
-	if auth == nil {
-		t.Fatalf("old account lost after restart: listed=%d", len(relisted))
+	deadline := time.Now().Add(8 * time.Second)
+	for !modelRegistry.ClientSupportsModel(oldAuth.ID, "gpt-5-codex") {
+		if time.Now().After(deadline) {
+			var ids []string
+			for _, model := range modelRegistry.GetModelsForClient(oldAuth.ID) {
+				ids = append(ids, model.ID)
+			}
+			t.Fatalf("service did not publish the bare Copilot model for %s: %v", oldAuth.ID, ids)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	// Index 与 disable_cooling 是运行期调度属性，与已发布凭据格式无关。
-	auth.Index = "fixture-index"
-	auth.Metadata["disable_cooling"] = true
-	manager := coreauth.NewManager(nil, nil, nil)
-	restarted.RegisterExecutors(manager, modelRegistry)
-	restarted.SetAuthManager(manager)
-	executor, ok := manager.Executor("copilot")
-	if !ok {
-		t.Fatal("released copilot executor was not registered after restart")
+	models := modelRegistry.GetModelsForClient(oldAuth.ID)
+	if len(models) != 4 || !slices.ContainsFunc(models, func(m *registry.ModelInfo) bool {
+		return m != nil && m.ID == "gpt-5-codex" && m.DisplayName == "GPT-5 Codex"
+	}) || catalogCalls.Load() != 1 {
+		t.Fatalf("restart catalog: %d registered models, %d account fetches", len(models), catalogCalls.Load())
 	}
-	auth, errRegister := manager.Register(ctx, auth)
-	if errRegister != nil {
-		t.Fatal(errRegister)
+	list := copilotCompatHTTP(ctx, handler, http.MethodGet, "/v1/models", "")
+	var published struct{ Data []struct{ ID string } }
+	if list.Code != http.StatusOK || json.Unmarshal(list.Body.Bytes(), &published) != nil ||
+		!slices.ContainsFunc(published.Data, func(m struct{ ID string }) bool { return m.ID == "gpt-5-codex" }) {
+		t.Fatalf("public model list HTTP %d: %s", list.Code, list.Body)
 	}
-	models := restarted.ModelsForAuth(ctx, auth)
-	if models.Err != nil || len(models.Models) != 4 || models.Models[0].ID != "gpt-5-codex" || models.Models[0].DisplayName != "GPT-5 Codex" {
-		t.Fatalf("restart catalog failed: %v models=%#v", models.Err, models.Models)
-	}
-	if catalogCalls.Load() != 1 {
-		t.Fatalf("catalog fetches = %d, want exactly one post-restart fetch", catalogCalls.Load())
-	}
-	modelRegistry.RegisterClient(auth.ID, "copilot", models.Models)
-	defer modelRegistry.UnregisterClient(auth.ID)
 	report("restart-catalog")
 
 	// 阶段 E：Chat 工具续接（tool_calls → tool result → 最终回答），usage 记录模型与 auth_index。
-	first := copilotCompatExecute(t, ctx, executor, auth, `{"model":"gpt-5-codex","messages":[{"role":"user","content":"lookup Paris"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}`)
+	first := copilotCompatExecute(t, ctx, handler, `{"model":"gpt-5-codex","messages":[{"role":"user","content":"lookup Paris"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}`)
 	if !bytes.Contains(first, []byte(`"tool_calls"`)) || !bytes.Contains(first, []byte("lookup")) {
 		t.Fatalf("tool call response lost tool_calls: %s", first)
 	}
-	second := copilotCompatExecute(t, ctx, executor, auth, `{"model":"gpt-5-codex","messages":[{"role":"user","content":"lookup Paris"},{"role":"assistant","tool_calls":[{"id":"call-fixture","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Paris\"}"}}]},{"role":"tool","tool_call_id":"call-fixture","content":"fixture result"}]}`)
-	if !bytes.Contains(second, []byte("tool-result-ok")) {
+	second := copilotCompatExecute(t, ctx, handler, `{"model":"gpt-5-codex","messages":[{"role":"user","content":"lookup Paris"},{"role":"assistant","tool_calls":[{"id":"call-fixture","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Paris\"}"}}]},{"role":"tool","tool_call_id":"call-fixture","content":"fixture result"}]}`)
+	if chatCalls.Load() != 2 || !bytes.Contains(second, []byte("tool-result-ok")) {
 		t.Fatalf("tool continuation lost final answer: %s", second)
 	}
 	report("chat-tool-continuation")
 	for range 2 {
 		select {
 		case record := <-sink.records:
-			if record.Failed || record.Model != "gpt-5-codex" || record.AuthIndex != "fixture-index" || record.Detail.TotalTokens != 12 {
+			if record.Failed || record.Model != "gpt-5-codex" || record.AuthIndex != wantIndex || record.Detail.TotalTokens != 12 {
 				t.Fatalf("success usage attribution failed: model=%s index=%s tokens=%d failed=%v record=%#v",
 					record.Model, record.AuthIndex, record.Detail.TotalTokens, record.Failed, record)
 			}
@@ -337,22 +356,14 @@ func TestCopilotPluginCompatHelper(t *testing.T) {
 
 	// 阶段 F：截断流必须暴露错误，且失败用量只记账一次。
 	failNextStream.Store(true)
-	failed, errStream := executor.ExecuteStream(ctx, auth,
-		coreexecutor.Request{Model: "gpt-5-codex", Payload: []byte(`{"messages":[{"role":"user","content":"fixture failure"}]}`)},
-		coreexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAI, Metadata: map[string]any{coreexecutor.RequestIDMetadataKey: "copilot-compat-failed"}})
-	if errStream != nil {
-		t.Fatal(errStream)
-	}
-	sawError := false
-	for chunk := range failed.Chunks {
-		sawError = sawError || chunk.Err != nil
-	}
-	if !sawError {
-		t.Fatal("truncated stream did not surface an error")
+	failed := copilotCompatHTTP(ctx, handler, http.MethodPost, "/v1/chat/completions",
+		`{"model":"gpt-5-codex","stream":true,"messages":[{"role":"user","content":"fixture failure"}]}`)
+	if !bytes.Contains(failed.Body.Bytes(), []byte(`"error"`)) {
+		t.Fatalf("truncated HTTP stream did not report an error: %d %s", failed.Code, failed.Body)
 	}
 	select {
 	case record := <-sink.records:
-		if !record.Failed || record.Model != "gpt-5-codex" || record.AuthIndex != "fixture-index" || record.Detail.TotalTokens != 12 {
+		if !record.Failed || record.Model != "gpt-5-codex" || record.AuthIndex != wantIndex || record.Detail.TotalTokens != 12 {
 			t.Fatalf("failed usage attribution: %#v", record)
 		}
 	case <-time.After(2 * time.Second):
@@ -392,34 +403,52 @@ func TestCopilotPluginCompatHelper(t *testing.T) {
 	report("invalid-library-rejected")
 }
 
-func copilotCompatConfig(t *testing.T, pluginDir, upstreamURL string) *config.Config {
+func copilotCompatConfig(t *testing.T, path, authDir, pluginDir, upstreamURL string) *config.Config {
 	t.Helper()
-	raw := fmt.Sprintf(`plugins:
+	raw := fmt.Sprintf(`server:
+  host: "127.0.0.1"
+  port: 0
+oauth:
+  auth-dir: %q
+access:
+  api-keys: ["fixture-client-key"]
+plugins:
   enabled: true
   dir: %q
   configs:
     copilot:
       enabled: true
+      permissions: {auth-read: true}
       github_endpoint: %s
       github_api_endpoint: %s
       copilot_api_endpoint: %s
-`, pluginDir, upstreamURL, upstreamURL, upstreamURL)
-	cfg, err := config.ParseConfigBytes([]byte(raw))
+`, authDir, pluginDir, upstreamURL, upstreamURL, upstreamURL)
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadConfig(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return cfg
 }
 
-func copilotCompatExecute(t *testing.T, ctx context.Context, executor coreauth.ProviderExecutor, auth *coreauth.Auth, payload string) []byte {
+func copilotCompatHTTP(ctx context.Context, handler http.Handler, method, path, payload string) *httptest.ResponseRecorder {
+	req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer fixture-client-key")
+	req.Header.Set("Content-Type", "application/json")
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	return res
+}
+
+func copilotCompatExecute(t *testing.T, ctx context.Context, handler http.Handler, payload string) []byte {
 	t.Helper()
-	result, err := executor.Execute(ctx, auth,
-		coreexecutor.Request{Model: "gpt-5-codex", Payload: []byte(payload)},
-		coreexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Metadata: map[string]any{coreexecutor.RequestIDMetadataKey: "copilot-compat-chat"}})
-	if err != nil {
-		t.Fatalf("chat execute: %v", err)
+	res := copilotCompatHTTP(ctx, handler, http.MethodPost, "/v1/chat/completions", payload)
+	if res.Code != http.StatusOK {
+		t.Fatalf("chat HTTP %d: %s", res.Code, res.Body)
 	}
-	return result.Payload
+	return res.Body.Bytes()
 }
 
 func hasRole(messages []map[string]any, role string) bool {
