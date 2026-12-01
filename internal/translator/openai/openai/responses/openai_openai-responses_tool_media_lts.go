@@ -20,6 +20,7 @@ type responsesToolMediaTracker struct {
 	outputCounts          map[string]int
 	deferredMessages      [][]byte
 	pendingToolMedia      [][][]byte
+	toolMedia             chatToolMediaMode
 }
 
 func newResponsesToolMediaTracker(rawInputArray []ojson.Result) (*responsesToolMediaTracker, []ojson.Result) {
@@ -185,7 +186,7 @@ func (t *responsesToolMediaTracker) handleToolOutput(
 			t.matchedOutputsPending--
 		}
 		if output := item.Get("output"); output.Exists() {
-			fileParts, errToolOut := setContent(toolMessageDoc, output, true)
+			fileParts, errToolOut := setContent(toolMessageDoc, output, t.toolMedia)
 			if errToolOut != nil {
 				errOut = errToolOut
 			}
@@ -213,17 +214,18 @@ func (t *responsesToolMediaTracker) extraAmbiguousIDs() []string {
 	return extraAmbiguous
 }
 
-func relayChatToolOutputImages(structuredContent ojson.Result, relayImages bool) ([][]byte, [][]byte) {
+func relayChatToolOutputImages(structuredContent ojson.Result, mode chatToolMediaMode) ([][]byte, [][]byte) {
+	relayImages := mode == relayToolFiles
 	contentItems := make([][]byte, 0, len(structuredContent.Array()))
 	relayItems := make([][]byte, 0, 2)
 	for _, item := range structuredContent.Array() {
 		if itemType := item.Get("type").String(); relayImages && (itemType == "image_url" || itemType == "input_image") {
-			if relayPart := chatToolOutputContentPart(item); relayPart != nil {
+			if relayPart := chatToolOutputContentPart(item, mode); relayPart != nil {
 				relayItems = append(relayItems, relayPart)
 				continue
 			}
 		}
-		contentItems = append(contentItems, chatToolOutputContentPart(item))
+		contentItems = append(contentItems, chatToolOutputContentPart(item, mode))
 	}
 	if len(relayItems) > 0 {
 		contentItems = append(contentItems, []byte(`{"type":"text","text":"[Tool images are included in a following user message.]"}`))

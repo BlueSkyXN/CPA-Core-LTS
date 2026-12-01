@@ -711,14 +711,18 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 		if !m.HomeEnabled() {
 			observeSelectionCooldownDeadline(&selectionCooldownDeadline, errStream, time.Now())
 		}
-		if hasUpstreamExecutionAttempt(errStream) {
-			preferredUpstreamErr = errStream
+		if upstreamAttempted {
+			if isDirectStreamTerminalError(errStream) {
+				preferredUpstreamErr = errStream
+			} else {
+				syncPreferredUpstreamError(&preferredUpstreamErr, errStream)
+			}
 		}
 		if m.HomeEnabled() && retryRoundPending {
 			if wait, okWait := pendingHomeRetryRoundDelay(errStream, maxWait, &homeRetryLimit, pinnedAuthIDFromMetadata(opts.Metadata) == ""); okWait && m.homeRetryAllowed(retryRound-1, homeRetryLimit) {
 				if retryRoundWaited {
 					errOut := unwrapExecutionBoundaryError(errStream)
-					if pinnedThread && !isRequestStopError(errStream) {
+					if pinnedThread {
 						errOut = claudeThreadReplayError(errOut)
 					}
 					return nil, errOut
@@ -891,7 +895,7 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 				return nil, errCtx
 			}
 		}
-		if preferredUpstreamErr != nil && (!m.HomeEnabled() || isHomeRetryRoundExhausted(lastErr)) {
+		if preferredUpstreamErr != nil && !isDirectStreamTerminalError(lastErr) && (!m.HomeEnabled() || isHomeRetryRoundExhausted(lastErr)) {
 			lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		}
 		lastErr = unwrapExecutionBoundaryError(lastErr)
@@ -1100,6 +1104,12 @@ func allModelStatesClean(auth *Auth) bool {
 // non-resettable or zero-deadline warnings.
 func recomputeAggregatedAvailability(auth *Auth, now time.Time) {
 	if auth == nil {
+		return
+	}
+	// Upstream (issue7756): a terminal unauthorized credential stays blocked until its
+	// tokens change; model-level reconciliation must not make it selectable again.
+	if hasUnauthorizedAuthFailure(auth) {
+		auth.Unavailable = true
 		return
 	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {

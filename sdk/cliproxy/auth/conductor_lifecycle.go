@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	log "github.com/sirupsen/logrus"
 )
@@ -222,6 +223,16 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 	if m.authEpochs == nil {
 		m.authEpochs = make(map[string]uint64)
 	}
+	if m.authEpochs[auth.ID] != 0 && strings.EqualFold(auth.Provider, "antigravity") {
+		// Invalidate the old snapshot before saving the replacement. The auth
+		// mutation gate also excludes publication from the old registration.
+		m.mu.Unlock()
+		if errInvalidate := invalidateLocalAntigravityModelEnums(ctx, auth); errInvalidate != nil {
+			return nil, fmt.Errorf("register auth %s: invalidate model enums: %w", auth.ID, errInvalidate)
+		}
+		auth.antigravityEnumRegistration = newAntigravityEnumRegistration()
+		m.mu.Lock()
+	}
 	if existing, exists := m.auths[auth.ID]; exists && existing != nil && existing.RegistrationEpoch > m.authEpochs[auth.ID] {
 		m.authEpochs[auth.ID] = existing.RegistrationEpoch
 	}
@@ -229,6 +240,9 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 		m.authEpochs[auth.ID] = auth.RegistrationEpoch
 	}
 	m.authEpochs[auth.ID]++
+	if auth.RegistrationEpoch != 0 {
+		auth.CopilotCatalog = nil
+	}
 	auth.RegistrationEpoch = m.authEpochs[auth.ID]
 	if existing, exists := m.auths[auth.ID]; exists && existing != nil {
 		auth.CredentialVersion = max(auth.CredentialVersion, existing.CredentialVersion) + 1
@@ -279,34 +293,6 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 	return auth.Clone(), nil
 }
 
-// UpdatePreparedAuth atomically merges request preparation results into the latest runtime auth
-// under the manager lock, preserving concurrent modifications without modifying refresh lifecycle fields.
-func (m *Manager) UpdatePreparedAuth(ctx context.Context, base, updated *Auth) (*Auth, error) {
-	saved, _, err := m.updateFromAsyncWithMode(ctx, base, updated, updateModePrepare)
-	return saved, err
-}
-
-// UpdateRefreshedAuth atomically merges refresh results into the latest runtime auth
-// under the manager lock, preserving concurrent modifications (proxy_url, notes, weights, etc.).
-func (m *Manager) UpdateRefreshedAuth(ctx context.Context, base, updated *Auth) (*Auth, error) {
-	saved, _, err := m.updateFromAsyncWithMode(ctx, base, updated, updateModeRefresh)
-	return saved, err
-}
-
-// Update replaces an existing auth entry and notifies hooks.
-func (m *Manager) Update(ctx context.Context, auth *Auth) (*Auth, error) {
-	saved, _, err := m.update(ctx, auth, 0, false)
-	return saved, err
-}
-
-func (m *Manager) updateIfGeneration(ctx context.Context, auth *Auth, expectedGeneration uint64) (*Auth, bool, error) {
-	return m.update(ctx, auth, expectedGeneration, true)
-}
-
-func (m *Manager) update(ctx context.Context, auth *Auth, expectedGeneration uint64, requireGeneration bool) (*Auth, bool, error) {
-	return m.updateWithBase(ctx, auth, expectedGeneration, requireGeneration, nil, updateModeReplace)
-}
-
 type updateAuthMode int
 
 const (
@@ -315,8 +301,34 @@ const (
 	updateModePrepare
 )
 
-// updateFromAsync applies only changes made by refresh/preparation since base.
-// The private lifecycle generation and public registration epoch remain fences.
+// UpdatePreparedAuth atomically merges request preparation results into the latest runtime auth
+// under the manager lock, preserving concurrent modifications without modifying refresh lifecycle fields.
+func (m *Manager) UpdatePreparedAuth(ctx context.Context, base, updated *Auth) (*Auth, error) {
+	return m.updateInternal(ctx, base, updated, updateModePrepare)
+}
+
+func (m *Manager) updatePreparedAuthStrict(ctx context.Context, base, updated *Auth) (*Auth, bool, bool, error) {
+	return m.updateInternalWithStatus(ctx, base, updated, updateModePrepare, true)
+}
+
+// UpdateRefreshedAuth atomically merges refresh results into the latest runtime auth
+// under the manager lock, preserving concurrent modifications (proxy_url, notes, weights, etc.).
+func (m *Manager) UpdateRefreshedAuth(ctx context.Context, base, updated *Auth) (*Auth, error) {
+	return m.updateInternal(ctx, base, updated, updateModeRefresh)
+}
+
+func (m *Manager) updateRefreshedAuthWithStatus(ctx context.Context, base, updated *Auth) (*Auth, bool, bool, error) {
+	return m.updateInternalWithStatus(ctx, base, updated, updateModeRefresh, false)
+}
+
+// Update replaces an existing auth entry and notifies hooks.
+func (m *Manager) Update(ctx context.Context, auth *Auth) (*Auth, error) {
+	return m.updateInternal(ctx, nil, auth, updateModeReplace)
+}
+
+// LTS: updateFromAsync applies only changes made by refresh/preparation since base.
+// The private lifecycle generation and the public registration epoch remain fences;
+// both are checked inside the shared locked core whenever a base snapshot is supplied.
 func (m *Manager) updateFromAsync(ctx context.Context, base, updated *Auth) (*Auth, bool, error) {
 	return m.updateFromAsyncWithMode(ctx, base, updated, updateModeReplace)
 }
@@ -328,7 +340,8 @@ func (m *Manager) updateFromAsyncWithMode(ctx context.Context, base, updated *Au
 	if base.ID != updated.ID || base.Provider != updated.Provider {
 		return nil, false, authLifecycleChangedError()
 	}
-	return m.updateWithBase(ctx, updated, base.generation, true, base, mode)
+	saved, applied, _, err := m.updateInternalWithStatus(ctx, base, updated, mode, false)
+	return saved, applied, err
 }
 
 // Modify loads the latest auth for id while holding the per-auth mutation gate,
@@ -378,20 +391,25 @@ func (m *Manager) Modify(ctx context.Context, id string, expectedEpoch uint64, e
 	return committedAuth, errUpdate == nil && didCommit && committedAuth != nil, errUpdate
 }
 
-func (m *Manager) updateWithBase(ctx context.Context, auth *Auth, expectedGeneration uint64, requireGeneration bool, base *Auth, mode updateAuthMode) (*Auth, bool, error) {
+func (m *Manager) updateInternal(ctx context.Context, base, auth *Auth, mode updateAuthMode) (*Auth, error) {
+	committedAuth, _, _, err := m.updateInternalWithStatus(ctx, base, auth, mode, false)
+	return committedAuth, err
+}
+
+func (m *Manager) updateInternalWithStatus(ctx context.Context, base, auth *Auth, mode updateAuthMode, strictPrepareVersion bool) (*Auth, bool, bool, error) {
 	if auth == nil || auth.ID == "" {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	releaseMutation, errMutation := m.lockAuthMutationContext(ctx, auth.ID)
 	if errMutation != nil {
-		return nil, false, errMutation
+		return nil, false, false, errMutation
 	}
-	committedAuth, didCommit, persistCooldown, err := m.updateInternalWithGenerationLocked(ctx, base, auth, mode, expectedGeneration, requireGeneration)
+	committedAuth, didCommit, baseSuperseded, persistCooldown, err := m.updateInternalLockedWithOptions(ctx, base, auth, mode, strictPrepareVersion)
 	releaseMutation()
 	if err == nil && didCommit && committedAuth != nil {
 		m.finishAuthUpdate(ctx, committedAuth, persistCooldown)
 	}
-	return committedAuth, didCommit, err
+	return committedAuth, didCommit, baseSuperseded, err
 }
 
 // finishAuthUpdate runs post-commit side effects after the per-auth mutation
@@ -423,17 +441,18 @@ func (m *Manager) finishAuthUpdate(ctx context.Context, committed *Auth, persist
 // The second return value reports whether this call actually committed new
 // state (versus returning the current snapshot for a discarded stale
 // update); only real commits may run post-commit side effects.
-func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mode updateAuthMode) (*Auth, bool, bool, error) {
-	return m.updateInternalWithGenerationLocked(ctx, base, auth, mode, 0, false)
+func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mode updateAuthMode) (committedAuth *Auth, committed bool, persistCooldown bool, err error) {
+	committedAuth, committed, _, persistCooldown, err = m.updateInternalLockedWithOptions(ctx, base, auth, mode, false)
+	return committedAuth, committed, persistCooldown, err
 }
 
-func (m *Manager) updateInternalWithGenerationLocked(ctx context.Context, base, auth *Auth, mode updateAuthMode, expectedGeneration uint64, requireGeneration bool) (committedAuth *Auth, committed bool, persistCooldown bool, err error) {
+func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, auth *Auth, mode updateAuthMode, strictPrepareVersion bool) (committedAuth *Auth, committed bool, baseSuperseded bool, persistCooldown bool, err error) {
 	if auth == nil || auth.ID == "" {
-		return nil, false, false, nil
+		return nil, false, false, false, nil
 	}
 	NormalizeCredentialMetadata(auth.Metadata)
 	if errWeight := ValidateAuthWeight(auth); errWeight != nil {
-		return nil, false, false, fmt.Errorf("update auth: %w", errWeight)
+		return nil, false, false, false, fmt.Errorf("update auth: %w", errWeight)
 	}
 	persistMetaMint := (mode == updateModePrepare || mode == updateModeRefresh) && strings.EqualFold(strings.TrimSpace(auth.Provider), "meta")
 	isFileSnapshot := mode == updateModeReplace && auth.HasFileSnapshot()
@@ -442,7 +461,7 @@ func (m *Manager) updateInternalWithGenerationLocked(ctx context.Context, base, 
 		existing, ok := m.auths[auth.ID]
 		m.mu.RUnlock()
 		if !ok || existing == nil {
-			return nil, false, false, nil
+			return nil, false, false, false, nil
 		}
 		// Validate file snapshot freshness under the per-auth mutation gate
 		// without holding m.mu across filesystem I/O.
@@ -450,25 +469,14 @@ func (m *Manager) updateInternalWithGenerationLocked(ctx context.Context, base, 
 			m.mu.RLock()
 			current := m.auths[auth.ID].Clone()
 			m.mu.RUnlock()
-			return current, false, false, nil
+			return current, false, false, false, nil
 		}
 	}
 	m.mu.Lock()
 	existing, ok := m.auths[auth.ID]
 	if !ok || existing == nil {
 		m.mu.Unlock()
-		return nil, false, false, nil
-	}
-	if base != nil && existing.RegistrationEpoch != base.RegistrationEpoch {
-		m.mu.Unlock()
-		return nil, false, false, authLifecycleChangedError()
-	}
-	if requireGeneration && existing.generation != expectedGeneration {
-		m.mu.Unlock()
-		if persistMetaMint {
-			return nil, false, false, authLifecycleChangedError()
-		}
-		return nil, false, false, nil
+		return nil, false, false, false, nil
 	}
 	if m.authEpochs == nil {
 		m.authEpochs = make(map[string]uint64)
@@ -478,17 +486,38 @@ func (m *Manager) updateInternalWithGenerationLocked(ctx context.Context, base, 
 	}
 	if (mode == updateModeRefresh || mode == updateModePrepare) && base != nil && existing.RegistrationEpoch != base.RegistrationEpoch {
 		m.mu.Unlock()
-		return nil, false, false, fmt.Errorf("update auth %s: stale registration epoch %d != %d", auth.ID, base.RegistrationEpoch, existing.RegistrationEpoch)
+		return nil, false, true, false, fmt.Errorf("update auth %s: stale registration epoch %d != %d", auth.ID, base.RegistrationEpoch, existing.RegistrationEpoch)
 	}
+	// LTS lifecycle fences: a replacement/refresh/preparation snapshot taken before the
+	// credential was re-registered must not be committed onto the new entry. The public
+	// registration epoch is checked first; the base snapshot's private generation is the
+	// expected generation for the credential itself.
+	if mode == updateModeReplace && base != nil && existing.RegistrationEpoch != base.RegistrationEpoch {
+		m.mu.Unlock()
+		return nil, false, false, false, authLifecycleChangedError()
+	}
+	if base != nil && existing.generation != base.generation {
+		m.mu.Unlock()
+		if persistMetaMint {
+			return nil, false, false, false, authLifecycleChangedError()
+		}
+		return nil, false, false, false, nil
+	}
+	baseSuperseded = base != nil && (existing.CredentialVersion != base.CredentialVersion || CredentialsChanged(base, existing))
 	// Do not let an in-flight refresh overwrite credentials committed after its snapshot.
-	if mode == updateModeRefresh && base != nil && (existing.CredentialVersion != base.CredentialVersion || CredentialsChanged(base, existing)) {
+	if mode == updateModeRefresh && baseSuperseded {
 		if auth.CodexRefreshPatch == nil || !auth.CodexRefreshPatch.CanApplyTo(existing.Metadata) {
 			current := existing.Clone()
 			m.mu.Unlock()
 			// Discarded stale refresh: committed=false so callers do not
 			// run finishAuthUpdate for a state this call did not change.
-			return current, false, false, nil
+			return current, false, true, false, nil
 		}
+	}
+	if mode == updateModePrepare && strictPrepareVersion && baseSuperseded {
+		current := existing.Clone()
+		m.mu.Unlock()
+		return current, false, true, false, nil
 	}
 	if mode == updateModeRefresh {
 		merged := MergeRefreshedAuth(base, existing, auth)
@@ -517,7 +546,7 @@ func (m *Manager) updateInternalWithGenerationLocked(ctx context.Context, base, 
 	}
 	if auth.RegistrationEpoch != 0 && auth.RegistrationEpoch < m.authEpochs[auth.ID] {
 		m.mu.Unlock()
-		return nil, false, false, fmt.Errorf("update auth %s: stale registration epoch %d < %d", auth.ID, auth.RegistrationEpoch, m.authEpochs[auth.ID])
+		return nil, false, true, false, fmt.Errorf("update auth %s: stale registration epoch %d < %d", auth.ID, auth.RegistrationEpoch, m.authEpochs[auth.ID])
 	}
 	if auth.RegistrationEpoch >= m.authEpochs[auth.ID] {
 		m.authEpochs[auth.ID] = auth.RegistrationEpoch
@@ -528,14 +557,26 @@ func (m *Manager) updateInternalWithGenerationLocked(ctx context.Context, base, 
 		auth.Index = existing.Index
 		auth.indexAssigned = existing.indexAssigned
 	}
-	now := time.Now()
-	sameProvider := strings.EqualFold(strings.TrimSpace(existing.Provider), strings.TrimSpace(auth.Provider))
 	if isFileSnapshot && auth.CreatedAt.IsZero() {
 		auth.CreatedAt = existing.CreatedAt
 	}
 	auth.Success = existing.Success
 	auth.Failed = existing.Failed
 	auth.recentRequests = existing.recentRequests
+	auth.antigravityEnumRegistration = existing.antigravityEnumRegistration
+	if existing.CopilotCatalog != nil || auth.CopilotCatalog != nil {
+		// An unversioned file reload or stale clone cannot replace newer discovery.
+		// A different account or upstream must discover its own permissions.
+		switch {
+		case existing.Provider != auth.Provider || auth.Disabled || auth.Status == StatusDisabled ||
+			authMetadataString(existing, "base_url") != authMetadataString(auth, "base_url") ||
+			authMetadataString(existing, "account_id") != authMetadataString(auth, "account_id") ||
+			authRefreshToken(existing) != authRefreshToken(auth):
+			auth.CopilotCatalog = copilot.UnavailableCatalog
+		case auth.CopilotCatalog == nil || auth.Generation < existing.Generation || isFileSnapshot:
+			auth.CopilotCatalog = existing.CopilotCatalog
+		}
+	}
 	if auth.Generation <= existing.Generation {
 		auth.Generation = existing.Generation + 1
 	} else {
@@ -552,6 +593,8 @@ func (m *Manager) updateInternalWithGenerationLocked(ctx context.Context, base, 
 		auth.CredentialVersion = existingVersion
 	}
 	cooldownStateChanged := false
+	now := time.Now()
+	sameProvider := strings.EqualFold(strings.TrimSpace(existing.Provider), strings.TrimSpace(auth.Provider))
 	if sameProvider {
 		auth.generation = existing.generation
 		if auth.generation == 0 {
@@ -595,84 +638,17 @@ func (m *Manager) updateInternalWithGenerationLocked(ctx context.Context, base, 
 				auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 				auth.forceCooldownUntil = existing.forceCooldownUntil
 				auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
-				auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
 				auth.credQuotaForceUntil = existing.credQuotaForceUntil
+				auth.credentialRetryAfter = existing.credentialRetryAfter
+				auth.nonAuthCredentialRetryAfter = existing.nonAuthCredentialRetryAfter
+				auth.nonAuthCredentialLastError = cloneError(existing.nonAuthCredentialLastError)
+				auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
 				auth.forceCooldownSeeded = existing.forceCooldownSeeded
 			}
-			auth.credentialRetryAfter = existing.credentialRetryAfter
-			applyPreservedRejectedTokens(existing, auth, mode == updateModeRefresh)
-			applyPreservedRenewalState(existing, auth, mode, now)
-			if (credChanged || mode == updateModeRefresh) && (auth.RejectedAccessToken == "" || authAccessToken(auth) != auth.RejectedAccessToken) {
-				auth.RefreshFailures = 0
-				if credChanged && mode != updateModeRefresh && auth.NextRefreshAfter.Equal(existing.NextRefreshAfter) {
-					if authHasUnchangedRejectedRefreshToken(auth) {
-						if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && exp.After(now) {
-							auth.NextRefreshAfter = exp
-						} else {
-							auth.NextRefreshAfter = time.Time{}
-						}
-					} else {
-						auth.NextRefreshAfter = time.Time{}
-					}
-				}
-				canServeWithAccessToken := !auth.RequiresSignIn || auth.HasValidAccessToken(now)
-				isAuthOrGrantFailure := hasUnauthorizedAuthFailure(existing) ||
-					existing.RequiresSignIn ||
-					(existing.RefreshError != nil && isTerminalRefreshError(existing, existing.RefreshError)) ||
-					(auth.LastError != nil && (isUnauthorizedError(auth.LastError) || isInvalidGrantResultError(auth.LastError) || isTerminalRefreshError(auth, auth.LastError)))
-				if canServeWithAccessToken && !auth.Quota.NextRecoverAt.After(now) &&
-					(isAuthOrGrantFailure || (auth.Unavailable && !auth.NextRetryAfter.After(now))) {
-					auth.Unavailable = false
-					auth.NextRetryAfter = time.Time{}
-					auth.cooldownRecordedSeq = 0
-					auth.forceCooldownUntil = time.Time{}
-					auth.quotaForceCooldownUntil = time.Time{}
-					auth.credentialRetryAfter = time.Time{}
-					auth.nonQuotaCooldownUntil = time.Time{}
-					auth.LastError = nil
-					auth.NextRetryAfter = time.Time{}
-					auth.StatusMessage = ""
-					auth.Status = StatusActive
-					cooldownStateChanged = true
-				} else if canServeWithAccessToken && isAuthOrGrantFailure && auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now) {
-					auth.Unavailable = true
-					if !auth.NextRetryAfter.After(now) {
-						auth.NextRetryAfter = auth.Quota.NextRecoverAt
-					}
-					auth.LastError = nil
-					auth.StatusMessage = auth.Quota.Reason
-					cooldownStateChanged = true
-				}
-				if canServeWithAccessToken {
-					resumed := clearUnauthorizedModelStates(auth, now)
-					if len(resumed) > 0 {
-						cooldownStateChanged = true
-					}
-				} else if auth.RequiresSignIn && !auth.HasValidAccessToken(now) {
-					auth.Unavailable = true
-					auth.Status = StatusError
-					if auth.StatusMessage == "" {
-						if existing.StatusMessage != "" {
-							auth.StatusMessage = existing.StatusMessage
-						} else {
-							auth.StatusMessage = "unauthorized (refresh token invalid)"
-						}
-					}
-					if auth.LastError == nil {
-						if existing.LastError != nil {
-							auth.LastError = cloneError(existing.LastError)
-						} else if auth.RefreshError != nil {
-							auth.LastError = refreshAccessError(auth, auth.RefreshError.Message, false, hasUnauthorizedAuthFailure(existing))
-							if auth.LastError.Code == "refresh_outcome_unknown" {
-								auth.StatusMessage = auth.LastError.Message
-							}
-						}
-					}
-				}
-			} else if hasUnauthorizedAuthFailure(existing) {
-				// Re-synthesizing the same credentials (metadata, note or model
-				// settings edits) must not revive a credential whose refresh token
-				// was rejected; only new credential material clears this state.
+			// LTS (terminal-unauthorized-same-credential-update): re-synthesizing the same
+			// credentials (metadata, note or model settings edits) must not revive a credential
+			// whose refresh token was rejected; only new credential material clears this state.
+			keepTerminalUnauthorized := func() {
 				auth.Unavailable = true
 				auth.Status = existing.Status
 				auth.StatusMessage = existing.StatusMessage
@@ -680,6 +656,145 @@ func (m *Manager) updateInternalWithGenerationLocked(ctx context.Context, base, 
 				auth.NextRefreshAfter = time.Time{}
 				auth.NextRetryAfter = time.Time{}
 				cooldownStateChanged = true
+			}
+			clearedAuthGrantRetry := false
+			if credChanged || mode == updateModeRefresh {
+				applyPreservedRejectedTokens(existing, auth, mode == updateModeRefresh)
+				applyPreservedRenewalState(existing, auth, mode, now)
+				if auth.RejectedAccessToken == "" || authAccessToken(auth) != auth.RejectedAccessToken {
+					auth.RefreshFailures = 0
+					if credChanged && mode != updateModeRefresh && auth.NextRefreshAfter.Equal(existing.NextRefreshAfter) {
+						if authHasUnchangedRejectedRefreshToken(auth) {
+							if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && exp.After(now) {
+								auth.NextRefreshAfter = exp
+							} else {
+								auth.NextRefreshAfter = time.Time{}
+							}
+						} else {
+							auth.NextRefreshAfter = time.Time{}
+						}
+					}
+					canServeWithAccessToken := !auth.RequiresSignIn || auth.HasValidAccessToken(now)
+					if canServeWithAccessToken {
+						preserveNonAuth := mode == updateModeRefresh ||
+							(credChanged && authRefreshToken(existing) != "" && authRefreshToken(existing) == authRefreshToken(auth))
+						if reconcileAuthGrantCooldownAfterRefresh(auth, existing, preserveNonAuth, now) {
+							clearedAuthGrantRetry = true
+							cooldownStateChanged = true
+						} else if !auth.Quota.NextRecoverAt.After(now) && auth.Unavailable && !auth.NextRetryAfter.After(now) && !auth.credentialRetryAfter.After(now) && !effectiveAuthForceUntil(auth).After(now) {
+							auth.Unavailable = false
+							auth.NextRetryAfter = time.Time{}
+							auth.cooldownRecordedSeq = 0
+							auth.forceCooldownUntil = time.Time{}
+							auth.quotaForceCooldownUntil = time.Time{}
+							auth.credentialRetryAfter = time.Time{}
+							auth.nonAuthCredentialRetryAfter = time.Time{}
+							auth.nonAuthCredentialLastError = nil
+							auth.nonQuotaCooldownUntil = time.Time{}
+							auth.LastError = nil
+							auth.StatusMessage = ""
+							auth.Status = StatusActive
+							cooldownStateChanged = true
+						}
+					}
+					if canServeWithAccessToken {
+						resumed := clearUnauthorizedModelStates(auth, now)
+						if len(resumed) > 0 {
+							cooldownStateChanged = true
+						}
+					} else if auth.RequiresSignIn && !auth.HasValidAccessToken(now) {
+						auth.Unavailable = true
+						auth.Status = StatusError
+						if auth.StatusMessage == "" {
+							if existing.StatusMessage != "" {
+								auth.StatusMessage = existing.StatusMessage
+							} else {
+								auth.StatusMessage = "unauthorized (refresh token invalid)"
+							}
+						}
+						if auth.LastError == nil {
+							if existing.LastError != nil {
+								auth.LastError = cloneError(existing.LastError)
+							} else if auth.RefreshError != nil {
+								auth.LastError = refreshAccessError(auth, auth.RefreshError.Message, false, hasUnauthorizedAuthFailure(existing))
+								if auth.LastError.Code == "refresh_outcome_unknown" {
+									auth.StatusMessage = auth.LastError.Message
+								}
+							}
+						}
+					}
+				} else if hasUnauthorizedAuthFailure(existing) {
+					keepTerminalUnauthorized()
+				}
+			} else {
+				applyPreservedRejectedTokens(existing, auth, false)
+				applyPreservedRenewalState(existing, auth, mode, now)
+				if hasUnauthorizedAuthFailure(existing) {
+					keepTerminalUnauthorized()
+				}
+			}
+			// A refresh that confirms quota restoration (issue #6690) releases the
+			// credential-wide cooldown early; otherwise the active credential
+			// quota below is preserved exactly as before.
+			devinQuotaRestored := mode == updateModeRefresh && applyDevinQuotaRestoration(auth, existing, now)
+			if devinQuotaRestored {
+				cooldownStateChanged = true
+			} else if existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
+				auth.Unavailable = existing.Unavailable
+				if clearedAuthGrantRetry {
+					auth.NextRetryAfter = existing.Quota.NextRecoverAt
+					if existing.forceCooldownUntil.After(auth.NextRetryAfter) {
+						auth.NextRetryAfter = existing.forceCooldownUntil
+					}
+					if auth.credentialRetryAfter.After(auth.NextRetryAfter) {
+						auth.NextRetryAfter = auth.credentialRetryAfter
+					}
+				} else {
+					auth.NextRetryAfter = existing.NextRetryAfter
+					if auth.credentialRetryAfter.After(auth.NextRetryAfter) {
+						auth.NextRetryAfter = auth.credentialRetryAfter
+					}
+				}
+				// Preserve cooldown fields; keep the newest observation snapshot.
+				observation := mergeQuotaObservation(auth.Quota, existing.Quota)
+				auth.Quota = existing.Quota
+				auth.Quota.ObservedAt = observation.ObservedAt
+				auth.Quota.Signals = observation.Signals
+				auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
+				auth.forceCooldownUntil = existing.forceCooldownUntil
+				auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
+				auth.credQuotaForceUntil = existing.credQuotaForceUntil
+				if !clearedAuthGrantRetry {
+					auth.credentialRetryAfter = existing.credentialRetryAfter
+					auth.nonAuthCredentialRetryAfter = existing.nonAuthCredentialRetryAfter
+					auth.nonAuthCredentialLastError = cloneError(existing.nonAuthCredentialLastError)
+					auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
+				}
+				auth.forceCooldownSeeded = existing.forceCooldownSeeded
+				if auth.Status == StatusActive {
+					auth.Status = existing.Status
+				}
+			} else if !credChanged && mode == updateModeReplace && existing.forceCooldownUntil.After(now) && !auth.NextRetryAfter.After(now) {
+				auth.Unavailable = existing.Unavailable
+				auth.NextRetryAfter = existing.NextRetryAfter
+				auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
+				auth.forceCooldownUntil = existing.forceCooldownUntil
+				auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
+				auth.credQuotaForceUntil = existing.credQuotaForceUntil
+				auth.credentialRetryAfter = existing.credentialRetryAfter
+				auth.nonAuthCredentialRetryAfter = existing.nonAuthCredentialRetryAfter
+				auth.nonAuthCredentialLastError = cloneError(existing.nonAuthCredentialLastError)
+				auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
+				auth.forceCooldownSeeded = existing.forceCooldownSeeded
+				if auth.LastError == nil && existing.LastError != nil {
+					auth.LastError = cloneError(existing.LastError)
+				}
+				if auth.StatusMessage == "" {
+					auth.StatusMessage = existing.StatusMessage
+				}
+				if auth.Status == StatusActive {
+					auth.Status = existing.Status
+				}
 			}
 		} else {
 			applyPreservedRejectedTokens(existing, auth, mode == updateModeRefresh)
@@ -697,54 +812,6 @@ func (m *Manager) updateInternalWithGenerationLocked(ctx context.Context, base, 
 						auth.NextRefreshAfter = time.Time{}
 					}
 				}
-			}
-		}
-		// A refresh that confirms quota restoration (issue #6690) releases the
-		// credential-wide cooldown early; otherwise the active credential
-		// quota below is preserved exactly as before.
-		devinQuotaRestored := mode == updateModeRefresh && applyDevinQuotaRestoration(auth, existing, now)
-		if devinQuotaRestored {
-			cooldownStateChanged = true
-		} else if existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
-			auth.Unavailable = existing.Unavailable
-			auth.NextRetryAfter = existing.NextRetryAfter
-			// Preserve cooldown fields; keep the newest observation snapshot.
-			observation := mergeQuotaObservation(auth.Quota, existing.Quota)
-			auth.Quota = existing.Quota
-			auth.Quota.ObservedAt = observation.ObservedAt
-			auth.Quota.Signals = observation.Signals
-			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
-			auth.forceCooldownUntil = existing.forceCooldownUntil
-			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
-			auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
-			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
-			auth.credQuotaForceUntil = existing.credQuotaForceUntil
-			auth.credentialRetryAfter = existing.credentialRetryAfter
-			auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
-			auth.forceCooldownSeeded = existing.forceCooldownSeeded
-			if auth.Status == StatusActive {
-				auth.Status = existing.Status
-			}
-		} else if !credChanged && mode == updateModeReplace && existing.forceCooldownUntil.After(now) && !auth.NextRetryAfter.After(now) {
-			auth.Unavailable = existing.Unavailable
-			auth.NextRetryAfter = existing.NextRetryAfter
-			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
-			auth.forceCooldownUntil = existing.forceCooldownUntil
-			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
-			auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
-			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
-			auth.credQuotaForceUntil = existing.credQuotaForceUntil
-			auth.credentialRetryAfter = existing.credentialRetryAfter
-			auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
-			auth.forceCooldownSeeded = existing.forceCooldownSeeded
-			if auth.LastError == nil && existing.LastError != nil {
-				auth.LastError = cloneError(existing.LastError)
-			}
-			if auth.StatusMessage == "" {
-				auth.StatusMessage = existing.StatusMessage
-			}
-			if auth.Status == StatusActive {
-				auth.Status = existing.Status
 			}
 		}
 	} else {
@@ -803,14 +870,14 @@ func (m *Manager) updateInternalWithGenerationLocked(ctx context.Context, base, 
 		// A minted Meta key must reach the store before requests can use it.
 		if persistMetaMint {
 			m.mu.Unlock()
-			return nil, false, false, fmt.Errorf("persist meta auth: %w", errPersist)
+			return nil, false, baseSuperseded, false, fmt.Errorf("persist meta auth: %w", errPersist)
 		}
 		// Ordinary persistence failures remain non-fatal, but never silent.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("failed to persist updated auth %s (%s): %v", auth.Provider, auth.ID, errPersist)
 	}
 	if m.authEpochs[auth.ID] != auth.RegistrationEpoch {
 		m.mu.Unlock()
-		return nil, false, false, fmt.Errorf("auth %s changed registration during persistence", auth.ID)
+		return nil, false, true, false, fmt.Errorf("auth %s changed registration during persistence", auth.ID)
 	}
 	if replacing {
 		// A queued job can finish during Save. Its deadline belongs to the old grant.
@@ -875,8 +942,9 @@ func (m *Manager) updateInternalWithGenerationLocked(ctx context.Context, base, 
 	}
 	m.mu.Unlock()
 	_ = schedulerSnapshot
-	return auth.Clone(), true, cooldownStateChanged, nil
+	return auth.Clone(), true, baseSuperseded, cooldownStateChanged, nil
 }
+
 func equalErrorPtr(a, b *Error) bool {
 	if a == nil && b == nil {
 		return true
@@ -1028,6 +1096,19 @@ func (m *Manager) Load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// A reload can also reintroduce an ID previously removed from this
+	// manager. Invalidate those registrations, not an ordinary warm startup.
+	var reintroduced []*Auth
+	m.mu.RLock()
+	for _, auth := range items {
+		if auth != nil && m.authEpochs[auth.ID] != 0 && m.auths[auth.ID] == nil && strings.EqualFold(auth.Provider, "antigravity") {
+			reintroduced = append(reintroduced, auth)
+		}
+	}
+	m.mu.RUnlock()
+	if errInvalidate := invalidateLocalAntigravityModelEnums(lockCtx, reintroduced...); errInvalidate != nil {
+		return fmt.Errorf("load auths: invalidate model enums: %w", errInvalidate)
+	}
 	m.mu.Lock()
 	now := time.Now()
 	previousAuths := m.auths
@@ -1056,14 +1137,19 @@ func (m *Manager) Load(ctx context.Context) error {
 		if len(auth.ModelStates) > 0 {
 			updateAggregatedAvailability(auth, now)
 		}
+		auth.CopilotCatalog = nil
+		knownRegistration := m.authEpochs[auth.ID] != 0
 		m.authEpochs[auth.ID] = max(m.authEpochs[auth.ID], auth.RegistrationEpoch) + 1
 		auth.RegistrationEpoch = m.authEpochs[auth.ID]
 		auth.Generation = 1
 		if prev, exists := previousAuths[auth.ID]; exists && prev != nil {
+			auth.antigravityEnumRegistration = prev.antigravityEnumRegistration
 			auth.CredentialVersion = max(auth.CredentialVersion, prev.CredentialVersion)
 			if CredentialsChanged(prev, auth) {
 				auth.CredentialVersion++
 			}
+		} else if knownRegistration && strings.EqualFold(auth.Provider, "antigravity") {
+			auth.antigravityEnumRegistration = newAntigravityEnumRegistration()
 		}
 		if auth.CredentialVersion == 0 {
 			auth.CredentialVersion = 1

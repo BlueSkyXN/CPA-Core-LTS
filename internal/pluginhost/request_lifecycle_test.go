@@ -223,7 +223,13 @@ func TestRPCRequestInterceptAfterAuthTerminateScopeRoundTrip(t *testing.T) {
 	if errRegister != nil {
 		t.Fatalf("registerRPCPlugin() error = %v", errRegister)
 	}
-	resp, errAfter := registered.Capabilities.RequestInterceptor.InterceptRequestAfterAuth(context.Background(), pluginapi.RequestInterceptRequest{
+	// LTS keeps RequestInterceptor source-compatible (`any`); the after-auth stage is
+	// reached through the narrower interface.
+	afterAuth, okAfter := registered.Capabilities.RequestInterceptor.(pluginapi.RequestInterceptorAfterAuth)
+	if !okAfter {
+		t.Fatalf("registered interceptor %T does not implement RequestInterceptorAfterAuth", registered.Capabilities.RequestInterceptor)
+	}
+	resp, errAfter := afterAuth.InterceptRequestAfterAuth(context.Background(), pluginapi.RequestInterceptRequest{
 		RequestID: "req-rpc",
 	})
 	if errAfter != nil {

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -1322,6 +1323,15 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 	selection.SelectionID = strings.TrimSpace(dispatch.SelectionID)
 	selection.CanonicalSessionID = sessionID
 	selection.ParentSessionID = parentSessionID
+	if lcpSessionID := sessionMetadataString(opts.Metadata, cliproxyexecutor.LCPAffinitySessionIDMetadataKey); lcpSessionID != "" {
+		selection.lcpAffinitySessionID = lcpSessionID
+		selection.sessionAffinityProvider = sessionMetadataString(opts.Metadata, cliproxyexecutor.SessionAffinityProviderMetadataKey)
+		selection.sessionAffinityModel = sessionMetadataString(opts.Metadata, cliproxyexecutor.SessionAffinityModelMetadataKey)
+		selection.lcpAccessGeneration, _ = opts.Metadata[cliproxyexecutor.LCPAccessGenerationMetadataKey].(uint64)
+		selection.isLCPFork, _ = opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
+		selection.isLCPCompaction, _ = opts.Metadata[cliproxyexecutor.IsCompactionMetadataKey].(bool)
+		selection.lcpNodeKind = sessionMetadataString(opts.Metadata, cliproxyexecutor.NodeKindMetadataKey)
+	}
 	return selection, nil
 }
 
@@ -1374,6 +1384,11 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	}
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 	selectionModel := authSelectionModelFromOptions(opts, routeModel)
+	selectionModelKey := canonicalModelKey(selectionModel)
+	routeModelKey := canonicalModelKey(routeModel)
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	registryRef := registry.GetGlobalRegistry()
+	now := time.Now()
 	var candidates []creditsCandidateEntry
 	m.mu.RLock()
 	if affinity, ok := m.selector.(*SessionAffinitySelector); ok && affinity != nil && affinity.rebindOnNever {
@@ -1386,16 +1401,27 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 		}
 	}
 	for _, auth := range m.auths {
-		if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
+		if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.RequiresSignIn ||
+			hasUnauthorizedAuthFailure(auth) || auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now) {
 			continue
 		}
 		if pinnedAuthID != "" && auth.ID != pinnedAuthID {
 			continue
 		}
+		if !eligibility.allows(auth) {
+			continue
+		}
 		if !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 			continue
 		}
-		if !strings.Contains(strings.ToLower(strings.TrimSpace(routeModel)), "claude") {
+		if selectionModelKey != "" && !m.authSupportsRouteModel(registryRef, auth, selectionModel) {
+			continue
+		}
+		if routeModelKey != "" && !sameCanonicalModelKey(routeModelKey, selectionModelKey) && !m.authSupportsRouteModel(registryRef, auth, routeModel) {
+			continue
+		}
+		targetModel := m.selectionModelKeyForAuth(auth, routeModel)
+		if !strings.Contains(strings.ToLower(strings.TrimSpace(targetModel)), "claude") {
 			continue
 		}
 		providerKey := executorKeyFromAuth(auth)
@@ -1411,11 +1437,10 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	}
 	m.mu.RUnlock()
 
-	now := time.Now()
 	var known []creditsCandidateEntry
 	var unknown []creditsCandidateEntry
 	for _, candidate := range candidates {
-		hint, okHint, errHint := GetAntigravityCreditsHintRequired(ctx, candidate.auth.ID)
+		hint, okHint, errHint := GetAntigravityCreditsHintForAuthRequired(ctx, candidate.auth)
 		if errHint != nil {
 			return nil, antigravityCreditsKVUnavailableError(errHint)
 		}
@@ -1585,8 +1610,8 @@ func parseAntigravityTextRetryHintDuration(lowerBody string) (time.Duration, boo
 	return total, true
 }
 
-func hasAntigravityShortRetryHint(err error, lowerBody string) bool {
-	if ra := retryAfterFromError(err); ra != nil && *ra < antigravityCreditsShortCooldownThreshold {
+func hasAntigravityShortRetryHint(retryAfter *time.Duration, lowerBody string) bool {
+	if retryAfter != nil && *retryAfter < antigravityCreditsShortCooldownThreshold {
 		return true
 	}
 	if d, ok := parseAntigravityTextRetryHintDuration(lowerBody); ok && d < antigravityCreditsShortCooldownThreshold {
@@ -1668,7 +1693,7 @@ func hasPositiveQuotaErrorMetadata(err error) bool {
 	return false
 }
 
-func isAntigravityCreditsQuota429(err error) bool {
+func isAntigravityCreditsQuota429(err error, retryAfter *time.Duration) bool {
 	if isTransientRateLimitError(err) || isCloudflareChallengeError(err) {
 		return false
 	}
@@ -1691,22 +1716,19 @@ func isAntigravityCreditsQuota429(err error) bool {
 			})
 		}
 		if sawRateLimitReason {
-			ra := retryAfterFromError(err)
-			return ra != nil && *ra >= antigravityCreditsShortCooldownThreshold
+			return retryAfter != nil && *retryAfter >= antigravityCreditsShortCooldownThreshold
 		}
 		if isAntigravityRateLimitCode(errorCodeFromError(err)) {
-			ra := retryAfterFromError(err)
-			return ra != nil && *ra >= antigravityCreditsShortCooldownThreshold
+			return retryAfter != nil && *retryAfter >= antigravityCreditsShortCooldownThreshold
 		}
 		codePaths := []string{"error.code", "error.type", "code", "type", "response.error.code", "response.error.type"}
 		for _, path := range codePaths {
 			if isAntigravityRateLimitCode(ojson.Get(body, path).String()) {
-				ra := retryAfterFromError(err)
-				return ra != nil && *ra >= antigravityCreditsShortCooldownThreshold
+				return retryAfter != nil && *retryAfter >= antigravityCreditsShortCooldownThreshold
 			}
 		}
 		msgLower := extractAntigravityJSONErrorMessageLower(body)
-		if hasAntigravityShortRetryHint(err, msgLower) || hasAntigravityRateLimitPhrase(msgLower) {
+		if hasAntigravityShortRetryHint(retryAfter, msgLower) || hasAntigravityRateLimitPhrase(msgLower) {
 			return false
 		}
 		if sawQuotaReason {
@@ -1722,19 +1744,18 @@ func isAntigravityCreditsQuota429(err error) bool {
 			return true
 		}
 		if strings.EqualFold(strings.TrimSpace(ojson.Get(body, "error.status").String()), "RESOURCE_EXHAUSTED") {
-			if ra := retryAfterFromError(err); ra != nil {
-				return *ra >= antigravityCreditsShortCooldownThreshold
+			if retryAfter != nil {
+				return *retryAfter >= antigravityCreditsShortCooldownThreshold
 			}
 			return hasExplicitAntigravityQuotaPhrase(msgLower)
 		}
 		return hasExplicitAntigravityQuotaPhrase(msgLower)
 	}
-	if hasAntigravityShortRetryHint(err, lowerBody) || hasAntigravityRateLimitPhrase(lowerBody) {
+	if hasAntigravityShortRetryHint(retryAfter, lowerBody) || hasAntigravityRateLimitPhrase(lowerBody) {
 		return false
 	}
 	if isAntigravityRateLimitCode(errorCodeFromError(err)) {
-		ra := retryAfterFromError(err)
-		return ra != nil && *ra >= antigravityCreditsShortCooldownThreshold
+		return retryAfter != nil && *retryAfter >= antigravityCreditsShortCooldownThreshold
 	}
 	if hasPositiveQuotaErrorMetadata(err) {
 		return true
@@ -1812,7 +1833,7 @@ func shouldAttemptAntigravityCreditsFallback(m *Manager, lastErr error, provider
 	}
 	switch status {
 	case http.StatusTooManyRequests:
-		return isAntigravityCreditsQuota429(lastErr)
+		return isAntigravityCreditsQuota429(lastErr, retryAfterFromError(lastErr))
 	case http.StatusServiceUnavailable:
 		return isAntigravityCreditsCapacity503(lastErr)
 	case 0:
@@ -1892,6 +1913,10 @@ func (m *Manager) tryAntigravityCreditsExecute(ctx context.Context, req cliproxy
 	if errCandidates != nil {
 		return cliproxyexecutor.Response{}, false, errCandidates
 	}
+	return m.tryAntigravityCreditsExecuteCandidates(ctx, req, opts, routeModel, candidates)
+}
+
+func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, routeModel string, candidates []creditsCandidateEntry) (cliproxyexecutor.Response, bool, error) {
 	maxRetryCredentials := m.MaxRetryCredentials()
 	refusedAuths := requestRefusedAuthsFromContext(ctx)
 	attempted := make(map[string]struct{})
@@ -1905,12 +1930,16 @@ func (m *Manager) tryAntigravityCreditsExecute(ctx context.Context, req cliproxy
 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			break
 		}
+		// Upstream (issue7757): a candidate without execution models neither counts as an
+		// attempted credential nor goes through request preparation.
+		models, pooled, aliasResult, routing := m.executionModelCandidatesWithAlias(c.auth, routeModel)
+		if len(models) == 0 {
+			continue
+		}
 		attempted[c.auth.ID] = struct{}{}
 		creditsCtx := contextWithAuthGeneration(WithAntigravityCredits(ctx), c.auth)
-		if rt := m.roundTripperFor(c.auth); rt != nil {
-			creditsCtx = context.WithValue(creditsCtx, roundTripperContextKey{}, rt)
-			creditsCtx = context.WithValue(creditsCtx, "cliproxy.roundtripper", rt)
-		}
+		creditsCtx = m.WithAuthTransport(creditsCtx, c.auth)
+		creditsCtx = m.withAntigravityModelState(creditsCtx, c.auth)
 		creditsOpts := ensureRequestedModelMetadata(opts, routeModel)
 		clearSchedulerSelectionID(creditsOpts.Metadata)
 		creditsCtx = contextWithRequestedModelAlias(creditsCtx, creditsOpts, routeModel)
@@ -1918,6 +1947,9 @@ func (m *Manager) tryAntigravityCreditsExecute(ctx context.Context, req cliproxy
 		creditsCtx = m.newUpstreamAttemptContext(creditsCtx)
 		preparedAuth, errPrepare := m.prepareRequestAuth(creditsCtx, c.executor, c.auth)
 		if errPrepare != nil {
+			if preparedAuth != nil {
+				c.auth = preparedAuth
+			}
 			if errAbort := m.handleAntigravityCreditsPrepareError(creditsCtx, c, routeModel, creditsOpts, errPrepare); errAbort != nil {
 				return cliproxyexecutor.Response{}, false, errAbort
 			}
@@ -1925,12 +1957,9 @@ func (m *Manager) tryAntigravityCreditsExecute(ctx context.Context, req cliproxy
 		}
 		c.auth = preparedAuth
 		creditsCtx = contextWithAuthGeneration(creditsCtx, c.auth)
-		models, pooled, aliasResult, routing := m.executionModelCandidatesWithAlias(c.auth, routeModel)
-		if len(models) == 0 {
-			continue
-		}
 		selectedPublished := false
 		admissionRejected := false
+		didRefreshOnUnauthorized := false
 		for _, upstreamModel := range models {
 			creditsCtx = m.newUpstreamAttemptContext(creditsCtx)
 			resultModel := m.stateModelForExecution(c.auth, routeModel, upstreamModel, pooled)
@@ -1939,8 +1968,14 @@ func (m *Manager) tryAntigravityCreditsExecute(ctx context.Context, req cliproxy
 			execCtx := newUpstreamAttemptContext(creditsCtx)
 			execCtx = syncMetadataSessionToContext(execCtx, creditsOpts.Metadata)
 			execOpts := creditsOpts
+			payload := execOpts.OriginalRequest
+			if len(payload) == 0 {
+				payload = execReq.Payload
+			}
+			execOpts.Metadata = ensureCanonicalSessionMetadata(execOpts.Metadata, execOpts.Headers, payload)
 			var errIntercept error
-			execReq, execOpts, errIntercept = m.applyRequestAfterAuthInterceptor(execCtx, c.executor, c.auth, c.provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
+			execCtx = contextWithAuthGeneration(execCtx, c.auth)
+			execReq, execOpts, errIntercept = prepareRequestAfterAuth(m, execCtx, c.executor, c.auth, c.provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
 			if errIntercept != nil {
 				if isCredentialTerminatedError(errIntercept) {
 					recordRequestRefusedAuth(ctx, c.auth.ID)
@@ -1964,22 +1999,71 @@ func (m *Manager) tryAntigravityCreditsExecute(ctx context.Context, req cliproxy
 				publishSelectedAuthMetadata(execOpts.Metadata, c.auth)
 				selectedPublished = true
 			}
+			// Upstream: in-flight credential refresh keeps the executing context
+			// authenticated; LTS runs it on the admitted Flow V3 slot.
+			var activeAuth atomic.Pointer[Auth]
+			activeAuth.Store(c.auth)
+			refreshExecCtx := func(base context.Context) context.Context {
+				return m.withExecutionAuthRefresh(syncMetadataSessionToContext(base, execOpts.Metadata), executionAuthRefreshOptions{
+					onAuthUpdated: func(updated *Auth) {
+						if updated != nil {
+							activeAuth.Store(updated.Clone())
+						}
+					},
+				})
+			}
+			syncActiveAuth := func() {
+				if currentAuth := activeAuth.Load(); currentAuth != nil && currentAuth != c.auth {
+					c.auth = currentAuth
+				}
+			}
+			admittedCtx = refreshExecCtx(admittedCtx)
 			executionSeq := m.nextExecutionSeq()
 			resp, errExec := executeWithFlowSlot(admittedCtx, c.executor, c.auth, execReq, execOpts)
+			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(admittedCtx, errExec)
-			result := resultForAuthWithOptions(c.auth, c.provider, resultModel, errExec == nil, nil, execOpts)
-			result.RefreshToken = authRefreshToken(c.auth)
-			result.RouteModel = routeModel
-			result.ExecutionSeq = executionSeq
-			result.CompletedResponse = errExec == nil && !resp.Incomplete && isCompletedExecutionPayload(resp.Payload)
-			result.AccessToken = authAccessTokenForRequest(admittedCtx, c.auth, execOpts.Headers)
 			if errExec != nil {
-				if errCtx := creditsCtx.Err(); errCtx != nil {
+				if errCtx := admittedCtx.Err(); errCtx != nil {
 					return cliproxyexecutor.Response{}, false, errCtx
 				}
-				if errCancel := claudeOAuthRequestCancellation(creditsCtx, c.auth, errExec); errCancel != nil {
-					return cliproxyexecutor.Response{}, false, errCancel
+				refreshed, okRefresh := m.tryRefreshAfterUnauthorized(newUpstreamAttemptContext(admittedCtx), c.auth, errExec, didRefreshOnUnauthorized, execOpts.Headers)
+				if errCtx := admittedCtx.Err(); errCtx != nil {
+					return cliproxyexecutor.Response{}, false, errCtx
 				}
+				if okRefresh {
+					c.auth = refreshed
+					activeAuth.Store(c.auth)
+					didRefreshOnUnauthorized = true
+					// LTS: a refreshed credential re-enters through a fresh Flow V3
+					// admission before the retry dispatch.
+					m.releasePreDispatchSelection(c.auth, c.provider, resultModel, execOpts)
+					admittedRetryCtx, errRetryAdmission := m.admitFlowExecution(m.newUpstreamAttemptContext(admittedCtx), c.executor, c.auth, execReq, execOpts)
+					if errRetryAdmission != nil {
+						if errCtx := admittedCtx.Err(); errCtx != nil {
+							return cliproxyexecutor.Response{}, false, errCtx
+						}
+						if isRequestInvalidError(errRetryAdmission) {
+							return cliproxyexecutor.Response{}, false, errRetryAdmission
+						}
+						return cliproxyexecutor.Response{}, false, errRetryAdmission
+					}
+					admittedCtx = refreshExecCtx(admittedRetryCtx)
+					m.commitPreDispatchSelection(c.auth, execOpts)
+					publishSelectedAuthMetadata(execOpts.Metadata, c.auth)
+					executionSeq = m.nextExecutionSeq()
+					resp, errExec = executeWithFlowSlot(admittedCtx, c.executor, c.auth, execReq, execOpts)
+					syncActiveAuth()
+					errExec = markUpstreamExecutionAttemptFromContext(admittedCtx, errExec)
+					if errCtx := admittedCtx.Err(); errCtx != nil {
+						return cliproxyexecutor.Response{}, false, errCtx
+					}
+				}
+			}
+			if errCancel := claudeOAuthRequestCancellation(admittedCtx, c.auth, errExec); errCancel != nil {
+				return cliproxyexecutor.Response{}, false, errCancel
+			}
+			result := Result{AuthID: c.auth.ID, Provider: c.provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, CompletedResponse: errExec == nil && !resp.Incomplete && isCompletedExecutionPayload(resp.Payload), Options: execOpts, AccessToken: authAccessTokenForRequest(creditsCtx, c.auth, execOpts.Headers), RefreshToken: authRefreshToken(c.auth), CredentialVersion: c.auth.CredentialVersion, RegistrationEpoch: c.auth.RegistrationEpoch, ExecutionSeq: executionSeq}
+			if errExec != nil {
 				result.Error = resultErrorFromError(errExec)
 				if ra := retryAfterFromError(errExec); ra != nil {
 					result.RetryAfter = ra
@@ -2029,6 +2113,10 @@ func (m *Manager) tryAntigravityCreditsExecuteStream(ctx context.Context, req cl
 	if errCandidates != nil {
 		return nil, false, errCandidates
 	}
+	return m.tryAntigravityCreditsExecuteStreamCandidates(ctx, req, opts, routeModel, candidates)
+}
+
+func (m *Manager) tryAntigravityCreditsExecuteStreamCandidates(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, routeModel string, candidates []creditsCandidateEntry) (*cliproxyexecutor.StreamResult, bool, error) {
 	maxRetryCredentials := m.MaxRetryCredentials()
 	refusedAuths := requestRefusedAuthsFromContext(ctx)
 	attempted := make(map[string]struct{})
@@ -2042,12 +2130,16 @@ func (m *Manager) tryAntigravityCreditsExecuteStream(ctx context.Context, req cl
 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			break
 		}
+		// Upstream (issue7757): a candidate without execution models neither counts as an
+		// attempted credential nor goes through request preparation.
+		models, pooled, aliasResult, routing := m.executionModelCandidatesWithAlias(c.auth, routeModel)
+		if len(models) == 0 {
+			continue
+		}
 		attempted[c.auth.ID] = struct{}{}
 		creditsCtx := contextWithAuthGeneration(WithAntigravityCredits(ctx), c.auth)
-		if rt := m.roundTripperFor(c.auth); rt != nil {
-			creditsCtx = context.WithValue(creditsCtx, roundTripperContextKey{}, rt)
-			creditsCtx = context.WithValue(creditsCtx, "cliproxy.roundtripper", rt)
-		}
+		creditsCtx = m.WithAuthTransport(creditsCtx, c.auth)
+		creditsCtx = m.withAntigravityModelState(creditsCtx, c.auth)
 		creditsOpts := ensureRequestedModelMetadata(opts, routeModel)
 		clearSchedulerSelectionID(creditsOpts.Metadata)
 		creditsCtx = contextWithRequestedModelAlias(creditsCtx, creditsOpts, routeModel)
@@ -2055,6 +2147,9 @@ func (m *Manager) tryAntigravityCreditsExecuteStream(ctx context.Context, req cl
 		creditsCtx = m.newUpstreamAttemptContext(creditsCtx)
 		preparedAuth, errPrepare := m.prepareRequestAuth(creditsCtx, c.executor, c.auth)
 		if errPrepare != nil {
+			if preparedAuth != nil {
+				c.auth = preparedAuth
+			}
 			if errAbort := m.handleAntigravityCreditsPrepareError(creditsCtx, c, routeModel, creditsOpts, errPrepare); errAbort != nil {
 				return nil, false, errAbort
 			}
@@ -2062,10 +2157,6 @@ func (m *Manager) tryAntigravityCreditsExecuteStream(ctx context.Context, req cl
 		}
 		c.auth = preparedAuth
 		creditsCtx = contextWithAuthGeneration(creditsCtx, c.auth)
-		models, pooled, aliasResult, routing := m.executionModelCandidatesWithAlias(c.auth, routeModel)
-		if len(models) == 0 {
-			continue
-		}
 		creditsCtx = syncMetadataSessionToContext(creditsCtx, creditsOpts.Metadata)
 		result, errStream := m.executeStreamWithModelPool(creditsCtx, c.executor, c.auth, c.provider, req, creditsOpts, routeModel, "", models, pooled, aliasResult, routing, true, false)
 		if errStream != nil {

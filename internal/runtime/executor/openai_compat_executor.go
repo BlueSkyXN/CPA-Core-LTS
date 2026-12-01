@@ -1405,7 +1405,9 @@ func openAICompatStreamDataError(payload []byte, eventName string) (statusErr, b
 type statusErr struct {
 	code                int
 	msg                 string
+	cause               error
 	retryAfter          *time.Duration
+	requestScoped       bool
 	modelFallbackReason string
 	codexRateLimitClass string
 	credentialScoped    bool
@@ -1425,19 +1427,24 @@ func (e statusErr) Error() string {
 	}
 	return fmt.Sprintf("status %d", e.code)
 }
-func (e statusErr) StatusCode() int             { return e.code }
-func (e statusErr) RetryAfter() *time.Duration  { return e.retryAfter }
-func (e statusErr) ModelFallbackReason() string { return e.modelFallbackReason }
+
+func (e statusErr) Unwrap() error              { return e.cause }
+func (e statusErr) StatusCode() int            { return e.code }
+func (e statusErr) RetryAfter() *time.Duration { return e.retryAfter }
+func (e statusErr) ModelFallbackReason() string {
+	return e.modelFallbackReason
+}
 func (e statusErr) CodexRateLimitClass() string { return e.codexRateLimitClass }
-func (e statusErr) IsCredentialScoped() bool    { return e.credentialScoped }
 
 // IsRequestScoped marks local translation failures of an otherwise completed
 // upstream response. The credential and model are healthy, so the manager must
 // neither cool them down nor replay the paid upstream call on another
-// credential. Every executor reports this condition with the shared sentinel.
+// credential. Every executor reports this condition with the shared sentinel;
+// upstream stage 2 additionally sets the explicit flag (antigravity credits).
 func (e statusErr) IsRequestScoped() bool {
-	return e.code == http.StatusBadGateway && e.msg == helps.ApplyPatchUpstreamErrorMessage
+	return e.requestScoped || (e.code == http.StatusBadGateway && e.msg == helps.ApplyPatchUpstreamErrorMessage)
 }
+func (e statusErr) IsCredentialScoped() bool { return e.credentialScoped }
 
 // LogDiagnostic lets upstream failure logs explain a sanitized client message.
 func (e statusErr) LogDiagnostic() string { return e.diagnostic }

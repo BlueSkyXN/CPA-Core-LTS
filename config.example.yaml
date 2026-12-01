@@ -545,6 +545,11 @@ models:
     codex-catalog: ""
     devin-catalog: ""
 server:
+    # Deployment UUID. Leave empty to generate and save one on the first valid startup.
+    # The value is normalized to lowercase; a read-only file uses a generated ID for
+    # this process only. Reuse the persisted value across restarts and shared storage.
+    server-id: ""
+
     # Graceful shutdown drain budget, in seconds. When the process receives SIGINT/SIGTERM,
     # in-flight HTTP requests are allowed to finish for up to this many seconds before
     # remaining connections are forcibly closed. Shutdown never hangs longer than this budget.

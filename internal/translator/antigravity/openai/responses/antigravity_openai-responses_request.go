@@ -61,6 +61,7 @@ func buildAntigravityResponsesWebSearchRequest(model string, payload []byte, str
 	_ = outDoc.Set("requestType", "web_search")
 	ensureAntigravityResponsesWebSearchToolDoc(outDoc, out, includedDomains)
 	ensureAntigravityResponsesWebSearchSystemInstructionDoc(outDoc, out)
+	NormalizeAntigravityRequestDoc(outDoc)
 	return thinking.ApplySummaryConfig(outDoc.Bytes(), "antigravity", thinking.ExtractSummaryConfig(payload, "openai-response")), errConvert
 }
 
