@@ -77,6 +77,9 @@ func TestConfigSaveRetainsCandidateForSubsequentUpload(t *testing.T) {
 	if err != nil || !looksLikeBcrypt(loaded.RemoteManagement.SecretKey) {
 		t.Fatalf("expected a runtime-only hashed secret: %v", err)
 	}
+	if loaded.ServerID == "" || strings.Contains(readUploadTestConfig(t, path), "server-id:") {
+		t.Fatal("startup must keep the generated server ID in memory until the first save")
+	}
 	if err := SaveConfigPreserveCommentsUpdateNestedScalar(path, []string{"server", "host"}, "localhost"); err != nil {
 		t.Fatalf("unrelated save failed: %v", err)
 	}

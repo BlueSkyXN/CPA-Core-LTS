@@ -29,8 +29,8 @@ type Config struct {
 	// Port is the network port on which the API server will listen.
 	Port int `yaml:"port" json:"-"`
 
-	// ServerID is the stable deployment UUID from server.server-id, or a
-	// process-local identity when the file cannot be written. It is not public JSON.
+	// ServerID is the deployment UUID from server.server-id, or the process-local
+	// identity generated when that field is empty.
 	ServerID string `yaml:"-" json:"-"`
 
 	// GitHubToken is the global token for GitHub requests, taking precedence over GITHUB_TOKEN.

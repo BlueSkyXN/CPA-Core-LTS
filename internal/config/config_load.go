@@ -43,7 +43,7 @@ func PrepareConfigFileForUploadWithOptional(configFile string, optional bool) ([
 
 // LoadConfigOptional loads the config or returns the optional standby defaults
 // for missing files, directories, empty input and YAML decoding failures. A
-// valid read-only config can use a process-local generated server identity.
+// valid config without a server ID receives a process-local identity.
 func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 	cfg, _, err := loadConfigFile(configFile, optional, false)
 	return cfg, err
@@ -193,7 +193,7 @@ func prepareStartupConfig(data []byte, parsed *startupConfig, forUpload bool) ([
 		}
 		// Do not erase the evidence identifying a retained plaintext value.
 		// Otherwise a subsequent upload could mistake it for an unrelated value.
-		prepared, errPrepare = renderStartupConfig(data, parsed.docs, parsed.cfg.ServerID, "", false)
+		prepared, errPrepare = renderStartupConfig(data, parsed.docs, id, "", false)
 		if errPrepare != nil {
 			return nil, errPrepare
 		}

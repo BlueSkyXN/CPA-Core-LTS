@@ -45,13 +45,13 @@ Historical v8 paths and request bodies remain accepted as aliases.
 `server.server-id` is a nonzero, hyphenated UUID. Successful v8 writes trim and
 lowercase an explicit UUID. If the resulting identity is missing, null, blank,
 or invalid, the write saves a fresh UUIDv4. For example, deleting
-`/config/server/server-id` rotates the identity, while an unrelated PATCH keeps
-an existing valid ID. Include the current ID when using a full replacement if
-clients should continue to see the same deployment. Successful writes return
+`/config/server/server-id` rotates the identity. An unrelated PATCH persists
+the active ID, including one generated at startup. Include the current ID in a
+full replacement if clients should continue to see the same deployment. Successful writes return
 `status`, `config-version`, and the saved `server-id`; the response header matches
-the saved value. A read-only configuration without an explicit ID can show its
-process-local ID in the read view without persisting it. Set an explicit UUID
-if a read-only deployment needs the same ID across restarts.
+the saved value. A configuration without an explicit ID exposes its process-local
+UUID on reads. Set an explicit UUID to retain that identity across restarts before
+the first save.
 
 Only the first YAML document supplies runtime settings. JSON and path writes
 preserve the remaining documents byte-for-byte; YAML PUT replaces the complete

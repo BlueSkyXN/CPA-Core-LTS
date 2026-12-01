@@ -547,9 +547,9 @@ models:
     codex-catalog: ""
     devin-catalog: ""
 server:
-    # Deployment UUID. Leave empty to generate and save one on the first valid startup.
-    # The value is normalized to lowercase; a read-only file uses a generated ID for
-    # this process only. Reuse the persisted value across restarts and shared storage.
+    # Deployment UUID. An empty value generates an ID for the running process.
+    # An unrelated management edit or upload preparation persists that ID. Set a UUID
+    # explicitly to keep the same identity across restarts before the first save.
     server-id: ""
 
     # Graceful shutdown drain budget, in seconds. When the process receives SIGINT/SIGTERM,
