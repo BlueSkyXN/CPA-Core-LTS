@@ -139,3 +139,42 @@ func (r *commitConfigOnRead) Read(b []byte) (int, error) {
 	}
 	return r.Reader.Read(b)
 }
+
+func TestFirstConfigEditPersistsRuntimeServerID(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "test-management-key")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	original := []byte("server: {port: 8317}\n")
+	if err := config.CreateConfigFile(path, original); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(cfg, path, nil)
+	router := gin.New()
+	router.Use(h.Middleware())
+	router.GET("/identity", h.GetServerID)
+	router.PATCH("/config", h.ConfigV8)
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer test-management-key")
+		req.Header.Set("If-Match", configRevision(original))
+		out := httptest.NewRecorder()
+		router.ServeHTTP(out, req)
+		return out
+	}
+	get := request(http.MethodGet, "/identity", "")
+	id := get.Header().Get(ServerIDHeader)
+	if get.Code != http.StatusOK || id == "" || id != cfg.ServerID {
+		t.Fatalf("initial identity: HTTP %d ID=%q", get.Code, id)
+	}
+	save := request(http.MethodPatch, "/config", `{"server":{"port":9317}}`)
+	if save.Code != http.StatusOK || save.Header().Get(ServerIDHeader) != id {
+		t.Fatalf("save: HTTP %d body=%s", save.Code, save.Body)
+	}
+	reloaded, err := config.LoadConfig(path)
+	if err != nil || reloaded.ServerID != id || reloaded.Port != 9317 {
+		t.Fatalf("persisted config lost the edit or original identity: %v", err)
+	}
+}

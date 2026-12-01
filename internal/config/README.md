@@ -3,11 +3,10 @@
 `server.server-id` identifies a deployment and is not emitted by `Config` JSON.
 An explicit value must be a nonzero hyphenated UUID; startup trims whitespace
 and persists lowercase. Missing, null, and blank values produce a random UUIDv4
-on the first valid load. Adding the ID alone does not migrate a legacy file. If
-startup can read but not write the file, it uses a process-local ID for that
-file and reuses it on subsequent loads. If the same file becomes writable, the
-next load persists that ID. Set an explicit value when a read-only deployment
-needs a stable ID across process restarts.
+on the first valid load. LTS keeps that ID in memory for the same file until a
+management edit persists it or the file is prepared for upload. Set an explicit
+ID when a deployment needs a stable identity across process restarts before
+its first save.
 
 The first YAML document supplies runtime configuration. The whole YAML stream
 must decode, and rewrites keep subsequent documents byte-for-byte. Optional
@@ -73,7 +72,8 @@ read-only), not the hash from before a successful startup rewrite.
 Management v8 validates the full YAML stream before editing the first document
 with `DecodeFirstConfigDocument` and `ReplaceFirstConfigDocument`. The read view
 uses `ProjectConfigServerID` to include an available ephemeral identity without
-writing the file. A persisted identity, or a valid explicit identity accepted on
+writing the file. An unrelated edit persists the same file-bound ID. Replacing
+or deleting the identity follows the normal management reset rules. A persisted identity, or a valid explicit identity accepted on
 load, retires the ephemeral entry. Unlike startup, a v8 write uses
 `EnsureManagementServerID` to replace an invalid identity before validation and
 commit; other configuration errors still reject the write.

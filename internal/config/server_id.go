@@ -50,6 +50,17 @@ func ProjectConfigServerID(root *yaml.Node, fallback string) (string, error) {
 	return id, nil
 }
 
+// ProjectEphemeralServerID puts this file's runtime identity in the edit base. A mutation
+// can then explicitly replace or delete it using the same rules as a persisted identity.
+func (s *ConfigFileSnapshot) ProjectEphemeralServerID(root *yaml.Node) error {
+	if id := lookupEphemeralServerID(s.info); id != "" {
+		if existing, err := configuredServerID(root); err == nil && existing == "" {
+			return setManagementServerID(root, id)
+		}
+	}
+	return nil
+}
+
 // EnsureManagementServerID canonicalizes the candidate identity or allocates a
 // new UUID when it is missing or invalid. Startup intentionally remains strict.
 func EnsureManagementServerID(root *yaml.Node) (string, error) {

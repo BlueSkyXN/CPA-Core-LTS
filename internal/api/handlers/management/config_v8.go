@@ -106,6 +106,10 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		c.Data(http.StatusOK, "application/json; charset=utf-8", encoded)
 		return
 	}
+	if errProject := onDisk.ProjectEphemeralServerID(root); errProject != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": errProject.Error()})
+		return
+	}
 	var rootUpdate []byte
 	before := cloneConfigV8Node(root)
 	config.ProjectV8ConfigAliases(root, strings.Join(parts, "."))
