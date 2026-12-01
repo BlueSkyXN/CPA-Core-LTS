@@ -21,6 +21,20 @@ type executorPartialUsage struct {
 	late     <-chan guardedPluginCallResult
 }
 
+// The stream bridge keeps failure counters off the client-facing payload path.
+type streamPartialUsage struct{ detail *coreusage.Detail }
+
+func (p streamPartialUsage) reportedStreamUsage() *coreusage.Detail { return p.detail }
+
+func decodeStreamPartialUsage(raw []byte) streamPartialUsage {
+	if len(raw) != 0 {
+		if d, ok := parseExecutorPartialUsage(raw); ok {
+			return streamPartialUsage{detail: &d}
+		}
+	}
+	return streamPartialUsage{}
+}
+
 func executorPartialUsageFromContext(ctx context.Context) *executorPartialUsage {
 	if ctx == nil {
 		return nil

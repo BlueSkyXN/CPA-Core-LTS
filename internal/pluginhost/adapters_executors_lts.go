@@ -977,7 +977,11 @@ func finalizeExecutorStreamFailure(ctx context.Context, cancelStream context.Can
 		case <-timer.C:
 			return
 		case chunk, ok := <-in:
-			if !ok || chunk.Err != nil {
+			if !ok {
+				return
+			}
+			if chunk.Err != nil {
+				observePluginStreamFailure(&usage.buffer, chunk.Err)
 				return
 			}
 			usage.observe(chunk.Payload)

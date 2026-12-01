@@ -46,8 +46,10 @@ func TestCopilotPluginAccountRoutes(t *testing.T) {
 	}
 	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
 	child.Env = append(os.Environ(), "CPA_TEST_COPILOT_ROUTE_LIBRARY="+library)
-	if output, err := child.CombinedOutput(); err != nil {
-		t.Fatalf("Copilot account routing: %v\n%s", err, output)
+	child.Stdout = t.Output()
+	child.Stderr = child.Stdout
+	if err := child.Run(); err != nil {
+		t.Fatalf("Copilot account routing: %v", err)
 	}
 }
 
@@ -66,13 +68,15 @@ func testCopilotPluginAccountRoutes(t *testing.T, library string) {
 	const dynamic = "new-account-model"
 	const claude = "claude-opus-5.5"
 	catalogs := map[string]map[string][]string{
-		"chat":      {shared: {"/chat/completions"}},
-		"messages":  {shared: {"/v1/messages"}, claude: {"/v1/messages"}},
-		"responses": {shared: {"/responses"}, dynamic: {"/responses"}},
-		"both":      {shared: {"/responses", "/chat/completions"}},
-		"other":     {shared: {"/responses"}},
-		"a-first":   {shared: {"/v1/messages"}},
-		"b-next":    {shared: {"/responses"}},
+		"partial-responses": {shared: {"/responses"}},
+		"partial-messages":  {shared: {"/v1/messages"}},
+		"chat":              {shared: {"/chat/completions"}},
+		"messages":          {shared: {"/v1/messages"}, claude: {"/v1/messages"}},
+		"responses":         {shared: {"/responses"}, dynamic: {"/responses"}},
+		"both":              {shared: {"/responses", "/chat/completions"}},
+		"other":             {shared: {"/responses"}},
+		"a-first":           {shared: {"/v1/messages"}},
+		"b-next":            {shared: {"/responses"}},
 	}
 	var mu sync.Mutex
 	var calls []copilotWireCall
@@ -96,6 +100,28 @@ func testCopilotPluginAccountRoutes(t *testing.T, library string) {
 			calls = append(calls, copilotWireCall{path: r.URL.Path, account: account, previous: root.Get("previous_response_id").String(), limit: root.Get("max_tokens").Int(), hasToolOutput: root.Get(`input.#(type=="function_call_output").call_id`).String() == "call_fixture"})
 			id := fmt.Sprintf("resp_fixture_%d", len(calls))
 			mu.Unlock()
+			if account == "partial-responses" || account == "partial-messages" {
+				w.Header().Set("Content-Type", "text/event-stream")
+				if account == "partial-responses" {
+					fmt.Fprint(w, `event: response.failed
+data: {"type":"response.failed","response":{"id":"resp_partial","status":"failed","error":{"message":"fixture-private-detail"},"usage":{"input_tokens":6,"output_tokens":2,"total_tokens":8}}}
+
+`)
+				} else {
+					fmt.Fprint(w, `event: message_start
+data: {"type":"message_start","message":{"type":"message","id":"partial","role":"assistant","content":[],"usage":{"input_tokens":3,"cache_read_input_tokens":2,"cache_creation_input_tokens":1,"output_tokens":0}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{},"usage":{"output_tokens":2}}
+
+event: error
+data: {"type":"error","error":{"message":"fixture-private-detail"}}
+
+`)
+				}
+				return
+			}
+
 			if account == "a-first" {
 				http.Error(w, "fixture unavailable", http.StatusServiceUnavailable)
 				return
@@ -226,6 +252,45 @@ func testCopilotPluginAccountRoutes(t *testing.T, library string) {
 			}
 		}
 	})
+	for _, account := range []string{"partial-responses", "partial-messages"} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("partial usage/%s/stream=%t", account, stream), func(t *testing.T) {
+				api := client(t, account)
+				out := post(api, map[string]any{"model": shared, "input": "hi", "stream": stream})
+				body := out.Body.String()
+				if strings.Contains(body, "fixture-private-detail") || strings.Contains(body, "partial_usage") {
+					t.Fatalf("internal failure details returned to client: %s", body)
+				}
+				if out.Code != http.StatusBadGateway {
+					// Messages may already have opened the client stream before its error.
+					if !stream || account != "partial-messages" || out.Code != http.StatusOK ||
+						!(strings.Contains(body, "event: error\n") || strings.Contains(body, "event: response.failed\n")) {
+						t.Fatalf("unexpected failure response: HTTP %d %s", out.Code, body)
+					}
+				}
+				deadline := time.After(3 * time.Second)
+				for {
+					select {
+					case record := <-sink:
+						if record.AuthIndex != account+"-index" {
+							continue
+						}
+						d := record.Detail
+						if !record.Failed || d.InputTokens != 6 || d.OutputTokens != 2 || d.TotalTokens != 8 {
+							t.Fatalf("%s failed=%t input=%d output=%d total=%d", account, record.Failed, d.InputTokens, d.OutputTokens, d.TotalTokens)
+						}
+						if account == "partial-messages" && (d.CacheReadTokens != 2 || d.CacheCreationTokens != 1) {
+							t.Fatalf("Messages cache tokens: read=%d write=%d", d.CacheReadTokens, d.CacheCreationTokens)
+						}
+						return
+					case <-deadline:
+						t.Fatal("missing failed usage record")
+					}
+				}
+			})
+		}
+	}
+
 	t.Run("retry before output", func(t *testing.T) {
 		for len(sink) > 0 {
 			<-sink

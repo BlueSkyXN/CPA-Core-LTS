@@ -422,7 +422,16 @@ func (a *routedAggregator) finish() ([]byte, error) {
 
 // consumeRouted 读取上游 SSE：每个事件先交给会话链接观察，再交给 emit 转发；
 // 非流式由 aggregator 汇总。上游直接返回 JSON 时按完整响应处理。
-func (r *pluginRuntime) consumeRouted(req rpcExecutorRequest, exec *nativeExecution, upstream hostHTTPStreamResponse, plan copilotRoutePlan, turn helps.CopilotTurn, capture routedReplay, emit func([]byte) error) ([]byte, error) {
+func (r *pluginRuntime) consumeRouted(exec *nativeExecution, upstream hostHTTPStreamResponse, plan copilotRoutePlan, turn helps.CopilotTurn, capture routedReplay, emit func([]byte) error) (_ []byte, resultErr error) {
+	var usage pluginapi.AgentUsageV1
+	defer func() {
+		if exec.isCanceled() {
+			resultErr = nativeCanceled()
+		}
+		if resultErr != nil {
+			resultErr = withPartialUsage(resultErr, routedPartialUsage(plan.format, usage))
+		}
+	}()
 	reader := &nativeReader{caller: r.caller, execution: exec, id: upstream.StreamID}
 	if strings.Contains(strings.ToLower(upstream.Headers.Get("Content-Type")), "application/json") {
 		raw, err := io.ReadAll(io.LimitReader(reader, maxNativeResponseBytes+1))
@@ -436,6 +445,7 @@ func (r *pluginRuntime) consumeRouted(req rpcExecutorRequest, exec *nativeExecut
 			return nil, nativeInvalidResponse()
 		}
 		root := ojson.ParseBytes(raw)
+		usage = observeRoutedUsage(usage, root)
 		if err := validateRoutedJSON(plan.format, root); err != nil {
 			return nil, err
 		}
@@ -473,6 +483,9 @@ func (r *pluginRuntime) consumeRouted(req rpcExecutorRequest, exec *nativeExecut
 		if aggregator.complete {
 			return nil
 		}
+		// A failed stream can close before any buffered content reaches the host.
+		// Keep cumulative counters for the terminal error in that case as well.
+		usage = observeRoutedUsage(usage, root)
 		if routedUpstreamErrorEvent(plan.format, root) {
 			return newPluginCallError("upstream_error", copilotRouteStreamFailed, http.StatusBadGateway, true)
 		}
@@ -546,12 +559,13 @@ func (r *pluginRuntime) executeRouted(req rpcExecutorRequest) (pluginapi.Executo
 		return pluginapi.ExecutorResponse{}, err
 	}
 	defer r.releaseNative(exec)
-	raw, err := r.consumeRouted(req, exec, upstream, plan, turn, capture, nil)
+	raw, err := r.consumeRouted(exec, upstream, plan, turn, capture, nil)
 	if err != nil {
 		return pluginapi.ExecutorResponse{}, err
 	}
 	if exec.isCanceled() {
-		return pluginapi.ExecutorResponse{}, nativeCanceled()
+		usage := observeRoutedUsage(pluginapi.AgentUsageV1{}, ojson.ParseBytes(raw))
+		return pluginapi.ExecutorResponse{}, withPartialUsage(nativeCanceled(), routedPartialUsage(plan.format, usage))
 	}
 	return pluginapi.ExecutorResponse{Payload: raw}, nil
 }
@@ -562,7 +576,7 @@ func (r *pluginRuntime) executeRoutedStream(req rpcExecutorRequest) (rpcStreamRe
 		return rpcStreamResponse{}, err
 	}
 	go func() {
-		_, err := r.consumeRouted(req, exec, upstream, plan, turn, capture, func(raw []byte) error {
+		_, err := r.consumeRouted(exec, upstream, plan, turn, capture, func(raw []byte) error {
 			if exec.isCanceled() {
 				return nativeCanceled()
 			}
@@ -572,7 +586,7 @@ func (r *pluginRuntime) executeRoutedStream(req rpcExecutorRequest) (rpcStreamRe
 			}
 			return nil
 		})
-		if exec.isCanceled() {
+		if exec.isCanceled() && err == nil {
 			err = nativeCanceled()
 		}
 		r.finishNative(exec, err != nil)
@@ -581,7 +595,7 @@ func (r *pluginRuntime) executeRoutedStream(req rpcExecutorRequest) (rpcStreamRe
 			if !ok {
 				callErr = &pluginCallError{code: "direct_upstream_error", message: "Copilot stream failed", statusCode: http.StatusBadGateway}
 			}
-			closePluginStream(r.caller, req.StreamID, callErr.message, callErr.code, callErr.retryable, callErr.statusCode)
+			closeRoutedStreamFailure(r.caller, req.StreamID, callErr)
 		} else {
 			closePluginStream(r.caller, req.StreamID, "", "", false, 0)
 		}
@@ -633,4 +647,36 @@ func (r *pluginRuntime) openRoutedRequest(req rpcExecutorRequest) (*nativeExecut
 	}
 	failed = false
 	return exec, response, plan, turn, capture, nil
+}
+
+func observeRoutedUsage(previous pluginapi.AgentUsageV1, event ojson.Result) pluginapi.AgentUsageV1 {
+	for _, path := range []string{"response.usage", "message.usage", "usage"} {
+		if node := event.Get(path); node.IsObject() {
+			var fields map[string]any
+			if json.Unmarshal([]byte(node.Raw), &fields) == nil {
+				return mergeCopilotUsage(previous, fields)
+			}
+		}
+	}
+	return previous
+}
+
+// Messages reports uncached input separately. The plugin ABI counts cache reads and writes inside input.
+func routedPartialUsage(format sdktranslator.Format, usage pluginapi.AgentUsageV1) pluginapi.AgentUsageV1 {
+	if format != sdktranslator.FormatClaude || usage.InputTokens == nil {
+		return usage
+	}
+	input := *usage.InputTokens
+	if usage.CacheReadTokens != nil {
+		input += *usage.CacheReadTokens
+	}
+	if usage.CacheCreationTokens != nil {
+		input += *usage.CacheCreationTokens
+	}
+	usage.InputTokens = &input
+	if usage.OutputTokens != nil {
+		total := input + *usage.OutputTokens
+		usage.TotalTokens = &total
+	}
+	return usage
 }

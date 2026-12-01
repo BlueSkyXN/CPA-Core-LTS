@@ -240,7 +240,7 @@ type Error struct {
 	HTTPStatus int `json:"http_status,omitempty"`
 	// FailureReason is an optional safe, provider-scoped usage diagnostic, independent of Code and retry policy.
 	FailureReason string `json:"failure_reason,omitempty"`
-	// PartialUsage optionally carries observed token counts on an executor.execute failure.
+	// PartialUsage carries observed token counts on an executor.execute failure or a stream error_detail.
 	// Decode independently: invalid counts must not change the error or its routing semantics.
 	PartialUsage json.RawMessage `json:"partial_usage,omitempty"`
 	// RetryAfterSeconds carries upstream retry guidance for cooldown and response headers.

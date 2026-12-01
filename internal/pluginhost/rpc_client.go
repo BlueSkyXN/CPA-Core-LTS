@@ -58,6 +58,7 @@ type rpcQuotaProvider struct {
 }
 
 type rpcError struct {
+	streamPartialUsage
 	Code              string
 	message           string
 	statusCode        int
