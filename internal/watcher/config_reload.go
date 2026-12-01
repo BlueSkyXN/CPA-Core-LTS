@@ -54,15 +54,19 @@ func (w *Watcher) reloadConfigIfChanged() {
 	// not apply after a newer one.
 	w.configApplyMu.Lock()
 	defer w.configApplyMu.Unlock()
+	w.reloadChangedConfig(false)
+}
 
+// reloadChangedConfig runs under configApplyMu and reports whether it applied a revision.
+func (w *Watcher) reloadChangedConfig(rescanAuth bool) bool {
 	data, err := config.ReadConfigFile(w.configPath)
 	if err != nil {
 		log.Errorf("failed to read config file for hash check: %v", err)
-		return
+		return false
 	}
 	if len(data) == 0 {
 		log.Debugf("ignoring empty config file write event")
-		return
+		return false
 	}
 	newHash := config.ComputeSourceHash(data)
 
@@ -72,25 +76,26 @@ func (w *Watcher) reloadConfigIfChanged() {
 
 	if currentHash != "" && currentHash == newHash {
 		log.Debugf("config file content unchanged (hash match), skipping reload")
-		return
+		return false
 	}
 	log.Infof("config file changed, reloading: %s", w.configPath)
-	if w.reloadConfig() {
-		// Record the bytes the reload actually parsed, not the change-check read or a
-		// later re-read: a write landing between them must not count as applied. A
-		// write-back during load only costs one extra reload.
-		w.clientsMutex.Lock()
-		appliedHash := newHash
-		if w.config != nil && w.config.SourceHash != "" {
-			appliedHash = w.config.SourceHash
-		}
-		w.lastConfigHash = appliedHash
-		w.clientsMutex.Unlock()
-		w.persistConfigAsync()
+	if !w.reloadConfig(rescanAuth) {
+		return false
 	}
+	// Use the revision actually parsed. A write between the hash check and the
+	// load must still be observed by the next reload.
+	w.clientsMutex.Lock()
+	appliedHash := newHash
+	if w.config != nil && w.config.SourceHash != "" {
+		appliedHash = w.config.SourceHash
+	}
+	w.lastConfigHash = appliedHash
+	w.clientsMutex.Unlock()
+	w.persistConfigAsync()
+	return true
 }
 
-func (w *Watcher) reloadConfig() bool {
+func (w *Watcher) reloadConfig(rescanAuth bool) bool {
 	log.Debug("=========================== CONFIG RELOAD ============================")
 	log.Debugf("starting config reload from: %s", w.configPath)
 
@@ -163,6 +168,6 @@ func (w *Watcher) reloadConfig() bool {
 	forceAuthRefresh := oldConfig != nil && (oldConfig.ForceModelPrefix != newConfig.ForceModelPrefix || !reflect.DeepEqual(oldConfig.OAuthModelAlias, newConfig.OAuthModelAlias) || !reflect.DeepEqual(oldConfig.OAuthSettings, newConfig.OAuthSettings) || retryConfigChanged)
 
 	log.Infof("config successfully reloaded, triggering client reload")
-	w.reloadClients(authDirChanged, affectedOAuthProviders, forceAuthRefresh)
+	w.reloadClients(rescanAuth || authDirChanged, affectedOAuthProviders, forceAuthRefresh)
 	return true
 }

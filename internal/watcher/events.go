@@ -73,9 +73,20 @@ func (w *Watcher) start(ctx context.Context) error {
 	w.watchedAuthDir = authDir
 	w.watchMu.Unlock()
 
+	// A management save can land between loading the initial config and installing
+	// the watches. Reconcile that file revision before publishing the initial clients.
+	w.configApplyMu.Lock()
+	defer w.configApplyMu.Unlock()
 	go w.processEvents(ctx)
-
-	w.reloadClients(true, nil, false)
+	w.clientsMutex.Lock()
+	fileBacked := w.config != nil && w.config.SourceHash != ""
+	if fileBacked {
+		w.lastConfigHash = w.config.SourceHash
+	}
+	w.clientsMutex.Unlock()
+	if !fileBacked || !w.reloadChangedConfig(true) {
+		w.reloadClients(true, nil, false)
+	}
 	return nil
 }
 
