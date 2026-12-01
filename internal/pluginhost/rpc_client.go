@@ -187,6 +187,7 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 			ExecutorAuthProviders:         append([]string(nil), resp.Capabilities.ExecutorAuthProviders...),
 			ExecutorInputFormats:          append([]string(nil), resp.Capabilities.ExecutorInputFormats...),
 			ExecutorOutputFormats:         append([]string(nil), resp.Capabilities.ExecutorOutputFormats...),
+			ExecutorRouteProtocols:        append([]string(nil), resp.Capabilities.ExecutorRouteProtocols...),
 		},
 	}
 	if resp.Capabilities.ModelRegistrar {

@@ -201,7 +201,10 @@ func (r *copilotCatalogRefresher) reconcile(ctx context.Context, now time.Time) 
 
 func (r *copilotCatalogRefresher) reconcileID(ctx context.Context, id string, now time.Time) {
 	auth, found := r.service.coreManager.GetByID(id)
-	if !found || auth.Provider != copilot.Provider || r.service.copilotPluginExecutes() {
+	// A plugin-owned executor does not own discovery: credentials that carry the
+	// upstream API token (trusted base_url + access_token) still get an account
+	// snapshot, which the plugin route plan prefers over the embedded presets.
+	if !found || auth.Provider != copilot.Provider {
 		delete(r.states, id)
 		r.cancelJob(id)
 		return

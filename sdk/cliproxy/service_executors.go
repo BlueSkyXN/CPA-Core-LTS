@@ -309,7 +309,6 @@ func baselineExecutorAuths() []*coreauth.Auth {
 		"kimi-ai",
 		"kimi.ai",
 		"xai",
-		"copilot",
 		"devin",
 		"meta",
 		"openai-compatibility",
@@ -423,14 +422,10 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 			}
 		}
 		s.registerExecutor(executor.NewXAIAutoExecutor(cfg))
-	case "copilot":
-		if existing, found := s.ownedExecutor("copilot"); found {
-			if previous, ok := existing.(*executor.CopilotExecutor); ok {
-				s.registerExecutor(previous.WithConfig(cfg))
-				return
-			}
-		}
-		s.registerExecutor(executor.NewCopilotExecutor(cfg))
+	// LTS: Copilot ships as the LTS Copilot plugin, not as the upstream built-in
+	// executor. A copilot credential therefore takes the default branch below
+	// (plugin-owned executor when the plugin is loaded, OpenAI-compat otherwise),
+	// and the plugin's route plan selects the per-model protocol.
 	case "devin":
 		s.registerExecutor(executor.NewDevinExecutor(cfg))
 	case "meta":
@@ -789,10 +784,11 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 	}
 	s.clearPluginModelDiscoveryFailure(activeAuth.ID)
 	// Upstream: a plugin-owned Copilot executor may publish a narrower public model list
-	// than the one it registers internally. LTS keeps applying exclusions and aliases inside
-	// its config-aware registration path, so only the public filter is applied here.
+	// than the one it registers internally. LTS keeps the plugin's bare route IDs and applies
+	// exclusions and aliases inside its config-aware registration path, so only the route
+	// shaping happens here.
 	if _, _, compat := openAICompatInfoFromAuth(activeAuth); providerKey == "copilot" && !compat {
-		result.Models = s.copilotPublicPluginModels(activeAuth, result.Models)
+		result.Models = s.copilotPluginRouteModels(activeAuth, result.Models)
 	}
 	publicationFence := fence
 	if pluginAuthCommitted {

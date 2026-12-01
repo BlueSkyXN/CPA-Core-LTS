@@ -57,13 +57,30 @@ func (r *pluginRuntime) modelsForAuth(raw []byte) (pluginapi.ModelResponse, erro
 	return pluginapi.ModelResponse{Provider: pluginIdentifier, Models: models}, err
 }
 
+// copilotInferenceEndpoints 归一化账号声明的推理端点（去掉 /v1 前缀），供宿主路由后校验。
+func copilotInferenceEndpoints(model copilotCatalogModel) []string {
+	var endpoints []string
+	for _, endpoint := range model.SupportedEndpoints {
+		switch normalized := strings.TrimSpace(endpoint); normalized {
+		case "/chat/completions", "/v1/chat/completions":
+			endpoints = append(endpoints, "/chat/completions")
+		case "/responses", "/v1/responses":
+			endpoints = append(endpoints, "/responses")
+		case "/v1/messages", "/messages":
+			endpoints = append(endpoints, "/v1/messages")
+		}
+	}
+	return endpoints
+}
+
 func copilotGenerationMethods(model copilotCatalogModel) []string {
-	// 入口由宿主转换；目录必须与插件真正会调用的 HTTP 出口一致。
+	// 入口由宿主转换；Chat、Messages、Responses 三种推理端点都由宿主路由到插件。
 	var chat, embeddings bool
+	if len(copilotInferenceEndpoints(model)) > 0 {
+		chat = true
+	}
 	for _, endpoint := range model.SupportedEndpoints {
 		switch strings.TrimSpace(endpoint) {
-		case "/chat/completions", "/v1/chat/completions":
-			chat = true
 		case "/embeddings", "/v1/embeddings":
 			embeddings = true
 		}

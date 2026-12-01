@@ -149,6 +149,12 @@ type Capabilities struct {
 	ExecutorInputFormats []string
 	// ExecutorOutputFormats lists response protocols emitted directly by Executor. Executors must declare at least one.
 	ExecutorOutputFormats []string
+	// ExecutorRouteProtocols lists request protocols the Executor accepts only when the host
+	// supplies a per-attempt route plan. They never take part in ExecutorInputFormats
+	// negotiation: a host that cannot plan keeps translating to the declared input formats,
+	// and a planned protocol is forced as both the request and the response format.
+	// Empty leaves host-side route planning off.
+	ExecutorRouteProtocols []string
 	// RequestTranslator converts canonical requests into provider-specific payloads.
 	RequestTranslator RequestTranslator
 	// RequestNormalizer converts provider-specific requests into canonical payloads.

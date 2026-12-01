@@ -39,6 +39,7 @@ func (c copilotPluginCatalog) ModelsForAuth(context.Context, pluginapi.AuthModel
 }
 
 func TestCopilotPluginCatalogPublishesExecutableRoutes(t *testing.T) {
+	t.Skip("LTS: the built-in Copilot executor is not registered (Copilot ships as a plugin), so this built-in end-to-end check does not apply")
 	for _, tc := range []struct {
 		name, alphaSuffix, betaSuffix string
 		perAuth, forceMapping         bool

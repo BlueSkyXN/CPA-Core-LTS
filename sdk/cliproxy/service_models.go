@@ -348,7 +348,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 	staticModels := s.pluginModelsForProvider(key)
 	if provider == "copilot" {
 		// Copilot plugin routes share the account catalog's namespace and OAuth aliases.
-		models = appendDistinctModels(models, s.copilotPublicPluginModels(a, staticModels))
+		models = appendDistinctModels(models, s.copilotPluginRouteModels(a, staticModels))
 		staticModels = nil
 	}
 	models = applyExcludedModels(models, excluded)
@@ -840,6 +840,34 @@ func (s *Service) copilotPublicPluginModels(auth *coreauth.Auth, models []*Model
 			applyModelNamespace(&clone, "copilot", nativeID, routeID)
 			out = append(out, &clone)
 		}
+	}
+	return out
+}
+
+// copilotPluginRouteModels publishes the models a plugin declared for Copilot.
+//
+// LTS: Copilot ships as the LTS plugin, whose contract keeps the plugin's own
+// route IDs (bare catalog IDs, consistent with the Qoder and CodeBuddy plugins)
+// and whose credentials carry no upstream API token. Upstream's
+// copilotPublicPluginModels would move those routes under copilot/, so a
+// plugin-owned executor publishes each route as declared, marked with its source
+// so the conductor's published-route rules resolve it. While the built-in
+// executor serves Copilot, upstream's catalog filter applies unchanged.
+func (s *Service) copilotPluginRouteModels(auth *coreauth.Auth, models []*ModelInfo) []*ModelInfo {
+	if !s.copilotPluginExecutes() {
+		return s.copilotPublicPluginModels(auth, models)
+	}
+	out := make([]*ModelInfo, 0, len(models))
+	for _, model := range models {
+		if model == nil || strings.TrimSpace(model.ID) == "" {
+			continue
+		}
+		clone := *model
+		clone.ID = strings.TrimSpace(clone.ID)
+		if strings.TrimSpace(clone.SourceModelID) == "" {
+			clone.SourceModelID = clone.ID
+		}
+		out = append(out, &clone)
 	}
 	return out
 }

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func (r *pluginRuntime) execute(raw []byte) (pluginapi.ExecutorResponse, error) {
@@ -19,6 +20,11 @@ func (r *pluginRuntime) execute(raw []byte) (pluginapi.ExecutorResponse, error) 
 	if strings.EqualFold(strings.TrimSpace(req.Format), "embeddings") {
 		return r.executeEmbeddings(req)
 	}
+	// 宿主规划的 Messages/Responses 协议走路由通道；Chat 保持原生直连路径。
+	switch normalizePluginFormat(req.Format) {
+	case sdktranslator.FormatClaude, sdktranslator.FormatOpenAIResponse:
+		return r.executeRouted(req)
+	}
 	return r.executeNative(req)
 }
 
@@ -29,6 +35,10 @@ func (r *pluginRuntime) executeStream(raw []byte) (rpcStreamResponse, error) {
 	}
 	if !req.Stream || strings.TrimSpace(req.StreamID) == "" {
 		return rpcStreamResponse{}, newPluginCallError("invalid_stream", "Copilot stream requires stream=true and a stream ID", http.StatusBadRequest, false)
+	}
+	switch normalizePluginFormat(req.Format) {
+	case sdktranslator.FormatClaude, sdktranslator.FormatOpenAIResponse:
+		return r.executeRoutedStream(req)
 	}
 	return r.executeNativeStream(req)
 }

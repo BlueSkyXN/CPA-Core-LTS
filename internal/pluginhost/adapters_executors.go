@@ -305,6 +305,7 @@ func newExecutorAdapterRegistration(h *Host, record capabilityRecord, provider s
 			readiness:         record.plugin.Capabilities.ProviderReadiness,
 			inputFormats:      normalizeExecutorFormats(record.plugin.Capabilities.ExecutorInputFormats),
 			outputFormats:     normalizeExecutorFormats(record.plugin.Capabilities.ExecutorOutputFormats),
+			routeProtocols:    normalizeExecutorFormats(record.plugin.Capabilities.ExecutorRouteProtocols),
 			usageExecutorType: helps.PluginExecutorType(record.id),
 		},
 	}
@@ -583,19 +584,21 @@ func (h *Host) modelProvidersForPlugin(pluginID string) []string {
 }
 
 type executorAdapter struct {
-	host              *Host
-	pluginID          string
-	path              string
-	version           string
-	provider          string
-	homeAuthProvider  string
-	homePlugin        *loadedPlugin
-	executor          pluginapi.ProviderExecutor
-	canceller         pluginapi.ExecutionCanceller
-	sessionCloser     pluginapi.ExecutionSessionCloser
-	readiness         pluginapi.ProviderReadiness
-	inputFormats      []sdktranslator.Format
-	outputFormats     []sdktranslator.Format
+	host             *Host
+	pluginID         string
+	path             string
+	version          string
+	provider         string
+	homeAuthProvider string
+	homePlugin       *loadedPlugin
+	executor         pluginapi.ProviderExecutor
+	canceller        pluginapi.ExecutionCanceller
+	sessionCloser    pluginapi.ExecutionSessionCloser
+	readiness        pluginapi.ProviderReadiness
+	inputFormats     []sdktranslator.Format
+	outputFormats    []sdktranslator.Format
+	// routeProtocols are accepted only through a host route plan (see PlanRequestRoute).
+	routeProtocols    []sdktranslator.Format
 	usageExecutorType string
 }
 
@@ -649,13 +652,21 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 	}
 	inputRequested := executorInputFormat(req, opts)
 	requestedFormat := executorRequestedFormat(req, opts)
-	inputFormat, errInput := a.selectExecutorInputFormat(inputRequested)
-	if errInput != nil {
-		return preparedExecutorCall{}, errInput
-	}
-	outputFormat, errOutput := a.selectExecutorOutputFormat(requestedFormat, inputFormat)
-	if errOutput != nil {
-		return preparedExecutorCall{}, errOutput
+	// A planned Copilot route speaks its protocol in both directions: the client
+	// request is translated into it and the plugin reply is translated back.
+	// The planned protocol never goes through the declared-format negotiation,
+	// so a plugin that did not opt in keeps its negotiated Chat Completions.
+	var inputFormat, outputFormat sdktranslator.Format
+	if plan, ok := copilotPluginRoutePlan(opts); ok && a.acceptsRouteProtocol(plan.route.Format) {
+		inputFormat, outputFormat = plan.route.Format, plan.route.Format
+	} else {
+		var errInput, errOutput error
+		if inputFormat, errInput = a.selectExecutorInputFormat(inputRequested); errInput != nil {
+			return preparedExecutorCall{}, errInput
+		}
+		if outputFormat, errOutput = a.selectExecutorOutputFormat(requestedFormat, inputFormat); errOutput != nil {
+			return preparedExecutorCall{}, errOutput
+		}
 	}
 
 	grant, local := homeplugins.ExecutorGrant(ctx)
@@ -820,6 +831,9 @@ func (a *executorAdapter) lookupPluginModelInfo(baseModel string) *registry.Mode
 func (a *executorAdapter) RequestToFormat(req coreexecutor.Request, opts coreexecutor.Options) sdktranslator.Format {
 	if a == nil {
 		return ""
+	}
+	if plan, ok := copilotPluginRoutePlan(opts); ok && a.acceptsRouteProtocol(plan.route.Format) {
+		return plan.route.Format
 	}
 	inputRequested := executorInputFormat(req, opts)
 	inputFormat, errInput := a.selectExecutorInputFormat(inputRequested)
@@ -1473,7 +1487,7 @@ func (a *executorAdapter) HttpRequest(ctx context.Context, auth *coreauth.Auth, 
 }
 
 func buildExecutorRequest(host *Host, provider string, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) pluginapi.ExecutorRequest {
-	metadata := mergeExecutorMetadata(req.Metadata, opts.Metadata)
+	metadata := copilotPluginRouteMetadata(mergeExecutorMetadata(req.Metadata, opts.Metadata))
 	return pluginapi.ExecutorRequest{
 		RequestID:          executorMetadataID(metadata, coreexecutor.RequestIDMetadataKey),
 		ExecutionSessionID: executorExecutionSessionID(metadata),

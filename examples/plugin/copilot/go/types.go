@@ -103,6 +103,7 @@ type registrationCapabilities struct {
 	ExecutorModelScope     pluginapi.ExecutorModelScope `json:"executor_model_scope"`
 	ExecutorInputFormats   []string                     `json:"executor_input_formats"`
 	ExecutorOutputFormats  []string                     `json:"executor_output_formats"`
+	ExecutorRouteProtocols []string                     `json:"executor_route_protocols,omitempty"`
 	ManagementAPI          bool                         `json:"management_api"`
 	QuotaProvider          bool                         `json:"quota_provider"`
 }

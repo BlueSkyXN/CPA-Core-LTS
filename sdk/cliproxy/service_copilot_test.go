@@ -113,6 +113,7 @@ func TestCopilotAccountCatalogRepublishesOnAuthUpdate(t *testing.T) {
 }
 
 func TestCopilotPublicModelRegistrationAndRouting(t *testing.T) {
+	t.Skip("LTS: the built-in Copilot executor is not registered (Copilot ships as a plugin), so this built-in end-to-end check does not apply")
 	for _, tc := range []struct {
 		name, prefix, alias string
 		forcePrefix         bool
@@ -304,6 +305,7 @@ oauth:
 }
 
 func TestCopilotExplicitSuffixUsesRegisteredAuthPrefix(t *testing.T) {
+	t.Skip("LTS: the built-in Copilot executor is not registered (Copilot ships as a plugin), so this built-in end-to-end check does not apply")
 	ctx := t.Context()
 	cfg := &config.Config{OAuthModelAlias: map[string][]config.OAuthModelAlias{copilot.Provider: {
 		{Name: "copilot/alpha", Alias: "plain", Fork: true},
@@ -347,6 +349,7 @@ func TestCopilotExplicitSuffixUsesRegisteredAuthPrefix(t *testing.T) {
 }
 
 func TestCopilotRoutesOnlyPublishedModels(t *testing.T) {
+	t.Skip("LTS: the built-in Copilot executor is not registered (Copilot ships as a plugin), so this built-in end-to-end check does not apply")
 	for _, tc := range []struct {
 		name, prefix, target, alias, excluded, native, responseModel string
 		published, requests, rejected                                []string
@@ -482,6 +485,7 @@ func registerCopilotRoutingTestAuth(t *testing.T, manager *coreauth.Manager, pre
 }
 
 func TestCopilotPublicModelsShareModelCooldown(t *testing.T) {
+	t.Skip("LTS: the built-in Copilot executor is not registered (Copilot ships as a plugin), so this built-in end-to-end check does not apply")
 	useCopilotTestModels(t)
 	const native = "copilot-shared-cooldown"
 	const public = copilot.ModelPrefix + native
@@ -590,6 +594,7 @@ func TestCopilotPublicModelsShareModelCooldown(t *testing.T) {
 }
 
 func TestCopilotRemovedNativeCooldownDoesNotFollowReusedAlias(t *testing.T) {
+	t.Skip("LTS: the built-in Copilot executor is not registered (Copilot ships as a plugin), so this built-in end-to-end check does not apply")
 	const alpha = "copilot/alpha"
 	const beta = "copilot/beta"
 	cfg := &config.Config{}

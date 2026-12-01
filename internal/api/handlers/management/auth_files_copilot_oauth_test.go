@@ -19,6 +19,7 @@ import (
 )
 
 func TestCopilotV8DeviceOAuth(t *testing.T) {
+	t.Skip("LTS: the built-in Copilot device flow is not routed (the Copilot plugin AuthProvider owns the login), so this built-in flow check does not apply")
 	tests := []struct {
 		name, method, grant, wantStatus string
 		cancel                          bool

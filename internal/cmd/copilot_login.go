@@ -1,26 +1,18 @@
 package cmd
 
 import (
-	"context"
 	"fmt"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
-	log "github.com/sirupsen/logrus"
 )
 
+// DoCopilotLogin explains the LTS credential model. Copilot is provided by the
+// Copilot plugin: its device login runs through the Management API
+// (/v0/management/copilot/auth-url) or the Panel, so no built-in flow runs here
+// and no built-in Copilot credential format is written.
 func DoCopilotLogin(cfg *config.Config, opts *LoginOptions) {
 	if opts == nil {
 		opts = &LoginOptions{}
 	}
-	_, path, err := newAuthManager().Login(context.Background(), copilot.Provider, cfg, &sdkauth.LoginOptions{NoBrowser: opts.NoBrowser, ProxyURL: opts.ProxyURL})
-	if err != nil {
-		log.Errorf("Copilot authentication failed: %v", err)
-		return
-	}
-	if path != "" {
-		fmt.Printf("Authentication saved to %s\n", path)
-	}
-	fmt.Println("Copilot authentication successful!")
+	fmt.Println("Copilot login is provided by the Copilot plugin: start it from the Panel or POST /v0/management/copilot/auth-url.")
 }

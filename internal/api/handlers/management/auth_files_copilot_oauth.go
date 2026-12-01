@@ -13,6 +13,9 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+// requestCopilotToken is the upstream built-in Copilot device flow. LTS serves the
+// "copilot" login through the Copilot plugin's AuthProvider (see auth_files_v8.go),
+// so this handler is not routed; it is kept for upstream parity.
 func (h *Handler) requestCopilotToken(c *gin.Context) {
 	state, errState := misc.GenerateRandomState()
 	if errState != nil {

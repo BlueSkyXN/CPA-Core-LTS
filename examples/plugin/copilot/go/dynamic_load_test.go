@@ -273,8 +273,18 @@ func TestDynamicCopilotPluginLoadHelper(t *testing.T) {
 	if _, err := manager.Register(ctx, auth); err != nil {
 		t.Fatal(err)
 	}
-	registry.GetGlobalRegistry().RegisterClient(auth.ID, pluginIdentifier, models.Models)
+	// The Core Service publishes plugin-owned Copilot routes as declared (bare IDs)
+	// and marks each with its source, which is what lets the conductor's
+	// published-route rules resolve them; mirror that shaping here.
+	published := make([]*registry.ModelInfo, 0, len(models.Models))
+	for _, model := range models.Models {
+		route := *model
+		route.SourceModelID = route.ID
+		published = append(published, &route)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, pluginIdentifier, published)
 	defer registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	manager.RefreshSchedulerEntry(auth.ID)
 	gin.SetMode(gin.TestMode)
 	base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
 	testCopilotProtocolMatrix(t, base, &protocolWire, sink, auth.Index)

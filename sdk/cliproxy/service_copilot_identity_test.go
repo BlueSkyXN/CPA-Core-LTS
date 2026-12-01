@@ -92,6 +92,7 @@ func TestCopilotCanonicalSourceSettings(t *testing.T) {
 }
 
 func TestCopilotCanonicalSourcePayloadRules(t *testing.T) {
+	t.Skip("LTS: the built-in Copilot executor is not registered (Copilot ships as a plugin), so this built-in end-to-end check does not apply")
 	const native = "gpt-6-astra"
 	const source = "copilot/" + native
 	cfg := &config.Config{
