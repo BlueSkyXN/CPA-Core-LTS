@@ -35,7 +35,7 @@ func (u *routedUpstream) handler(w http.ResponseWriter, req *http.Request) {
 		switch strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ") {
 		case "cc-responses":
 			fmt.Fprint(w, `{"data":[{"id":"gpt-5-codex","supported_endpoints":["/responses"]},{"id":"text-embedding-3-small","capabilities":{"type":"embeddings"}}]}`)
-		case "cc-chat":
+		case "cc-chat", "cc-chat-replaced":
 			fmt.Fprint(w, `{"data":[{"id":"gpt-5-codex","supported_endpoints":["/chat/completions","/v1/messages"]}]}`)
 		case "cc-both":
 			fmt.Fprint(w, `{"data":[{"id":"gpt-5-codex","supported_endpoints":["/chat/completions","/responses"]}]}`)
@@ -461,5 +461,40 @@ func TestNativeRoutedJSONStreamPreservesItemsAndTerminal(t *testing.T) {
 				t.Fatalf("terminal %s, deltas %v, tokens %d", last, deltas, total)
 			}
 		})
+	}
+}
+
+func TestNativeRoutedMessagesToolReplayStaysWithOriginalCredentialAndSession(t *testing.T) {
+	r, _, up := routedFixture(t, func(w http.ResponseWriter, _ string, _ []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"type":"message","id":"m","role":"assistant","content":[{"type":"thinking","thinking":"fixture-thought","signature":"fixture-signed"},{"type":"tool_use","id":"call_t","name":"lookup","input":{"city":"X"}}],"stop_reason":"tool_use","usage":{"input_tokens":4,"output_tokens":2}}`)
+	})
+	first := `{"role":"user","content":"look it up"}`
+	chatAssistant := `{"role":"assistant","content":null,"tool_calls":[{"id":"call_t","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"X\"}"}}]}`
+	chatResult := `{"role":"tool","tool_call_id":"call_t","content":"result"}`
+	messagesAssistant := `{"role":"assistant","content":[{"type":"tool_use","id":"call_t","name":"lookup","input":{"city":"X"}}]}`
+	messagesResult := `{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_t","content":"result"}]}`
+	run := func(id, session, credential, chat, wire string) {
+		req := routedReq(id, credential, pluginapi.ExecutorRequest{Model: "gpt-5-codex", Format: "claude", SourceFormat: "openai", OriginalRequest: []byte(`{"model":"gpt-5-codex","messages":[` + chat + `]}`), Payload: []byte(`{"model":"gpt-5-codex","max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[` + wire + `]}`), Metadata: routedPlan("/v1/messages", "claude", 8192)})
+		req.AuthID = "persisted-account"
+		req.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey] = session
+		if _, err := r.execute(mustEncode(t, req)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("first", "same", routedChatAuth, first, first)
+	ch := strings.Join([]string{first, chatAssistant, chatResult}, ",")
+	msg := strings.Join([]string{first, messagesAssistant, messagesResult}, ",")
+	run("next", "same", routedChatAuth, ch, msg)
+	run("fresh", "other", routedChatAuth, ch, msg)
+	run("replaced", "same", strings.Replace(routedChatAuth, "ghp-chat", "ghp-chat-replaced", 1), ch, msg)
+	calls := up.inferenceCalls()
+	if len(calls) != 4 {
+		t.Fatal(len(calls))
+	}
+	for i, want := range []string{"fixture-signed", "", ""} {
+		if got := ojson.GetBytesNoCopy(calls[i+1].Body, "messages.1.content.0.signature").String(); got != want {
+			t.Fatalf("attempt %d restored signature=%q, want %q", i+1, got, want)
+		}
 	}
 }
