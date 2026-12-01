@@ -148,6 +148,9 @@ func pluginModelInfoToRegistryModelInfo(model pluginapi.ModelInfo) *registry.Mod
 		Thinking:                   pluginThinkingSupportToRegistryThinkingSupport(model.Thinking),
 		IsCompat:                   model.IsCompat,
 		UserDefined:                model.UserDefined,
+
+		SupportedEndpoints:          cloneStringSlice(model.SupportedEndpoints),
+		MaxNonStreamingOutputTokens: model.MaxNonStreamingOutputTokens,
 	}
 }
 
@@ -191,6 +194,9 @@ func registryModelInfoToPluginModelInfo(model *registry.ModelInfo) pluginapi.Mod
 		Thinking:                   registryThinkingSupportToPluginThinkingSupport(model.Thinking),
 		IsCompat:                   model.IsCompat,
 		UserDefined:                model.UserDefined,
+
+		SupportedEndpoints:          cloneStringSlice(model.SupportedEndpoints),
+		MaxNonStreamingOutputTokens: model.MaxNonStreamingOutputTokens,
 	}
 }
 
@@ -250,6 +256,7 @@ func cloneRegistryModels(in []*registry.ModelInfo) []*registry.ModelInfo {
 		}
 		copyModel := *model
 		copyModel.SupportedGenerationMethods = cloneStringSlice(model.SupportedGenerationMethods)
+		copyModel.SupportedEndpoints = cloneStringSlice(model.SupportedEndpoints)
 		copyModel.SupportedParameters = cloneStringSlice(model.SupportedParameters)
 		copyModel.SupportedInputModalities = cloneStringSlice(model.SupportedInputModalities)
 		copyModel.SupportedOutputModalities = cloneStringSlice(model.SupportedOutputModalities)

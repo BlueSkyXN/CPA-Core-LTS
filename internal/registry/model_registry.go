@@ -6,6 +6,7 @@ package registry
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -59,6 +60,9 @@ type ModelInfo struct {
 	ConfiguredAlias bool `json:"-" yaml:"-"`
 	// PluginCatalog records account-scoped plugin discovery even when a native executor handles inference.
 	PluginCatalog bool `json:"-" yaml:"-"`
+	// These plugin-advertised capabilities belong to a single credential's route.
+	SupportedEndpoints          []string `json:"-" yaml:"-"`
+	MaxNonStreamingOutputTokens int      `json:"-" yaml:"-"`
 	// OAuthAlias is the configured alias that produced this route, before adding any auth prefix.
 	OAuthAlias string `json:"-"`
 	// OAuthAliasSource is the exact published source of that alias, including any suffix.
@@ -897,6 +901,7 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 		return nil
 	}
 	copyModel := *model
+	copyModel.SupportedEndpoints = slices.Clone(model.SupportedEndpoints)
 	if model.NativeCapabilities != nil {
 		copyCapabilities := *model.NativeCapabilities
 		if model.NativeCapabilities.WebSearch != nil {
@@ -1591,6 +1596,27 @@ func (r *ModelRegistry) LookupClientModelRoute(clientID string, modelIDs ...stri
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 
+	info := r.lookupClientModelInfoLocked(clientID, modelIDs)
+	if info == nil {
+		return ClientModelRouteInfo{}
+	}
+	return ClientModelRouteInfo{
+		ID:               info.ID,
+		SourceModelID:    info.SourceModelID,
+		MetadataModelID:  info.MetadataModelID,
+		OAuthAlias:       info.OAuthAlias,
+		OAuthAliasSource: info.OAuthAliasSource,
+	}
+}
+
+// LookupClientModelInfo returns a detached copy of the selected credential's published model.
+func (r *ModelRegistry) LookupClientModelInfo(clientID string, modelIDs ...string) *ModelInfo {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	return cloneModelInfo(r.lookupClientModelInfoLocked(clientID, modelIDs))
+}
+
+func (r *ModelRegistry) lookupClientModelInfoLocked(clientID string, modelIDs []string) *ModelInfo {
 	models := r.clientModelInfos[clientID]
 	for _, modelID := range modelIDs {
 		if modelID == "" {
@@ -1608,16 +1634,10 @@ func (r *ModelRegistry) LookupClientModelRoute(clientID string, modelIDs ...stri
 			}
 		}
 		if info != nil {
-			return ClientModelRouteInfo{
-				ID:               info.ID,
-				SourceModelID:    info.SourceModelID,
-				MetadataModelID:  info.MetadataModelID,
-				OAuthAlias:       info.OAuthAlias,
-				OAuthAliasSource: info.OAuthAliasSource,
-			}
+			return info
 		}
 	}
-	return ClientModelRouteInfo{}
+	return nil
 }
 
 // IsModelSuspendedForClient reports whether a model is currently suspended for a specific client.

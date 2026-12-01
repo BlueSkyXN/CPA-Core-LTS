@@ -33,6 +33,7 @@ func (f copilotCatalogTransport) RoundTrip(req *http.Request) (*http.Response, e
 
 func newCopilotCatalogTestRefresher(t *testing.T, manager *coreauth.Manager, cfg *config.Config) *copilotCatalogRefresher {
 	t.Helper()
+	manager.RegisterExecutor(runtimeexecutor.NewCopilotExecutor(cfg))
 	r := &copilotCatalogRefresher{
 		service: &Service{cfg: cfg, coreManager: manager}, wake: make(chan struct{}, 1),
 		jobs: make(chan *copilotCatalogJob, 16), states: make(map[string]*copilotCatalogState), inFlight: make(map[string]*copilotCatalogJob),
@@ -708,6 +709,7 @@ func TestCopilotRestoresModelCooldown(t *testing.T) {
 				cfg.OAuthModelAlias = map[string][]config.OAuthModelAlias{copilot.Provider: {{Name: target, Alias: tc.alias, Fork: true}}}
 			}
 			manager := coreauth.NewManager(nil, nil, nil)
+			manager.RegisterExecutor(runtimeexecutor.NewCopilotExecutor(cfg))
 			manager.SetConfig(cfg)
 			if !tc.aliasAfterRestore {
 				manager.SetOAuthModelAlias(cfg.OAuthModelAlias)

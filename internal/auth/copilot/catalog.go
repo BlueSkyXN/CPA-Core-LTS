@@ -187,6 +187,26 @@ func (c *Catalog) resolve(preset *registry.ModelInfo) (Route, bool) {
 	return model.route(preset, false)
 }
 
+// PluginRoute selects an advertised endpoint, keeping the LTS Chat transport
+// whenever this account offers it. Plugin models can precede the static catalog.
+func PluginRoute(modelID string, info *registry.ModelInfo) (Route, bool) {
+	if info == nil || len(info.SupportedEndpoints) == 0 {
+		return Route{}, false
+	}
+	endpoints := info.SupportedEndpoints
+	if slices.Contains(endpoints, Chat) {
+		endpoints = []string{Chat}
+	}
+	selected := *info
+	selected.ID = modelID
+	selected.SupportedInputModalities = slices.Clone(info.SupportedInputModalities)
+	route, ok := (Model{ID: modelID, Endpoints: endpoints}).route(&selected, true)
+	if ok && info.MaxNonStreamingOutputTokens > 0 {
+		route.NonStreamingOutput = info.MaxNonStreamingOutputTokens
+	}
+	return route, ok
+}
+
 // HomeRoute applies CLI compatibility to the model selected by Home.
 func HomeRoute(modelID string, info *registry.ModelInfo) (Route, bool) {
 	selected := registry.ModelInfo{ID: modelID}

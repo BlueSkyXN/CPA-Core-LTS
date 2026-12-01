@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -62,6 +63,17 @@ type copilotCatalogJob struct {
 	cancel   context.CancelFunc
 	auth     *coreauth.Auth
 	identity copilotCatalogIdentity
+}
+
+// The LTS server discovers Copilot models through the plugin. An SDK caller can
+// explicitly install the native executor and opt into its separate discovery.
+func (s *Service) nativeCopilotCatalogEnabled() bool {
+	if s == nil || s.coreManager == nil {
+		return false
+	}
+	registered, _ := s.coreManager.Executor(copilot.Provider)
+	_, ok := registered.(*executor.CopilotExecutor)
+	return ok
 }
 
 func (s *Service) startCopilotCatalogRefresh(ctx context.Context) *copilotCatalogRefresher {
@@ -201,10 +213,7 @@ func (r *copilotCatalogRefresher) reconcile(ctx context.Context, now time.Time) 
 
 func (r *copilotCatalogRefresher) reconcileID(ctx context.Context, id string, now time.Time) {
 	auth, found := r.service.coreManager.GetByID(id)
-	// A plugin-owned executor does not own discovery: credentials that carry the
-	// upstream API token (trusted base_url + access_token) still get an account
-	// snapshot, which the plugin route plan prefers over the embedded presets.
-	if !found || auth.Provider != copilot.Provider {
+	if !found || auth.Provider != copilot.Provider || !r.service.nativeCopilotCatalogEnabled() {
 		delete(r.states, id)
 		r.cancelJob(id)
 		return
@@ -252,6 +261,9 @@ func (r *copilotCatalogRefresher) fetch(job *copilotCatalogJob) error {
 	if err := job.ctx.Err(); err != nil {
 		return err
 	}
+	if !r.service.nativeCopilotCatalogEnabled() {
+		return errCopilotCatalogSuperseded
+	}
 	ctx := r.service.coreManager.WithAuthTransport(job.ctx, job.auth)
 	client := helps.NewProxyAwareHTTPClient(ctx, r.service.currentConfig(), job.auth, 0)
 	catalog, errFetch := copilot.FetchCatalog(ctx, client, job.identity.base, job.identity.token)
@@ -265,6 +277,9 @@ func (r *copilotCatalogRefresher) fetch(job *copilotCatalogJob) error {
 		// Record an authoritative denial even if this was the very first request.
 		// A zero timestamp makes discovery retry independently of the normal refresh age.
 		catalog = copilot.UnavailableCatalog
+	}
+	if !r.service.nativeCopilotCatalogEnabled() {
+		return errCopilotCatalogSuperseded
 	}
 	_, _, errCommit := r.service.coreManager.Modify(coreauth.WithSkipPersist(job.ctx), job.auth.ID, job.identity.epoch, func(current *coreauth.Auth) error {
 		if current.Provider != copilot.Provider || current.Disabled || current.Status == coreauth.StatusDisabled || copilotCatalogIdentityFor(current) != job.identity || current.CopilotCatalog != job.auth.CopilotCatalog {

@@ -657,7 +657,9 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 	// The planned protocol never goes through the declared-format negotiation,
 	// so a plugin that did not opt in keeps its negotiated Chat Completions.
 	var inputFormat, outputFormat sdktranslator.Format
-	if plan, ok := copilotPluginRoutePlan(opts); ok && a.acceptsRouteProtocol(plan.route.Format) {
+	plan, planned := copilotPluginRoutePlan(opts)
+	planned = planned && a.acceptsRouteProtocol(plan.route.Format)
+	if planned {
 		inputFormat, outputFormat = plan.route.Format, plan.route.Format
 	} else {
 		var errInput, errOutput error
@@ -681,6 +683,12 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 	}
 	if baseModel == "" {
 		baseModel = req.Model
+	}
+	if planned && plan.route.Info != nil {
+		modelInfo = plan.route.Info
+		if !local {
+			baseModel = modelInfo.ID
+		}
 	}
 
 	nativeReq := req
@@ -734,6 +742,9 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 	innerRequest := doc.Get("request")
 	wrappedGemini := inputFormat == sdktranslator.FormatGemini && innerRequest.IsObject() && !doc.Get("contents").Exists()
 	thinkingDoc := doc
+	if planned && plan.route.Format == sdktranslator.FormatClaude {
+		helps.ApplyCopilotOutputLimit(thinkingDoc, plan.route, req.Payload, inputRequested, opts.Stream)
+	}
 	if local && wrappedGemini {
 		thinkingDoc = ojson.NewDocString(innerRequest.Raw)
 	}
@@ -797,6 +808,13 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 	}
 	nativeReq.Format = outputFormat
 	nativeOpts.SourceFormat = inputFormat
+	if a.routeProtocolsEnabled() {
+		// Format describes Payload; SourceFormat describes OriginalRequest for replay.
+		nativeOpts.SourceFormat = inputRequested
+		if len(nativeOpts.OriginalRequest) == 0 {
+			nativeOpts.OriginalRequest = req.Payload
+		}
+	}
 	nativeOpts.ResponseFormat = outputFormat
 
 	return preparedExecutorCall{

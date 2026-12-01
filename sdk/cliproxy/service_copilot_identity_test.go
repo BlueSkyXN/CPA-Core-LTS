@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -28,6 +29,7 @@ func TestCopilotCanonicalSourceSettings(t *testing.T) {
 		}},
 	}
 	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(runtimeexecutor.NewCopilotExecutor(cfg))
 	manager.SetConfig(cfg)
 	manager.SetOAuthModelAlias(cfg.OAuthModelAlias)
 	service := &Service{cfg: cfg, coreManager: manager}

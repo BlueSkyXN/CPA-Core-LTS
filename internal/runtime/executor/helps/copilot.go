@@ -18,25 +18,7 @@ import (
 func ApplyCopilotThinking(translators *translator.Registry, doc *ojson.Doc, route copilot.Route, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream, updatesChanged bool) error {
 	from, to := opts.SourceFormat.String(), route.Format.String()
 	summary := translatedRequestSummaryConfigDoc(translators, doc, req.Payload, opts.OriginalRequest, req.Model, from, to)
-	if route.Format == translator.FormatClaude && (!doc.Get("max_tokens").Exists() || !copilotHasOutputLimit(ojson.ParseBytes(req.Payload), opts.SourceFormat)) {
-		limit := route.DefaultMaxTokens
-		if limit <= 0 {
-			limit = int(doc.Get("max_tokens").Int())
-		}
-		if limit <= 0 {
-			limit = route.Info.MaxCompletionTokens
-		}
-		if limit <= 0 {
-			limit = 4096
-		}
-		if route.Info.MaxCompletionTokens > 0 {
-			limit = min(limit, route.Info.MaxCompletionTokens)
-		}
-		if !stream && route.NonStreamingOutput > 0 {
-			limit = min(limit, route.NonStreamingOutput)
-		}
-		_ = doc.Set("max_tokens", limit)
-	}
+	ApplyCopilotOutputLimit(doc, route, req.Payload, opts.SourceFormat, stream)
 	// Seed only missing target intent. The canonical pipeline still gives the
 	// request's explicit source intent and model suffix precedence.
 	if !thinking.HasThinkingSuffix(req.Model) {
@@ -73,6 +55,29 @@ func ApplyCopilotThinking(translators *translator.Registry, doc *ojson.Doc, rout
 		}
 	}
 	return thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, req.Payload, req.Model, from, to, copilot.Provider, route.Info, summary, updatesChanged)
+}
+
+// ApplyCopilotOutputLimit chooses a default from the selected route when the client omitted it.
+func ApplyCopilotOutputLimit(doc *ojson.Doc, route copilot.Route, source []byte, from translator.Format, stream bool) {
+	if route.Format == translator.FormatClaude && (!doc.Get("max_tokens").Exists() || !copilotHasOutputLimit(ojson.ParseBytes(source), from)) {
+		limit := route.DefaultMaxTokens
+		if limit <= 0 {
+			limit = int(doc.Get("max_tokens").Int())
+		}
+		if limit <= 0 {
+			limit = route.Info.MaxCompletionTokens
+		}
+		if limit <= 0 {
+			limit = 4096
+		}
+		if route.Info.MaxCompletionTokens > 0 {
+			limit = min(limit, route.Info.MaxCompletionTokens)
+		}
+		if !stream && route.NonStreamingOutput > 0 {
+			limit = min(limit, route.NonStreamingOutput)
+		}
+		_ = doc.Set("max_tokens", limit)
+	}
 }
 
 // Check source intent because the Claude translators also synthesize max_tokens.

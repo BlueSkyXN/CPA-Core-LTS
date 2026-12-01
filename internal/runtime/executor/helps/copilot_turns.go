@@ -274,6 +274,13 @@ func (c *CopilotTurnLinks) Resolve(authID string, input CopilotTurnInput, opts c
 	return CopilotTurn{scope: scope, session: session, history: input.history, interaction: uuid.New(), task: uuid.New()}
 }
 
+// OwnsResponse reports whether this account and caller/session observed the response ID.
+func (c *CopilotTurnLinks) OwnsResponse(authID string, opts cliproxyexecutor.Options, id string) bool {
+	scope, _ := copilotSessionScope(authID, opts)
+	link, ok := c.links.Get(uuid.NewSHA1(scope, []byte("response:"+id)))
+	return ok && !link.ambiguous.Load()
+}
+
 // A known previous response can cover a cache miss, but cannot override a
 // conflicting or ambiguous call. Without that anchor every ID must resolve.
 func (c *CopilotTurnLinks) turnForCalls(scope, history uuid.UUID, ids []string, previous string) (CopilotTurn, bool) {

@@ -106,6 +106,9 @@ func (r *pluginRuntime) openNative(req rpcExecutorRequest) (*nativeExecution, ho
 			r.releaseNative(exec)
 		}
 	}()
+	if err := exec.validatePreviousResponse(req.ExecutorRequest, normalizePluginFormat(req.Format)); err != nil {
+		return nil, hostHTTPStreamResponse{}, err
+	}
 	cfg := exec.config
 	body, err := configuredNativePayload(req.ExecutorRequest, cfg)
 	if err != nil {

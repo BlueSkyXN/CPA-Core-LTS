@@ -175,38 +175,51 @@ func routeOptions(req pluginapi.ExecutorRequest) cliproxyexecutor.Options {
 	return opts
 }
 
-// prepareRoutedReplay 处理会话归属与私有推理回放：
-//   - previous_response_id 只能由原账号的 Responses 协议续接；跨协议直接拒绝，
-//     换账号则换命名空间（回放缓存按 authID+caller+session 作用域）。
-//   - Chat 客户端走 Responses 模型时，按原账号恢复上一轮的加密推理项。
-func (r *pluginRuntime) prepareRoutedReplay(req pluginapi.ExecutorRequest, plan copilotRoutePlan, body []byte) ([]byte, *helps.CopilotResponsesCapture, error) {
-	from := normalizePluginFormat(req.SourceFormat)
-	if plan.format != sdktranslator.FormatOpenAIResponse {
-		if from == sdktranslator.FormatOpenAIResponse && ojson.GetBytesNoCopy(req.OriginalRequest, "previous_response_id").String() != "" {
-			return body, nil, newPluginCallError("invalid_request", copilotCannotResolvePrevious, http.StatusBadRequest, false)
+// Bind a continuation to the account, caller/session and protocol that produced it.
+func (exec *nativeExecution) validatePreviousResponse(req pluginapi.ExecutorRequest, target sdktranslator.Format) error {
+	source := normalizePluginFormat(req.SourceFormat)
+	wireID := ojson.GetBytesNoCopy(req.Payload, "previous_response_id").String()
+	if source == sdktranslator.FormatOpenAIResponse || source == sdktranslator.FormatCodex {
+		id := ojson.GetBytesNoCopy(req.OriginalRequest, "previous_response_id").String()
+		if id != "" && (target != sdktranslator.FormatOpenAIResponse || wireID != id) {
+			return newPluginCallError("invalid_request", copilotCannotResolvePrevious, http.StatusBadRequest, false)
 		}
-		return body, nil, nil
+	}
+	if target == sdktranslator.FormatOpenAIResponse && wireID != "" && !exec.turns.OwnsResponse(exec.replayAccount, routeOptions(req), wireID) {
+		return newPluginCallError("invalid_request", copilotCannotResolvePrevious, http.StatusBadRequest, false)
+	}
+	return nil
+}
+
+type routedReplay struct {
+	responses *helps.CopilotResponsesCapture
+	messages  *helps.CopilotMessagesCapture
+}
+
+func (exec *nativeExecution) prepareRoutedReplay(req pluginapi.ExecutorRequest, plan copilotRoutePlan, body []byte) ([]byte, routedReplay) {
+	var capture routedReplay
+	from := normalizePluginFormat(req.SourceFormat)
+	if from != sdktranslator.FormatOpenAI {
+		return body, capture
 	}
 	doc := ojson.NewDoc(body)
-	if from == sdktranslator.FormatOpenAI {
-		if _, restored := r.copilotTurns.RestoreResponsesReplay(doc, req.AuthID, routeOptions(req), ojson.Result{}); restored {
-			body = doc.Bytes()
-		}
+	opts := routeOptions(req)
+	switch plan.format {
+	case sdktranslator.FormatClaude:
+		capture.messages, _ = exec.turns.PrepareMessagesReplay(doc, ojson.ParseBytes(req.OriginalRequest), exec.replayAccount, opts)
+	case sdktranslator.FormatOpenAIResponse:
+		exec.turns.RestoreResponsesReplay(doc, exec.replayAccount, opts, ojson.Result{})
+		capture.responses = exec.turns.NewResponsesCapture(exec.replayAccount, opts, ojson.ParseBytes(doc.Bytes()))
 	}
-	wire := ojson.ParseBytes(body)
-	var capture *helps.CopilotResponsesCapture
-	if from == sdktranslator.FormatOpenAI {
-		capture = r.copilotTurns.NewResponsesCapture(req.AuthID, routeOptions(req), wire)
-	}
-	return body, capture, nil
+	return doc.Bytes(), capture
 }
 
 // routedHeaders 组合插件身份头与官方 CLI 的推理会话头；X-Initiator 固定为 user，
 // 与 Chat 路径一致。
-func routedHeaders(cfg pluginConfig, token string, plan copilotRoutePlan, req pluginapi.ExecutorRequest, body []byte, turns *helps.CopilotTurnLinks) (http.Header, helps.CopilotTurn, error) {
+func routedHeaders(cfg pluginConfig, token string, plan copilotRoutePlan, req pluginapi.ExecutorRequest, body []byte, exec *nativeExecution) (http.Header, helps.CopilotTurn, error) {
 	wire := ojson.ParseBytes(body)
 	input := helps.ParseCopilotTurnInput(req.OriginalRequest, normalizePluginFormat(req.SourceFormat))
-	turn := turns.Resolve(req.AuthID, input, routeOptions(req), plan.format, wire)
+	turn := exec.turns.Resolve(exec.replayAccount, input, routeOptions(req), plan.format, wire)
 	headers := copilotIdentityHeaders(cfg)
 	helps.SetCopilotInferenceHeaders(headers, plan.route(), wire, "user", turn)
 	headers.Set("Authorization", "Bearer "+token)
@@ -218,7 +231,7 @@ func routedHeaders(cfg pluginConfig, token string, plan copilotRoutePlan, req pl
 }
 
 // openRouted 打开上游流；401 只重试一次并强制重换短时 token。
-func (r *pluginRuntime) openRouted(req rpcExecutorRequest, exec *nativeExecution, auth copilotAuth, cfg pluginConfig, plan copilotRoutePlan, body []byte, turns *helps.CopilotTurnLinks) (hostHTTPStreamResponse, helps.CopilotTurn, error) {
+func (r *pluginRuntime) openRouted(req rpcExecutorRequest, exec *nativeExecution, auth copilotAuth, cfg pluginConfig, plan copilotRoutePlan, body []byte) (hostHTTPStreamResponse, helps.CopilotTurn, error) {
 	state, err := r.cachedCopilotToken(auth, req.HostCallbackID, cfg, "")
 	if err != nil {
 		return hostHTTPStreamResponse{}, helps.CopilotTurn{}, err
@@ -228,7 +241,7 @@ func (r *pluginRuntime) openRouted(req rpcExecutorRequest, exec *nativeExecution
 		if exec.isCanceled() {
 			return hostHTTPStreamResponse{}, turn, nativeCanceled()
 		}
-		headers, resolved, errHeaders := routedHeaders(cfg, state.Token, plan, req.ExecutorRequest, body, turns)
+		headers, resolved, errHeaders := routedHeaders(cfg, state.Token, plan, req.ExecutorRequest, body, exec)
 		if errHeaders != nil {
 			return hostHTTPStreamResponse{}, turn, errHeaders
 		}
@@ -330,6 +343,14 @@ func (a *routedAggregator) observe(event ojson.Result) {
 			case "thinking_delta":
 				current, _ := a.blocks[index]["thinking"].(string)
 				a.blocks[index]["thinking"] = current + event.Get("delta.thinking").String()
+			case "signature_delta":
+				current, _ := a.blocks[index]["signature"].(string)
+				a.blocks[index]["signature"] = current + event.Get("delta.signature").String()
+			case "citations_delta":
+				if citation := event.Get("delta.citation"); citation.IsObject() {
+					citations, _ := a.blocks[index]["citations"].([]any)
+					a.blocks[index]["citations"] = append(citations, json.RawMessage(citation.Raw))
+				}
 			}
 		case "content_block_stop":
 			if block := a.blocks[index]; block != nil {
@@ -401,7 +422,7 @@ func (a *routedAggregator) finish() ([]byte, error) {
 
 // consumeRouted 读取上游 SSE：每个事件先交给会话链接观察，再交给 emit 转发；
 // 非流式由 aggregator 汇总。上游直接返回 JSON 时按完整响应处理。
-func (r *pluginRuntime) consumeRouted(req rpcExecutorRequest, exec *nativeExecution, upstream hostHTTPStreamResponse, plan copilotRoutePlan, turn helps.CopilotTurn, capture *helps.CopilotResponsesCapture, emit func([]byte) error) ([]byte, error) {
+func (r *pluginRuntime) consumeRouted(req rpcExecutorRequest, exec *nativeExecution, upstream hostHTTPStreamResponse, plan copilotRoutePlan, turn helps.CopilotTurn, capture routedReplay, emit func([]byte) error) ([]byte, error) {
 	reader := &nativeReader{caller: r.caller, execution: exec, id: upstream.StreamID}
 	if strings.Contains(strings.ToLower(upstream.Headers.Get("Content-Type")), "application/json") {
 		raw, err := io.ReadAll(io.LimitReader(reader, maxNativeResponseBytes+1))
@@ -414,7 +435,20 @@ func (r *pluginRuntime) consumeRouted(req rpcExecutorRequest, exec *nativeExecut
 		if !json.Valid(raw) {
 			return nil, nativeInvalidResponse()
 		}
-		r.copilotTurns.Observe(turn, plan.format, ojson.ParseBytes(raw))
+		root := ojson.ParseBytes(raw)
+		if err := validateRoutedJSON(plan.format, root); err != nil {
+			return nil, err
+		}
+		exec.turns.Observe(turn, plan.format, root)
+		if capture.responses != nil {
+			capture.responses.Observe(root, ojson.Result{})
+		}
+		if capture.messages != nil {
+			capture.messages.Observe(root.Get("content"))
+		}
+		if emit != nil {
+			return nil, emitRoutedJSON(plan.format, root, emit)
+		}
 		return raw, nil
 	}
 	scanner := bufio.NewScanner(reader)
@@ -431,11 +465,6 @@ func (r *pluginRuntime) consumeRouted(req rpcExecutorRequest, exec *nativeExecut
 		if !bytes.Contains(raw, []byte("data:")) {
 			return nil
 		}
-		if emit != nil {
-			if err := emit(raw); err != nil {
-				return err
-			}
-		}
 		payload := routedEventPayload(raw)
 		if len(payload) == 0 {
 			return nil
@@ -444,14 +473,24 @@ func (r *pluginRuntime) consumeRouted(req rpcExecutorRequest, exec *nativeExecut
 		if aggregator.complete {
 			return nil
 		}
-		r.copilotTurns.Observe(turn, plan.format, root)
-		if capture != nil {
-			capture.Observe(root, ojson.Result{})
-		}
 		if routedUpstreamErrorEvent(plan.format, root) {
 			return newPluginCallError("upstream_error", copilotRouteStreamFailed, http.StatusBadGateway, true)
 		}
+		exec.turns.Observe(turn, plan.format, root)
+		if capture.responses != nil {
+			capture.responses.Observe(root, ojson.Result{})
+		}
 		aggregator.observe(root)
+		if capture.messages != nil && aggregator.complete {
+			message, err := aggregator.finish()
+			if err != nil {
+				return err
+			}
+			capture.messages.Observe(ojson.GetBytesNoCopy(message, "content"))
+		}
+		if emit != nil {
+			return emit(raw)
+		}
 		return nil
 	}
 	for scanner.Scan() {
@@ -550,18 +589,18 @@ func (r *pluginRuntime) executeRoutedStream(req rpcExecutorRequest) (rpcStreamRe
 	return rpcStreamResponse{Headers: http.Header{"Content-Type": {"text/event-stream"}}}, nil
 }
 
-func (r *pluginRuntime) openRoutedRequest(req rpcExecutorRequest) (*nativeExecution, hostHTTPStreamResponse, copilotRoutePlan, helps.CopilotTurn, *helps.CopilotResponsesCapture, error) {
+func (r *pluginRuntime) openRoutedRequest(req rpcExecutorRequest) (*nativeExecution, hostHTTPStreamResponse, copilotRoutePlan, helps.CopilotTurn, routedReplay, error) {
 	plan, _, err := parseCopilotRoute(req.ExecutorRequest)
 	if err != nil {
-		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, nil, err
+		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, routedReplay{}, err
 	}
 	auth, err := parseStoredAuth(req.StorageJSON)
 	if err != nil {
-		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, nil, newPluginCallError("invalid_auth", "Copilot credential is invalid", http.StatusUnauthorized, false)
+		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, routedReplay{}, newPluginCallError("invalid_auth", "Copilot credential is invalid", http.StatusUnauthorized, false)
 	}
 	exec, err := r.registerNative(req, auth)
 	if err != nil {
-		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, nil, err
+		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, routedReplay{}, err
 	}
 	failed := true
 	defer func() {
@@ -569,28 +608,28 @@ func (r *pluginRuntime) openRoutedRequest(req rpcExecutorRequest) (*nativeExecut
 			r.releaseNative(exec)
 		}
 	}()
+	if err := exec.validatePreviousResponse(req.ExecutorRequest, plan.format); err != nil {
+		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, routedReplay{}, err
+	}
 	cfg := exec.config
 	if cfg.CopilotAPIEndpoint == "" || validateDirectURL(cfg.CopilotAPIEndpoint, "copilot_api_endpoint") != nil {
-		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, nil, newPluginCallError("direct_endpoint_required", "Copilot API endpoint is not configured", http.StatusServiceUnavailable, false)
+		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, routedReplay{}, newPluginCallError("direct_endpoint_required", "Copilot API endpoint is not configured", http.StatusServiceUnavailable, false)
 	}
 	catalog, err := r.nativeCatalog(auth, req.HostCallbackID, cfg)
 	if err != nil {
-		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, nil, err
+		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, routedReplay{}, err
 	}
 	if !catalogAllowsEndpoint(catalog, plan.model, plan.endpoint) {
-		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, nil, newPluginCallError("unsupported_model", "Copilot model is unavailable for this protocol on the account", http.StatusBadRequest, false)
+		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, routedReplay{}, newPluginCallError("unsupported_model", "Copilot model is unavailable for this protocol on the account", http.StatusBadRequest, false)
 	}
 	body, err := routedNativePayload(req.ExecutorRequest, plan)
 	if err != nil {
-		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, nil, err
+		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, routedReplay{}, err
 	}
-	body, capture, err := r.prepareRoutedReplay(req.ExecutorRequest, plan, body)
+	body, capture := exec.prepareRoutedReplay(req.ExecutorRequest, plan, body)
+	response, turn, err := r.openRouted(req, exec, auth, cfg, plan, body)
 	if err != nil {
-		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, nil, err
-	}
-	response, turn, err := r.openRouted(req, exec, auth, cfg, plan, body, r.copilotTurns)
-	if err != nil {
-		return nil, response, plan, turn, nil, err
+		return nil, response, plan, turn, routedReplay{}, err
 	}
 	failed = false
 	return exec, response, plan, turn, capture, nil

@@ -19,8 +19,6 @@ const (
 type nativeCatalogEntry struct {
 	models  []pluginapi.ModelInfo
 	expires time.Time
-	// endpoints 按模型记录账号声明的 supported_endpoints，供路由协议校验。
-	endpoints map[string][]string
 }
 
 type catalogFlight struct {
@@ -41,17 +39,12 @@ func (r *pluginRuntime) nativeModels(auth copilotAuth, callbackID string, cfg pl
 // catalogAllowsEndpoint 判断账号目录是否允许用某个上游端点调用该模型。目录只发布
 // 声明了 HTTP 推理端点的模型，所以未声明端点的模型（仅 embeddings）对任何推理协议都不可用。
 func catalogAllowsEndpoint(entry nativeCatalogEntry, model, endpoint string) bool {
-	known := false
 	for _, item := range entry.models {
 		if item.ID == model {
-			known = true
-			break
+			return slices.Contains(item.SupportedEndpoints, endpoint)
 		}
 	}
-	if !known {
-		return false
-	}
-	return slices.Contains(entry.endpoints[model], endpoint)
+	return false
 }
 
 // nativeCatalog 与 nativeModels 共用缓存，但同时保留账号声明的端点。
@@ -89,13 +82,6 @@ func (r *pluginRuntime) nativeCatalog(auth copilotAuth, callbackID string, cfg p
 
 func cloneCatalog(entry nativeCatalogEntry) nativeCatalogEntry {
 	entry.models = cloneModels(entry.models)
-	if entry.endpoints != nil {
-		endpoints := make(map[string][]string, len(entry.endpoints))
-		for id, list := range entry.endpoints {
-			endpoints[id] = append([]string(nil), list...)
-		}
-		entry.endpoints = endpoints
-	}
 	return entry
 }
 
@@ -174,12 +160,6 @@ func parseNativeCatalog(raw []byte, excludedPrefixes []string) (nativeCatalogEnt
 		}
 		seen[id] = struct{}{}
 		entry.models = append(entry.models, copilotModelInfo(model))
-		if endpoints := copilotInferenceEndpoints(model); len(endpoints) > 0 {
-			if entry.endpoints == nil {
-				entry.endpoints = make(map[string][]string)
-			}
-			entry.endpoints[id] = endpoints
-		}
 	}
 	if len(entry.models) == 0 {
 		return entry, copilotCatalogError()
@@ -208,6 +188,7 @@ func cloneModels(input []pluginapi.ModelInfo) []pluginapi.ModelInfo {
 	out := append([]pluginapi.ModelInfo(nil), input...)
 	for i := range out {
 		out[i].SupportedGenerationMethods = append([]string(nil), out[i].SupportedGenerationMethods...)
+		out[i].SupportedEndpoints = slices.Clone(out[i].SupportedEndpoints)
 		out[i].SupportedInputModalities = append([]string(nil), out[i].SupportedInputModalities...)
 		out[i].SupportedOutputModalities = append([]string(nil), out[i].SupportedOutputModalities...)
 		out[i].SupportedParameters = append([]string(nil), out[i].SupportedParameters...)

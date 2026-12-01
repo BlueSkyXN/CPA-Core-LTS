@@ -253,6 +253,10 @@ type ModelInfo struct {
 	OutputTokenLimit int64
 	// SupportedGenerationMethods lists supported generation method names.
 	SupportedGenerationMethods []string
+	// SupportedEndpoints lists the inference paths advertised for this account and model.
+	SupportedEndpoints []string `json:"SupportedEndpoints,omitempty"`
+	// MaxNonStreamingOutputTokens is the account model's separate non-streaming output limit.
+	MaxNonStreamingOutputTokens int `json:"MaxNonStreamingOutputTokens,omitempty"`
 	// ContextLength is the maximum combined context length.
 	ContextLength int64
 	// MaxCompletionTokens is the maximum completion token count.

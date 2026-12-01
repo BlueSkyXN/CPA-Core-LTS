@@ -26,9 +26,10 @@ type copilotCatalogModel struct {
 		Tokenizer string `json:"tokenizer"`
 		Type      string `json:"type"`
 		Limits    *struct {
-			MaxContextWindowTokens int64 `json:"max_context_window_tokens"`
-			MaxOutputTokens        int64 `json:"max_output_tokens"`
-			MaxPromptTokens        int64 `json:"max_prompt_tokens"`
+			MaxContextWindowTokens      int64 `json:"max_context_window_tokens"`
+			MaxOutputTokens             int64 `json:"max_output_tokens"`
+			MaxNonStreamingOutputTokens int   `json:"max_non_streaming_output_tokens"`
+			MaxPromptTokens             int64 `json:"max_prompt_tokens"`
 		} `json:"limits"`
 		Supports *struct {
 			ToolCalls         bool     `json:"tool_calls"`
@@ -118,12 +119,14 @@ func catalogAllowsMethod(models []pluginapi.ModelInfo, id, method string) bool {
 func copilotModelInfo(model copilotCatalogModel) pluginapi.ModelInfo {
 	inputModalities := []string{"text"}
 	var contextLength, inputLimit, outputLimit int64
+	var nonStreamingLimit int
 	var thinking *pluginapi.ThinkingSupport
 	if capabilities := model.Capabilities; capabilities != nil {
 		if capabilities.Limits != nil {
 			contextLength = capabilities.Limits.MaxContextWindowTokens
 			inputLimit = capabilities.Limits.MaxPromptTokens
 			outputLimit = capabilities.Limits.MaxOutputTokens
+			nonStreamingLimit = capabilities.Limits.MaxNonStreamingOutputTokens
 		}
 		if supports := capabilities.Supports; supports != nil {
 			if supports.Vision {
@@ -156,7 +159,8 @@ func copilotModelInfo(model copilotCatalogModel) pluginapi.ModelInfo {
 	return pluginapi.ModelInfo{
 		ID: model.ID, Object: "model", OwnedBy: pluginIdentifier, Type: "agent",
 		DisplayName: displayName, Name: model.ID, Version: strings.TrimSpace(model.Version),
-		Description:     strings.TrimSpace(model.Description),
+		Description:        strings.TrimSpace(model.Description),
+		SupportedEndpoints: copilotInferenceEndpoints(model), MaxNonStreamingOutputTokens: nonStreamingLimit,
 		InputTokenLimit: inputLimit, OutputTokenLimit: outputLimit,
 		ContextLength: contextLength, MaxCompletionTokens: outputLimit,
 		SupportedGenerationMethods: copilotGenerationMethods(model), SupportedInputModalities: inputModalities,

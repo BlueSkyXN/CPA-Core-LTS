@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -300,6 +301,7 @@ func TestCopilotPresetAndAccountIntersectionTracksCatalogReload(t *testing.T) {
 	publish([]*registry.ModelInfo{gptInfo, kimiInfo, futureInfo})
 	m := coreauth.NewManager(nil, nil, nil)
 	s := &Service{cfg: &config.Config{}, coreManager: m}
+	m.RegisterExecutor(runtimeexecutor.NewCopilotExecutor(s.cfg))
 	s.registerModelRefreshCallback()
 	t.Cleanup(func() { registry.SetModelRefreshCallback(nil) })
 	ctx := t.Context()
@@ -420,6 +422,7 @@ func (p copilotAccountTransport) RoundTripperFor(a *coreauth.Auth) http.RoundTri
 func TestCopilotDiscoveryIsolatedByAccount(t *testing.T) {
 	m := coreauth.NewManager(nil, nil, nil)
 	s := &Service{cfg: &config.Config{}, coreManager: m}
+	m.RegisterExecutor(runtimeexecutor.NewCopilotExecutor(s.cfg))
 	blocked, done := make(chan struct{}), make(chan struct{})
 	m.SetRoundTripperProvider(copilotAccountTransport(func(a *coreauth.Auth) http.RoundTripper {
 		return copilotCatalogTransport(func(req *http.Request) (*http.Response, error) {

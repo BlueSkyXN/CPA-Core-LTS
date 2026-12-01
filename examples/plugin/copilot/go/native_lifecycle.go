@@ -7,25 +7,28 @@ import (
 	"sync"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 // nativeExecution 只记录在途状态；对话历史仍由客户端逐次提供。
 type nativeExecution struct {
-	identity     executionIdentity
-	requestID    string
-	model        string
-	tools        map[int]nativeToolIdentity // 发给客户端的工具片段快照，由 pluginRuntime.mu 保护。
-	toolBatchKey string                     // 仅在工具批次收齐且参数已确认时设置。
-	replayClosed bool                       // 会话关闭后，旧执行不能再登记待续调的状态。
-	config       pluginConfig
-	mu           sync.Mutex
-	upstream     string
-	canceled     bool
-	done         chan struct{}
-	once         sync.Once
-	open         func() (hostHTTPStreamResponse, error)
-	generation   uint64
+	turns         *helps.CopilotTurnLinks
+	replayAccount string
+	identity      executionIdentity
+	requestID     string
+	model         string
+	tools         map[int]nativeToolIdentity // 发给客户端的工具片段快照，由 pluginRuntime.mu 保护。
+	toolBatchKey  string                     // 仅在工具批次收齐且参数已确认时设置。
+	replayClosed  bool                       // 会话关闭后，旧执行不能再登记待续调的状态。
+	config        pluginConfig
+	mu            sync.Mutex
+	upstream      string
+	canceled      bool
+	done          chan struct{}
+	once          sync.Once
+	open          func() (hostHTTPStreamResponse, error)
+	generation    uint64
 }
 
 func (r *pluginRuntime) registerNative(req rpcExecutorRequest, auth copilotAuth) (*nativeExecution, error) {
@@ -41,10 +44,11 @@ func (r *pluginRuntime) registerNative(req rpcExecutorRequest, auth copilotAuth)
 	if r.nativeActive[req.RequestID] != nil {
 		return nil, newPluginCallError("duplicate_request", "Copilot request is already active", http.StatusConflict, false)
 	}
-	exec := &nativeExecution{requestID: req.RequestID, model: req.Model, done: make(chan struct{}), config: r.config, generation: r.generation, identity: executionIdentity{
+	exec := &nativeExecution{turns: r.copilotTurns, requestID: req.RequestID, model: req.Model, done: make(chan struct{}), config: r.config, generation: r.generation, identity: executionIdentity{
 		key: key, authID: req.AuthID, authIndex: req.AuthIndex, callerScope: req.CallerScope,
 		workspaceIdentity: req.WorkspaceIdentity, executionSessionID: effectiveExecutionSessionID(req.ExecutorRequest),
 	}}
+	exec.replayAccount = sessionDigest([]string{req.AuthID, req.AuthIndex, req.CallerScope, req.WorkspaceIdentity, auth.tokenSource()})
 	r.nativeActive[req.RequestID] = exec
 	return exec, nil
 }

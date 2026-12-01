@@ -109,7 +109,9 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	if !homeEnabled {
-		s.startCopilotCatalogRefresh(ctx)
+		if s.nativeCopilotCatalogEnabled() {
+			s.startCopilotCatalogRefresh(ctx)
+		}
 		tokenResult, err := s.tokenProvider.Load(ctx, cfg)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			return err

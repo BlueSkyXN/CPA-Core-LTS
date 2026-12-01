@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
@@ -135,5 +136,22 @@ func TestCopilotPluginExecutorPublishesBareRoutes(t *testing.T) {
 	}
 	if want := []string{"alpha", "alpha", "gemini-4-argon"}; !slices.Equal(plugin.models, want) {
 		t.Errorf("models reaching the plugin = %q, want %q", plugin.models, want)
+	}
+}
+
+func TestLTSUnavailableCopilotPluginLeavesCatalogUnpublished(t *testing.T) {
+	manager := coreauth.NewManager(nil, nil, nil)
+	s := &Service{cfg: &config.Config{}, coreManager: manager, pluginHost: pluginhost.New()}
+	auth, err := manager.Register(t.Context(), &coreauth.Auth{ID: t.Name(), Provider: copilot.Provider,
+		Metadata: map[string]any{"access_token": "fixture-only", "base_url": "https://api.individual.githubcopilot.com"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(auth.ID) })
+	s.refreshModelRegistrationForAuth(auth)
+	r := &copilotCatalogRefresher{service: s, jobs: make(chan *copilotCatalogJob, 1), states: make(map[string]*copilotCatalogState)}
+	r.reconcileID(t.Context(), auth.ID, time.Now())
+	if len(r.jobs) != 0 || len(GlobalModelRegistry().GetModelsForClient(auth.ID)) != 0 {
+		t.Fatal("a missing plugin activated native Copilot discovery")
 	}
 }

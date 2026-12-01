@@ -75,6 +75,7 @@ func (r *pluginRuntime) configure(raw []byte) error {
 	r.generation++
 	cfg.generation = r.generation
 	r.config = cfg
+	r.copilotTurns = helps.NewCopilotTurnLinks()
 	r.summaryCache = make(map[string]copilotSummaryCacheEntry)
 	r.tokenCache = make(map[string]copilotTokenCacheEntry)
 	r.nativeCatalogs = make(map[string]nativeCatalogEntry)

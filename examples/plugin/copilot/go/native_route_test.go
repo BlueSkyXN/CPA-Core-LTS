@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -221,6 +222,11 @@ func TestNativeRoutedMessagesNonStreamAssemblesMessage(t *testing.T) {
 			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hel"}}`,
 			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}`,
 			`{"type":"content_block_stop","index":0}`,
+			`{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}`,
+			`{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"fixture"}}`,
+			`{"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"signed-"}}`,
+			`{"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"fixture"}}`,
+			`{"type":"content_block_stop","index":1}`,
 			`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`,
 			`{"type":"message_stop"}`,
 		)
@@ -235,8 +241,9 @@ func TestNativeRoutedMessagesNonStreamAssemblesMessage(t *testing.T) {
 	}
 	var message struct {
 		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Type      string `json:"type"`
+			Text      string `json:"text"`
+			Signature string `json:"signature"`
 		}
 		StopReason string `json:"stop_reason"`
 		Usage      struct {
@@ -251,7 +258,7 @@ func TestNativeRoutedMessagesNonStreamAssemblesMessage(t *testing.T) {
 	if len(calls) != 1 || calls[0].URL != "/v1/messages" || calls[0].Headers.Get("Authorization") != "Bearer cc-chat" {
 		t.Fatalf("inference calls = %#v", calls)
 	}
-	if len(message.Content) != 1 || message.Content[0].Type != "text" || message.Content[0].Text != "hello" || message.StopReason != "end_turn" || message.Usage.InputTokens != 3 || message.Usage.OutputTokens != 2 {
+	if len(message.Content) != 2 || message.Content[1].Signature != "signed-fixture" || message.Content[0].Type != "text" || message.Content[0].Text != "hello" || message.StopReason != "end_turn" || message.Usage.InputTokens != 3 || message.Usage.OutputTokens != 2 {
 		t.Fatalf("assembled message = %s", response.Payload)
 	}
 	var body map[string]any
@@ -401,5 +408,58 @@ func TestNativeRoutedReplayRestoresOnlyForTheOriginalAccount(t *testing.T) {
 	calls = upstream.inferenceCalls()
 	if len(calls) != 5 || strings.Contains(string(calls[4].Body), "opaque-state") {
 		t.Fatalf("other session restored private replay: calls=%d body=%s", len(calls), calls[len(calls)-1].Body)
+	}
+}
+
+func TestNativeRoutedJSONStreamPreservesItemsAndTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name, auth, format, path, payload, reply, terminal string
+		deltas                                             []string
+	}{
+		{"responses", routedResponsesAuth, "openai-response", "/responses", `{"input":"hi"}`,
+			`{"id":"resp-json","status":"incomplete","output":[{"type":"reasoning","id":"r","summary":[{"type":"summary_text","text":"summary"}]},{"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"hello"}]},{"id":"fc","type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"}],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}`,
+			"response.incomplete", []string{"response.reasoning_summary_text.delta:summary", "response.output_text.delta:hello", "response.function_call_arguments.delta:{}"}},
+		{"messages", routedChatAuth, "claude", "/v1/messages", `{"max_tokens":128,"messages":[{"role":"user","content":"hello"}]}`,
+			`{"type":"message","id":"m","role":"assistant","content":[{"type":"thinking","thinking":"summary","signature":"fixture-signature"},{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":3}}`,
+			"message_stop", []string{"thinking_delta:summary", "signature_delta:fixture-signature", "text_delta:hello"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, host, _ := routedFixture(t, func(w http.ResponseWriter, _ string, _ []byte) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, tc.reply)
+			})
+			req := routedReq("json-stream", tc.auth, pluginapi.ExecutorRequest{Model: "gpt-5-codex", Format: tc.format, SourceFormat: tc.format, Stream: true, Payload: []byte(tc.payload), Metadata: routedPlan(tc.path, tc.format, 0)})
+			if _, err := r.executeStream(mustEncode(t, req)); err != nil {
+				t.Fatal(err)
+			}
+			if done := waitCopilotClose(t, host); done.Error != "" {
+				t.Fatal(done.Error)
+			}
+			host.mu.Lock()
+			defer host.mu.Unlock()
+			var deltas []string
+			var last string
+			var total int64
+			for i, frame := range host.emitted {
+				event := ojson.ParseBytes(routedEventPayload(frame))
+				last = event.Get("type").String()
+				if tc.name == "responses" {
+					if event.Get("sequence_number").Int() != int64(i) {
+						t.Fatalf("event sequence at %d: %s", i, frame)
+					}
+					if strings.HasSuffix(last, ".delta") {
+						deltas = append(deltas, last+":"+event.Get("delta").String())
+					}
+					total = event.Get("response.usage.total_tokens").Int()
+				} else if last == "content_block_delta" {
+					delta := event.Get("delta")
+					kind := delta.Get("type").String()
+					deltas = append(deltas, kind+":"+delta.Get(strings.TrimSuffix(kind, "_delta")).String())
+				}
+			}
+			if last != tc.terminal || !slices.Equal(deltas, tc.deltas) || tc.name == "responses" && total != 5 {
+				t.Fatalf("terminal %s, deltas %v, tokens %d", last, deltas, total)
+			}
+		})
 	}
 }

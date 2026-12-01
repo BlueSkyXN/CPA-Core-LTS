@@ -11,6 +11,9 @@ import (
 )
 
 func (a *executorAdapter) executionModelInfo(auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*registry.ModelInfo, error) {
+	if plan, ok := copilotPluginRoutePlan(opts); ok && a.acceptsRouteProtocol(plan.route.Format) && plan.route.Info != nil {
+		return plan.route.Info, nil
+	}
 	if resolved, ok := coreauth.ResolvedModelInfo(req); ok {
 		return resolved, nil
 	}

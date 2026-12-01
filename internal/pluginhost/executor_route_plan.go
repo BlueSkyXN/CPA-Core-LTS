@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -38,7 +40,7 @@ func copilotPluginRoutePlan(opts coreexecutor.Options) (copilotPluginRoute, bool
 }
 
 func (a *executorAdapter) routeProtocolsEnabled() bool {
-	return a != nil && len(a.routeProtocols) != 0
+	return a != nil && a.provider == copilot.Provider && len(a.routeProtocols) != 0
 }
 
 func (a *executorAdapter) acceptsRouteProtocol(format sdktranslator.Format) bool {
@@ -55,8 +57,12 @@ func (a *executorAdapter) PlanRequestRoute(auth *coreauth.Auth, req coreexecutor
 	if !a.routeProtocolsEnabled() {
 		return opts
 	}
-	plan := a.resolveCopilotRoute(auth, req, time.Now())
+	plan := a.resolveCopilotRoute(auth, req, opts, time.Now())
 	if plan.route.Format == "" || !a.acceptsRouteProtocol(plan.route.Format) {
+		if _, hadPlan := opts.Metadata[copilotRouteMetadataKey]; hadPlan {
+			opts.Metadata = maps.Clone(opts.Metadata)
+			delete(opts.Metadata, copilotRouteMetadataKey)
+		}
 		return opts
 	}
 	opts.Metadata = maps.Clone(opts.Metadata)
@@ -67,12 +73,9 @@ func (a *executorAdapter) PlanRequestRoute(auth *coreauth.Auth, req coreexecutor
 	return opts
 }
 
-// resolveCopilotRoute mirrors the built-in executor: the account's advertised
-// endpoints decide for known models, Home decides for Home-selected models.
-// LTS plugin credentials carry no upstream API token, so an auth without an
-// account snapshot falls back to the embedded official-catalog routes instead
-// of leaving the model unroutable.
-func (a *executorAdapter) resolveCopilotRoute(auth *coreauth.Auth, req coreexecutor.Request, now time.Time) copilotPluginRoute {
+// Read the account's published plugin route, including aliases. Legacy catalog
+// providers can still supply a native snapshot or use the embedded defaults.
+func (a *executorAdapter) resolveCopilotRoute(auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options, now time.Time) copilotPluginRoute {
 	if auth == nil {
 		return copilotPluginRoute{}
 	}
@@ -80,7 +83,21 @@ func (a *executorAdapter) resolveCopilotRoute(auth *coreauth.Auth, req coreexecu
 	if a.host != nil {
 		if cfg := a.host.currentRuntimeConfig(); cfg != nil && cfg.Home.Enabled {
 			info, _ := coreauth.ResolvedModelInfo(req)
+			if route, ok := copilot.PluginRoute(model, info); ok {
+				return copilotPluginRoute{route: route}
+			}
 			route, _ := copilot.HomeRoute(model, info)
+			return copilotPluginRoute{route: route}
+		}
+	}
+	requested := helps.PayloadRequestedModel(opts, req.Model)
+	candidates := append(executionModelCandidates(requested), executionModelCandidates(req.Model)...)
+	info := registry.GetGlobalRegistry().LookupClientModelInfo(auth.ID, candidates...)
+	if info != nil && info.PluginCatalog && executionModelMatchesUpstream(info, auth, req.Model) {
+		if source := strings.TrimPrefix(info.SourceModelID, copilot.ModelPrefix); source != "" {
+			model = source
+		}
+		if route, ok := copilot.PluginRoute(model, info); ok {
 			return copilotPluginRoute{route: route}
 		}
 	}

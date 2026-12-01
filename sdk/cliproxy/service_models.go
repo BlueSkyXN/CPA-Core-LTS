@@ -197,6 +197,9 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		}
 	case "copilot", "devin":
 		if provider == "copilot" {
+			if !s.nativeCopilotCatalogEnabled() {
+				break
+			}
 			for _, route := range a.ActiveCopilotCatalog(time.Now()).Routes() {
 				setCopilotModelDisplayName(route.Info, route.Info.ID)
 				models = append(models, route.Info)

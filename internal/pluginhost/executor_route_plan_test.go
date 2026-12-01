@@ -174,3 +174,16 @@ func TestCopilotPluginRouteMetadataIsJSONSafe(t *testing.T) {
 		t.Fatal("no descriptor without a plan")
 	}
 }
+
+func TestCopilotRetryClearsPriorPlanWhenNextAccountUsesNegotiatedChat(t *testing.T) {
+	_, adapter := copilotRouteAdapterForTest(t, sdktranslator.FormatClaude, sdktranslator.FormatOpenAIResponse)
+	const model = "gpt-6.2-sol"
+	req := coreexecutor.Request{Model: model}
+	first := copilotCatalogAuthForTest("first", copilot.Model{ID: model, Endpoints: []string{copilot.Responses}})
+	next := copilotCatalogAuthForTest("second", copilot.Model{ID: model, Endpoints: []string{copilot.Chat}})
+	previous := adapter.PlanRequestRoute(first, req, coreexecutor.Options{})
+	retry := adapter.PlanRequestRoute(next, req, previous)
+	if adapter.RequestToFormat(req, previous) != sdktranslator.FormatOpenAIResponse || adapter.RequestToFormat(req, retry) != sdktranslator.FormatOpenAI {
+		t.Fatal("retry did not isolate the two attempts' protocols")
+	}
+}

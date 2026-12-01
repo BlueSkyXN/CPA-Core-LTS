@@ -182,7 +182,11 @@ func TestDynamicCopilotPluginLoadHelper(t *testing.T) {
 		t.Fatalf("registered plugins = %#v", plugins)
 	}
 	metadata := plugins[0].Metadata
-	if metadata.Name != pluginName || metadata.Version != pluginVersion || metadata.Author == "" || metadata.GitHubRepository != "https://github.com/BlueSkyXN/CPA-Core-LTS" {
+	wantVersion := os.Getenv("COPILOT_TEST_LIBRARY_VERSION")
+	if wantVersion == "" {
+		wantVersion = pluginVersion
+	}
+	if metadata.Name != pluginName || metadata.Version != wantVersion || metadata.Author == "" || metadata.GitHubRepository != "https://github.com/BlueSkyXN/CPA-Core-LTS" {
 		t.Fatalf("metadata = %#v", metadata)
 	}
 	if !plugins[0].SupportsOAuth || plugins[0].OAuthProvider != pluginIdentifier {
