@@ -190,6 +190,7 @@ type Client struct {
 	// releaseReady belongs to this acknowledged membership and is never copied to a replacement.
 	releaseReady bool
 
+	schedulerProtocol atomic.Int64
 	heartbeatOK       atomic.Bool
 	dispatchFenced    atomic.Bool
 	releaseFenced     atomic.Bool
@@ -1007,6 +1008,9 @@ func (c *Client) GetConfig(ctx context.Context) ([]byte, error) {
 	if len(raw) == 0 {
 		return nil, ErrEmptyResponse
 	}
+	if errDecode := c.updateSchedulerProtocol(raw); errDecode != nil {
+		return nil, errDecode
+	}
 	return raw, nil
 }
 
@@ -1035,6 +1039,32 @@ func (c *Client) GetModels(ctx context.Context, headers http.Header, query url.V
 		return nil, ErrEmptyResponse
 	}
 	return raw, nil
+}
+
+func (c *Client) AuthorizeLocalExecutor(ctx context.Context, model string, headers http.Header, query url.Values) (LocalExecutorDecision, error) {
+	cmd, errClient := c.commandClient()
+	if errClient != nil {
+		return LocalExecutorDecision{}, errClient
+	}
+	request, errMarshal := json.Marshal(modelsRequest{
+		Type: "local-plugin-dispatch", Model: model,
+		Headers: headersToLowerMap(headers), Query: queryToLowerMap(query),
+	})
+	if errMarshal != nil {
+		return LocalExecutorDecision{}, errMarshal
+	}
+	raw, errGet := cmd.Get(ctx, string(request)).Bytes()
+	if errGet != nil {
+		return LocalExecutorDecision{}, errGet
+	}
+	if c.dispatchFenced.Load() {
+		return LocalExecutorDecision{}, ErrDispatchFenced
+	}
+	var decision LocalExecutorDecision
+	if errDecode := json.Unmarshal(raw, &decision); errDecode != nil {
+		return LocalExecutorDecision{}, errDecode
+	}
+	return decision, nil
 }
 
 func buildKVSetArgs(key string, value []byte, opts KVSetOptions) ([]any, error) {
@@ -1386,6 +1416,10 @@ func (c *Client) rPopAuth(ctx context.Context, requestedModel string, sessionID 
 	} else {
 		req = newAuthDispatchRequestWithRetryRound(requestedModel, sessionID, parentSessionID, headers, count, credentialPolicy, *retryRound, excludedAuthIDs, pinnedAuthID)
 	}
+	if input, ok := ctx.Value(schedulerContextKey{}).(SchedulerContext); ok {
+		req.SchedulerContext = &input
+	}
+	req.ExecutorPlugins, _ = ctx.Value(executorPluginsContextKey{}).(map[string][]string)
 	keyBytes, errMarshal := json.Marshal(&req)
 	if errMarshal != nil {
 		return nil, errMarshal
@@ -1948,10 +1982,12 @@ func (c *Client) handleSubscriptionPayload(ctx context.Context, channel string, 
 
 	switch strings.ToLower(strings.TrimSpace(channel)) {
 	case redisChannelConfig:
-		if onConfig == nil {
-			return nil
+		if onConfig != nil {
+			if errApply := onConfig([]byte(payload)); errApply != nil {
+				return errApply
+			}
 		}
-		return onConfig([]byte(payload))
+		return c.updateSchedulerProtocol([]byte(payload))
 	case redisChannelCluster:
 		if errUpdate := c.updateClusterNodesFromPayload([]byte(payload)); errUpdate != nil {
 			return errUpdate

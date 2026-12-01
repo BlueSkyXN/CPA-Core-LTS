@@ -795,13 +795,17 @@ func TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsCondu
 			for chunk := range streamRes.Chunks {
 				if strings.Contains(string(chunk.Payload), "event: error") {
 					cancelOnce.Do(func() {
+						// Upstream 3ad507bf1 (#7720) drops a non-request-scoped failure that the
+						// conductor processes only after the client cancellation, so the conductor
+						// result is awaited before canceling. Cancelling first is a race that the
+						// upstream tree also loses intermittently and is no longer a contract.
+						assertMalformedFunctionCallConductorResultUncooled(t, manager, auth.ID, "gemini-4-argon", resultHook.results)
 						cancel()
 						close(canceled)
 					})
 				}
 			}
 			assertMalformedFunctionCallFailedUsage(t, capture.records)
-			assertMalformedFunctionCallConductorResultUncooled(t, manager, auth.ID, "gemini-4-argon", resultHook.results)
 			if errClient := <-clientDone; errClient != nil {
 				t.Fatal(errClient)
 			}

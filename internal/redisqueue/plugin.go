@@ -24,7 +24,14 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 	if p == nil {
 		return
 	}
-	if !Enabled() || !UsageStatisticsEnabled() || !internalusage.StatisticsEnabled() {
+	selectionID := strings.TrimSpace(record.SelectionID)
+	if selectionID == "" {
+		selectionID = coreusage.SelectionIDFromContext(ctx)
+	}
+	// Home scheduler completion feedback is needed even when local statistics are disabled.
+	// LTS keeps the usage-statistics-enabled gate on the statistics delivery path.
+	statsDeliveryAllowed := UsageStatisticsEnabled() && internalusage.StatisticsEnabled()
+	if !statsDeliveryAllowed && (selectionID == "" || record.HomeSelection == nil) {
 		return
 	}
 
@@ -191,6 +198,8 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		AccountingVersion:     coreusage.TokenAccountingSchemaVersion,
 		TokenBreakdown:        usageDetail.TokenBreakdown,
 		Provider:              provider,
+		BaseURL:               record.BaseURL,
+		AuthID:                record.AuthID,
 		ExecutorType:          executorType,
 		Model:                 modelName,
 		Alias:                 aliasName,
@@ -204,6 +213,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		ExecutionID:           executionID,
 		DiagnosticsID:         record.DiagnosticsID,
 		DiagnosticsInstanceID: record.DiagnosticsInstanceID,
+		SelectionID:           selectionID,
 		HomeSelection:         record.HomeSelection,
 		TraceID:               traceID,
 		SessionID:             sessionID,
@@ -244,6 +254,8 @@ type queuedUsageDetail struct {
 	AccountingVersion     int                         `json:"accounting_version"`
 	TokenBreakdown        coreusage.TokenBreakdown    `json:"token_breakdown"`
 	Provider              string                      `json:"provider"`
+	BaseURL               string                      `json:"base_url,omitempty"`
+	AuthID                string                      `json:"auth_id,omitempty"`
 	ExecutorType          string                      `json:"executor_type"`
 	Model                 string                      `json:"model"`
 	Alias                 string                      `json:"alias"`
@@ -262,6 +274,8 @@ type queuedUsageDetail struct {
 	EffectiveServiceTier  string                      `json:"effective_service_tier,omitempty"`
 	ResponseCyberProgram  string                      `json:"response_cyber_program,omitempty"`
 	UpstreamServiceTier   string                      `json:"upstream_service_tier,omitempty"`
+	ExecutionID           string                      `json:"execution_id,omitempty"`
+	SelectionID           string                      `json:"selection_id,omitempty"`
 	HomeSelection         *coreusage.HomeSelection    `json:"home_selection,omitempty"`
 	SessionID             string                      `json:"session_id,omitempty"`
 	ParentSessionID       string                      `json:"parent_session_id,omitempty"`
@@ -269,7 +283,6 @@ type queuedUsageDetail struct {
 	IsFork                bool                        `json:"is_fork,omitempty"`
 	IsCompaction          bool                        `json:"is_compaction,omitempty"`
 	ResponseModel         string                      `json:"response_model,omitempty"`
-	ExecutionID           string                      `json:"execution_id,omitempty"`
 	DiagnosticsID         string                      `json:"diagnostics_id,omitempty"`
 	DiagnosticsInstanceID string                      `json:"diagnostics_instance_id,omitempty"`
 	TraceID               string                      `json:"trace_id,omitempty"`

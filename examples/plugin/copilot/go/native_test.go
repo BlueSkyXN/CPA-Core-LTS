@@ -287,8 +287,6 @@ func TestNativeTokenSingleFlightExpiryMarginAndRotation(t *testing.T) {
 
 func copilotModelsPayload() string {
 	return `{"object":"list","data":[
-		{"id":"responses-only","supported_endpoints":["/responses"]},
-		{"id":"messages-only","supported_endpoints":["/v1/messages"]},
 		{"id":"ws-only","supported_endpoints":["ws:/responses"]},
 		{"id":"gpt-5-codex","name":"GPT-5 Codex","preview":false,"vendor":"openai","version":"2025-09-01","model_picker_enabled":true,
 		 "capabilities":{"family":"gpt","tokenizer":"o200k","type":"chat","limits":{"max_context_window_tokens":272000,"max_output_tokens":128000,"max_prompt_tokens":272000},
@@ -299,6 +297,13 @@ func copilotModelsPayload() string {
 		{"id":"text-embedding-3-small","name":"Embeddings","capabilities":{"type":"embeddings"}},
 		{"id":"gpt-5-codex","name":"duplicate"}
 	]}`
+}
+
+// copilotRoutedModelsPayload 在默认目录前加入只声明 /responses 与 /v1/messages 的模型。
+func copilotRoutedModelsPayload() string {
+	return strings.Replace(copilotModelsPayload(), `{"object":"list","data":[`, `{"object":"list","data":[
+		{"id":"responses-only","supported_endpoints":["/responses"]},
+		{"id":"messages-only","supported_endpoints":["/v1/messages"]},`, 1)
 }
 
 func TestNativeCatalogPolicyPrefixExclusionAndCache(t *testing.T) {
@@ -539,12 +544,15 @@ func TestNativeRejectsUnknownModelAndBadFrames(t *testing.T) {
 }
 
 func TestNativeRejectsModelsWithoutChatEndpointBeforeInference(t *testing.T) {
+	// The catalog publishes Messages- and Responses-only models, but the Chat
+	// execution path must still refuse them before any inference request.
 	r, _ := copilotFixture(t, func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case "/copilot_internal/v2/token":
 			copilotTokenFixture(w)
 		case "/models":
-			serveCopilotModels(w)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, copilotRoutedModelsPayload())
 		default:
 			t.Errorf("unsupported model reached %s", req.URL.Path)
 			http.NotFound(w, req)
@@ -805,18 +813,19 @@ func TestNativeDecoderEmptyStreamYieldsReadableError(t *testing.T) {
 }
 
 // 目录发布过滤：无 supported_endpoints 声明的存档老模型（gpt-4o/4.1/3.5、
-// completion 型 gpt-41-copilot）与没有可用 HTTP Chat 出口的模型不发布。
+// completion 型 gpt-41-copilot）与没有可用 HTTP 推理出口（仅 ws:/embeddings）的模型
+// 不发布；只声明 /responses 或 /v1/messages 的模型由宿主按账号端点路由到对应协议。
 func TestParseNativeCatalogDropsLegacyEndpointlessModels(t *testing.T) {
 	legacy := []string{
 		`{"id":"gpt-4o","name":"GPT-4o","vendor":"Azure OpenAI","capabilities":{"type":"chat","limits":{"max_context_window_tokens":131072}}}`,
 		`{"id":"gpt-4o-mini","vendor":"Azure OpenAI","capabilities":{"type":"chat"}}`,
 		`{"id":"gpt-41-copilot","vendor":"Azure OpenAI","capabilities":{"type":"completion"}}`,
 		`{"id":"conflicting-methods","supported_endpoints":["/embeddings"],"capabilities":{"type":"chat"}}`,
-		`{"id":"responses-only","supported_endpoints":["/responses","ws:/responses"],"capabilities":{"type":"chat"}}`,
-		`{"id":"messages-only","supported_endpoints":["/v1/messages"]}`,
 		`{"id":"ws-only","supported_endpoints":["ws:/chat/completions"]}`,
 	}
 	current := []string{
+		`{"id":"responses-only","supported_endpoints":["/responses","ws:/responses"],"capabilities":{"type":"chat"}}`,
+		`{"id":"messages-only","supported_endpoints":["/v1/messages"]}`,
 		`{"id":"gemini-4-argon","vendor":"Google","supported_endpoints":["/chat/completions"],"policy":{"state":"enabled"},"capabilities":{"type":"chat","supports":{"tool_calls":true}}}`,
 		`{"id":"claude-sonnet-5.5","vendor":"Anthropic","supported_endpoints":["/v1/messages","/chat/completions"],"capabilities":{"type":"chat"}}`,
 		`{"id":"gpt-5.3-codex","vendor":"OpenAI","supported_endpoints":["/responses","/v1/messages","/chat/completions"],"capabilities":{"type":"chat"}}`,
@@ -841,7 +850,7 @@ func TestParseNativeCatalogDropsLegacyEndpointlessModels(t *testing.T) {
 	for _, m := range entry.models {
 		got[m.ID] = true
 	}
-	for _, id := range []string{"gpt-4o", "gpt-4o-mini", "gpt-41-copilot", "conflicting-methods", "responses-only", "messages-only", "ws-only"} {
+	for _, id := range []string{"gpt-4o", "gpt-4o-mini", "gpt-41-copilot", "conflicting-methods", "ws-only"} {
 		if got[id] {
 			t.Errorf("legacy model %s should not be published", id)
 		}
@@ -850,9 +859,16 @@ func TestParseNativeCatalogDropsLegacyEndpointlessModels(t *testing.T) {
 		!catalogAllowsMethod(entry.models, "text-embedding-3-small", "embeddings") || catalogAllowsMethod(entry.models, "text-embedding-3-small", "chat") {
 		t.Fatal("Responses chat and embeddings must stay on their respective endpoints")
 	}
-	for _, id := range []string{"gemini-4-argon", "claude-sonnet-5.5", "gpt-5.3-codex", "text-embedding-3-small"} {
+	for _, id := range []string{"gemini-4-argon", "claude-sonnet-5.5", "gpt-5.3-codex", "text-embedding-3-small", "responses-only", "messages-only"} {
 		if !got[id] {
 			t.Errorf("model %s should stay published", id)
 		}
+	}
+	// 账号声明的端点按模型保留，ws: 端点不参与路由；目录只放行模型自己声明的 HTTP 协议。
+	if !catalogAllowsEndpoint(entry, "responses-only", "/responses") || catalogAllowsEndpoint(entry, "responses-only", "/chat/completions") ||
+		!catalogAllowsEndpoint(entry, "messages-only", "/v1/messages") || catalogAllowsEndpoint(entry, "messages-only", "/responses") ||
+		!catalogAllowsEndpoint(entry, "claude-sonnet-5.5", "/v1/messages") || !catalogAllowsEndpoint(entry, "claude-sonnet-5.5", "/chat/completions") ||
+		catalogAllowsEndpoint(entry, "claude-sonnet-5.5", "/responses") || catalogAllowsEndpoint(entry, "ws-only", "/chat/completions") {
+		t.Fatal("per-model endpoints must decide which protocol the account allows")
 	}
 }

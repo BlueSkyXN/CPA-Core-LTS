@@ -4,6 +4,7 @@
 package claude
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -85,21 +86,14 @@ func (ts *ClaudeTokenStorage) SaveTokenToFile(authFilePath string) (err error) {
 		return fmt.Errorf("failed to merge metadata: %w", errMerge)
 	}
 
-	// Create the token file with owner-only permissions and tighten an
-	// existing file before replacing its contents.
-	f, err := misc.OpenCredentialFile(authFilePath)
-	if err != nil {
-		return fmt.Errorf("failed to create token file: %w", err)
+	// Encode the token data as JSON before atomically replacing the target file
+	var buf bytes.Buffer
+	if errEncode := json.NewEncoder(&buf).Encode(data); errEncode != nil {
+		return fmt.Errorf("failed to encode token data: %w", errEncode)
 	}
-	defer func() {
-		if errClose := f.Close(); errClose != nil && err == nil {
-			err = fmt.Errorf("failed to close token file: %w", errClose)
-		}
-	}()
 
-	// Encode and write the token data as JSON
-	if err = json.NewEncoder(f).Encode(data); err != nil {
-		return fmt.Errorf("failed to write token to file: %w", err)
+	if errWrite := misc.WriteFileAtomic(authFilePath, buf.Bytes(), 0o600); errWrite != nil {
+		return fmt.Errorf("failed to write token to file: %w", errWrite)
 	}
 	return nil
 }

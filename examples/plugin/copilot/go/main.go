@@ -316,8 +316,10 @@ func pluginRegistration() registration {
 			ExecutionCanceller: true, ProviderReadiness: true, ExecutionSessionCloser: true,
 			ExecutorModelScope:   pluginapi.ExecutorModelScopeOAuth,
 			ExecutorInputFormats: []string{"chat-completions", "embeddings"}, ExecutorOutputFormats: []string{"chat-completions", "embeddings"},
-			ManagementAPI: true,
-			QuotaProvider: true,
+			// 仅在宿主给出路由计划时接受这两种协议；不参与格式协商，旧宿主仍只发 Chat。
+			ExecutorRouteProtocols: []string{"claude", "openai-response"},
+			ManagementAPI:          true,
+			QuotaProvider:          true,
 		},
 	}
 }

@@ -26,9 +26,10 @@ type copilotCatalogModel struct {
 		Tokenizer string `json:"tokenizer"`
 		Type      string `json:"type"`
 		Limits    *struct {
-			MaxContextWindowTokens int64 `json:"max_context_window_tokens"`
-			MaxOutputTokens        int64 `json:"max_output_tokens"`
-			MaxPromptTokens        int64 `json:"max_prompt_tokens"`
+			MaxContextWindowTokens      int64 `json:"max_context_window_tokens"`
+			MaxOutputTokens             int64 `json:"max_output_tokens"`
+			MaxNonStreamingOutputTokens int   `json:"max_non_streaming_output_tokens"`
+			MaxPromptTokens             int64 `json:"max_prompt_tokens"`
 		} `json:"limits"`
 		Supports *struct {
 			ToolCalls         bool     `json:"tool_calls"`
@@ -57,13 +58,30 @@ func (r *pluginRuntime) modelsForAuth(raw []byte) (pluginapi.ModelResponse, erro
 	return pluginapi.ModelResponse{Provider: pluginIdentifier, Models: models}, err
 }
 
+// copilotInferenceEndpoints 归一化账号声明的推理端点（去掉 /v1 前缀），供宿主路由后校验。
+func copilotInferenceEndpoints(model copilotCatalogModel) []string {
+	var endpoints []string
+	for _, endpoint := range model.SupportedEndpoints {
+		switch normalized := strings.TrimSpace(endpoint); normalized {
+		case "/chat/completions", "/v1/chat/completions":
+			endpoints = append(endpoints, "/chat/completions")
+		case "/responses", "/v1/responses":
+			endpoints = append(endpoints, "/responses")
+		case "/v1/messages", "/messages":
+			endpoints = append(endpoints, "/v1/messages")
+		}
+	}
+	return endpoints
+}
+
 func copilotGenerationMethods(model copilotCatalogModel) []string {
-	// 入口由宿主转换；目录必须与插件真正会调用的 HTTP 出口一致。
+	// 入口由宿主转换；Chat、Messages、Responses 三种推理端点都由宿主路由到插件。
 	var chat, embeddings bool
+	if len(copilotInferenceEndpoints(model)) > 0 {
+		chat = true
+	}
 	for _, endpoint := range model.SupportedEndpoints {
 		switch strings.TrimSpace(endpoint) {
-		case "/chat/completions", "/v1/chat/completions":
-			chat = true
 		case "/embeddings", "/v1/embeddings":
 			embeddings = true
 		}
@@ -101,12 +119,14 @@ func catalogAllowsMethod(models []pluginapi.ModelInfo, id, method string) bool {
 func copilotModelInfo(model copilotCatalogModel) pluginapi.ModelInfo {
 	inputModalities := []string{"text"}
 	var contextLength, inputLimit, outputLimit int64
+	var nonStreamingLimit int
 	var thinking *pluginapi.ThinkingSupport
 	if capabilities := model.Capabilities; capabilities != nil {
 		if capabilities.Limits != nil {
 			contextLength = capabilities.Limits.MaxContextWindowTokens
 			inputLimit = capabilities.Limits.MaxPromptTokens
 			outputLimit = capabilities.Limits.MaxOutputTokens
+			nonStreamingLimit = capabilities.Limits.MaxNonStreamingOutputTokens
 		}
 		if supports := capabilities.Supports; supports != nil {
 			if supports.Vision {
@@ -139,7 +159,8 @@ func copilotModelInfo(model copilotCatalogModel) pluginapi.ModelInfo {
 	return pluginapi.ModelInfo{
 		ID: model.ID, Object: "model", OwnedBy: pluginIdentifier, Type: "agent",
 		DisplayName: displayName, Name: model.ID, Version: strings.TrimSpace(model.Version),
-		Description:     strings.TrimSpace(model.Description),
+		Description:        strings.TrimSpace(model.Description),
+		SupportedEndpoints: copilotInferenceEndpoints(model), MaxNonStreamingOutputTokens: nonStreamingLimit,
 		InputTokenLimit: inputLimit, OutputTokenLimit: outputLimit,
 		ContextLength: contextLength, MaxCompletionTokens: outputLimit,
 		SupportedGenerationMethods: copilotGenerationMethods(model), SupportedInputModalities: inputModalities,

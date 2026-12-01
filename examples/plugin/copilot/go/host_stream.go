@@ -18,11 +18,12 @@ type pluginStreamEmitRequest struct {
 }
 
 type pluginStreamCloseRequest struct {
-	StreamID   string `json:"stream_id"`
-	Error      string `json:"error,omitempty"`
-	ErrorCode  string `json:"error_code,omitempty"`
-	Retryable  bool   `json:"retryable,omitempty"`
-	HTTPStatus int    `json:"http_status,omitempty"`
+	StreamID    string         `json:"stream_id"`
+	Error       string         `json:"error,omitempty"`
+	ErrorCode   string         `json:"error_code,omitempty"`
+	Retryable   bool           `json:"retryable,omitempty"`
+	HTTPStatus  int            `json:"http_status,omitempty"`
+	ErrorDetail *envelopeError `json:"error_detail,omitempty"`
 }
 
 func emitPluginStream(caller hostCaller, streamID string, payload []byte) error {
@@ -43,5 +44,16 @@ func closePluginStream(caller hostCaller, streamID, errorMessage, errorCode stri
 	_, _ = caller.Call(pluginabi.MethodHostStreamClose, pluginStreamCloseRequest{
 		StreamID: streamID, Error: strings.TrimSpace(errorMessage), ErrorCode: strings.TrimSpace(errorCode),
 		Retryable: retryable, HTTPStatus: httpStatus,
+	})
+}
+
+func closeRoutedStreamFailure(caller hostCaller, streamID string, failure *pluginCallError) {
+	if failure.partialUsage == nil {
+		closePluginStream(caller, streamID, failure.message, failure.code, failure.retryable, failure.statusCode)
+		return
+	}
+	_, _ = caller.Call(pluginabi.MethodHostStreamClose, pluginStreamCloseRequest{
+		StreamID: streamID, Error: failure.message, ErrorCode: failure.code, Retryable: failure.retryable, HTTPStatus: failure.statusCode,
+		ErrorDetail: &envelopeError{Code: failure.code, Message: failure.message, HTTPStatus: failure.statusCode, Retryable: failure.retryable, PartialUsage: failure.partialUsage},
 	})
 }

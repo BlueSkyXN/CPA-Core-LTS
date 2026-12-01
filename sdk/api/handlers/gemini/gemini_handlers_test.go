@@ -39,7 +39,7 @@ func TestGeminiHandlerUnknownMethodReturnsNotFound(t *testing.T) {
 			if recorder.Code != http.StatusNotFound {
 				t.Fatalf("status = %d, want %d; body=%s", recorder.Code, http.StatusNotFound, recorder.Body.String())
 			}
-			if body := recorder.Body.String(); !strings.Contains(body, "invalid_request_error") || !strings.Contains(body, "not found") {
+			if body := recorder.Body.String(); !strings.Contains(body, "invalid_request_error") || !strings.Contains(body, "Unsupported method: unknownMethod") {
 				t.Fatalf("body = %s, want stable not-found error", body)
 			}
 		})

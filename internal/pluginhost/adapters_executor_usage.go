@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/MoeForge/moego/ojson"
 	"strings"
 
@@ -92,6 +93,15 @@ func (u *formalPluginStreamUsage) observe(payload []byte) {
 	}
 }
 
+func observePluginStreamFailure(buffer *helps.StreamUsageBuffer, err error) {
+	var reported interface{ reportedStreamUsage() *coreusage.Detail }
+	if errors.As(err, &reported) {
+		if detail := reported.reportedStreamUsage(); detail != nil {
+			helps.ObserveMergedStreamUsage(buffer, *detail)
+		}
+	}
+}
+
 func (u *formalPluginStreamUsage) publish(ctx context.Context, err error) {
 	if u.reporter == nil {
 		return
@@ -106,6 +116,7 @@ func (u *formalPluginStreamUsage) publish(ctx context.Context, err error) {
 	if err == nil && !u.sawPayload {
 		err = emptyFormalPluginStreamError()
 	}
+	observePluginStreamFailure(&u.buffer, err)
 	setPluginUsageProvenance(u.reporter, &u.buffer)
 	if err != nil {
 		if !u.buffer.PublishFailure(ctx, u.reporter, err) {

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,20 +29,40 @@ type catalogFlight struct {
 
 // nativeModels 按凭证缓存账号目录；目录失败返回明确错误码，绝不伪造静态目录。
 func (r *pluginRuntime) nativeModels(auth copilotAuth, callbackID string, cfg pluginConfig) ([]pluginapi.ModelInfo, error) {
+	entry, err := r.nativeCatalog(auth, callbackID, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return cloneModels(entry.models), nil
+}
+
+// catalogAllowsEndpoint 判断账号目录是否允许用某个上游端点调用该模型。目录只发布
+// 声明了 HTTP 推理端点的模型，所以未声明端点的模型（仅 embeddings）对任何推理协议都不可用。
+func catalogAllowsEndpoint(entry nativeCatalogEntry, model, endpoint string) bool {
+	for _, item := range entry.models {
+		if item.ID == model {
+			return slices.Contains(item.SupportedEndpoints, endpoint)
+		}
+	}
+	return false
+}
+
+// nativeCatalog 与 nativeModels 共用缓存，但同时保留账号声明的端点。
+func (r *pluginRuntime) nativeCatalog(auth copilotAuth, callbackID string, cfg pluginConfig) (nativeCatalogEntry, error) {
 	if cfg.CopilotAPIEndpoint == "" {
-		return nil, newPluginCallError("models_unavailable", "Copilot API endpoint is not configured", http.StatusServiceUnavailable, false)
+		return nativeCatalogEntry{}, newPluginCallError("models_unavailable", "Copilot API endpoint is not configured", http.StatusServiceUnavailable, false)
 	}
 	r.mu.Lock()
 	epoch := cfg.generation
 	key := sessionDigest([]string{copilotTokenCacheKey(auth, cfg.GitHubAPIEndpoint), cfg.CopilotAPIEndpoint, strconv.FormatUint(epoch, 10)})
 	if cached, ok := r.nativeCatalogs[key]; ok && time.Now().Before(cached.expires) {
 		r.mu.Unlock()
-		return cloneModels(cached.models), nil
+		return cloneCatalog(cached), nil
 	}
 	if flight := r.catalogFlights[key]; flight != nil {
 		r.mu.Unlock()
 		<-flight.done
-		return cloneModels(flight.entry.models), flight.err
+		return cloneCatalog(flight.entry), flight.err
 	}
 	flight := &catalogFlight{done: make(chan struct{})}
 	r.catalogFlights[key] = flight
@@ -56,7 +77,12 @@ func (r *pluginRuntime) nativeModels(auth copilotAuth, callbackID string, cfg pl
 	delete(r.catalogFlights, key)
 	close(flight.done)
 	r.mu.Unlock()
-	return cloneModels(entry.models), err
+	return cloneCatalog(entry), err
+}
+
+func cloneCatalog(entry nativeCatalogEntry) nativeCatalogEntry {
+	entry.models = cloneModels(entry.models)
+	return entry
 }
 
 func (r *pluginRuntime) fetchNativeCatalog(auth copilotAuth, callbackID string, cfg pluginConfig) (nativeCatalogEntry, error) {
@@ -162,6 +188,7 @@ func cloneModels(input []pluginapi.ModelInfo) []pluginapi.ModelInfo {
 	out := append([]pluginapi.ModelInfo(nil), input...)
 	for i := range out {
 		out[i].SupportedGenerationMethods = append([]string(nil), out[i].SupportedGenerationMethods...)
+		out[i].SupportedEndpoints = slices.Clone(out[i].SupportedEndpoints)
 		out[i].SupportedInputModalities = append([]string(nil), out[i].SupportedInputModalities...)
 		out[i].SupportedOutputModalities = append([]string(nil), out[i].SupportedOutputModalities...)
 		out[i].SupportedParameters = append([]string(nil), out[i].SupportedParameters...)

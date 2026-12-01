@@ -141,12 +141,14 @@ func TestSemanticEffortCurrentControlsPreserveHistory(t *testing.T) {
 }
 
 func TestSemanticEffortNativeProtocols(t *testing.T) {
-	for _, tc := range []struct{ format, path string }{
-		{"openai", "reasoning_effort"}, {"codex", "reasoning.effort"}, {"xai", "reasoning.effort"},
-		{"claude", "output_config.effort"}, {"kimi", "thinking.effort"},
-		{"gemini", "generationConfig.thinkingConfig.thinkingLevel"},
-		{"antigravity", "request.generationConfig.thinkingConfig.thinkingLevel"},
-		{"interactions", "generation_config.thinking_level"},
+	// Antigravity's canonical wire format writes the discrete level in upper case
+	// (upstream stage 2); extraction and the protection boundary compare case-insensitively.
+	for _, tc := range []struct{ format, path, want string }{
+		{"openai", "reasoning_effort", "high"}, {"codex", "reasoning.effort", "high"}, {"xai", "reasoning.effort", "high"},
+		{"claude", "output_config.effort", "high"}, {"kimi", "thinking.effort", "high"},
+		{"gemini", "generationConfig.thinkingConfig.thinkingLevel", "high"},
+		{"antigravity", "request.generationConfig.thinkingConfig.thinkingLevel", "HIGH"},
+		{"interactions", "generation_config.thinking_level", "high"},
 	} {
 		t.Run(tc.format, func(t *testing.T) {
 			info := &registry.ModelInfo{ID: "policy-model", Thinking: &registry.ThinkingSupport{Levels: []string{"low", "high"}}}
@@ -155,8 +157,11 @@ func TestSemanticEffortNativeProtocols(t *testing.T) {
 			req := coreexecutor.Request{Model: "policy-model", Payload: []byte(`{"messages":[],"max_tokens":32000,"reasoning":{"effort":"low"}}`)}
 			opts := coreexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI}
 			got, err := ApplyConfiguredRequestThinkingWithModelInfo(cfg, req.Payload, req, opts, "openai", tc.format, tc.format, info)
-			if err != nil || ojson.GetBytes(got, tc.path).String() != "high" {
+			if err != nil || ojson.GetBytes(got, tc.path).String() != tc.want {
 				t.Fatalf("native effort: %s %v", got, err)
+			}
+			if effort := thinking.ExtractTranslatedReasoningEffort(got, tc.format); effort != "high" {
+				t.Fatalf("usage effort=%q", effort)
 			}
 		})
 	}

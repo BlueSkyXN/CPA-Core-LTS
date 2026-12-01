@@ -1,10 +1,11 @@
 package management
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"reflect"
 	"strings"
 
@@ -27,22 +28,23 @@ const ConfigV8ContextKey = "management.config-v8"
 func (h *Handler) ConfigV8(c *gin.Context) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	raw, err := os.ReadFile(h.configFilePath)
+	onDisk, err := config.ReadConfigFileSnapshot(h.configFilePath)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "read_failed"})
 		return
 	}
+	raw := onDisk.Bytes()
 	c.Header("ETag", configRevision(raw))
 	if c.Request.Method != http.MethodGet && !checkConfigRevision(c, raw, true) {
 		return
 	}
-	data, _, commentedSections, err := config.NormalizeConfigLayoutSilent(raw, true)
+	data, commentedSections, err := config.ProjectV8ConfigLayout(onDisk.Bytes())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid_config", "message": err.Error()})
 		return
 	}
-	var doc yaml.Node
-	if err = yaml.Unmarshal(data, &doc); err != nil {
+	doc, err := config.DecodeFirstConfigDocument(data)
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid_config"})
 		return
 	}
@@ -54,6 +56,11 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	}
 	yamlRequest := strings.HasSuffix(c.FullPath(), "/config.yaml")
 	if c.Request.Method == http.MethodGet {
+		id, errID := config.ProjectConfigServerID(root, managementRequestIdentity(c).id)
+		if errID != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid_config", "message": errID.Error()})
+			return
+		}
 		config.ProjectV8ConfigAliases(root, strings.Join(parts, "."))
 		if !yamlRequest {
 			if servers := configV8Node(root, v8ICEServersPath); servers != nil && servers.Kind == yaml.SequenceNode {
@@ -72,7 +79,13 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		c.Header("ETag", configRevision(raw))
 		if yamlRequest {
-			c.Data(http.StatusOK, "application/yaml; charset=utf-8", data)
+			data, err = config.ReplaceFirstConfigDocument(data, doc)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid_config", "message": err.Error()})
+				return
+			}
+			useConfigServerID(c, id)
+			c.Data(http.StatusOK, configYAMLContentType(data), data)
 			return
 		}
 		if !configV8StringMapKeys(value) {
@@ -89,9 +102,15 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "config_not_json_compatible", "message": "Use the YAML configuration endpoint for this document."})
 			return
 		}
+		useConfigServerID(c, id)
 		c.Data(http.StatusOK, "application/json; charset=utf-8", encoded)
 		return
 	}
+	if errProject := onDisk.ProjectEphemeralServerID(root); errProject != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": errProject.Error()})
+		return
+	}
+	var rootUpdate []byte
 	before := cloneConfigV8Node(root)
 	config.ProjectV8ConfigAliases(root, strings.Join(parts, "."))
 	if c.Request.Method == http.MethodDelete {
@@ -113,17 +132,23 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_json"})
 			return
 		}
-		var update yaml.Node
-		if err = yaml.Unmarshal(body, &update); err != nil || len(update.Content) == 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_body"})
+		update, errBody := config.DecodeFirstConfigDocument(body)
+		if errBody != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_body", "message": errBody.Error()})
 			return
 		}
-		stripAPIKeysAuthIndexesFromUpdate(parts, &update)
+		if yamlRequest {
+			// YAML PUT replaces the stream. JSON and path operations can only
+			// edit the first document and keep the current suffix.
+			data = body
+		}
+		stripAPIKeysAuthIndexesFromUpdate(parts, update)
 		if len(parts) == 0 && update.Content[0].Kind != yaml.MappingNode {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "config_must_be_object"})
 			return
 		}
 		if len(parts) == 0 {
+			rootUpdate = body
 			if err = config.NormalizeV8ConfigAliases(update.Content[0]); err != nil {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
 				return
@@ -161,13 +186,6 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 				update.Content[0].FootComment = dst.FootComment
 			}
 			*dst = *update.Content[0]
-			if len(parts) == 0 {
-				// A complete replacement owns the document-level comments too;
-				// yaml.v3 attaches a blank-line-separated trailing comment to the
-				// document node rather than the root mapping.
-				doc.HeadComment = update.HeadComment
-				doc.FootComment = update.FootComment
-			}
 		}
 	}
 	if err = config.NormalizeV8ConfigAliases(root); err != nil {
@@ -197,8 +215,13 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		}
 	}
 	stripAPIKeysAuthIndexesFromRoot(root)
+	id, errID := config.EnsureManagementServerID(root)
+	if errID != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "message": errID.Error()})
+		return
+	}
 	config.NormalizeCollectionNodeStyles(root)
-	data, err = yaml.Marshal(&doc)
+	data, err = config.ReplaceFirstConfigDocument(data, doc)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
 		return
@@ -212,10 +235,23 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
 		return
 	}
-	var finalCommented []config.ArchivedV8Section
-	data, _, finalCommented, err = config.NormalizeConfigLayoutSilent(data, true)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
+	normalized, _, finalCommented, errNormalize := config.NormalizeConfigLayoutSilent(data, true)
+	if errNormalize != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": errNormalize.Error()})
+		return
+	}
+	for _, source := range [][]byte{data, rootUpdate} {
+		if source == nil {
+			continue
+		}
+		if errValidate := config.ValidateConfigSave(source, normalized); errValidate != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": errValidate.Error()})
+			return
+		}
+	}
+	data = normalized
+	if errArchive := config.ValidateV8ConfigArchives(data, commentedSections); errArchive != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errArchive.Error()})
 		return
 	}
 	// Runtime-only ownership state is never sourced from an uploaded YAML document.
@@ -237,33 +273,50 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	}
 	// Save the validated canonical tree directly: projecting runtime defaults
 	// back onto it loses explicit nulls, empty maps, and opaque plugin settings.
-	// WriteConfig retains the inode of a mounted configuration file.
-	if err = WriteConfig(h.configFilePath, data); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": err.Error()})
+	// Upstream stage 2 writes compare-and-swap against the snapshot read above; a
+	// concurrent writer surfacing here is the same stale-editor conflict as a
+	// mismatched If-Match, so it gets the LTS revision answer (never an ETag-less 409).
+	saved, errSave := config.WriteConfigFileCAS(h.configFilePath, onDisk, data)
+	if errors.Is(errSave, config.ErrConfigFileChanged) {
+		if current, errCurrent := config.ReadConfigFileSnapshot(h.configFilePath); errCurrent == nil {
+			c.Header("ETag", configRevision(current.Bytes()))
+		}
+		c.JSON(http.StatusPreconditionFailed, gin.H{"error": "config_revision_conflict", "message": "Configuration changed; reload and review your changes before saving."})
+		return
+	}
+	if errSave != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errSave.Error()})
 		return
 	}
 	// Emit migration warnings only after the migrated document is persisted
 	// and only for sections whose archived comment block is in the written document.
 	config.WarnUnrecognizedV8Sections(config.FilterArchivedV8Sections(data, commentedSections))
 	config.WarnUnrecognizedV8Sections(finalCommented)
-	// Secret rotation invalidates cached management credentials (upstream 51b98e746).
-	// LTS keeps its explicit no-ETag response; the disk-read ETag logic stays out.
+	// Runtime-only ownership state is never sourced from an uploaded YAML document.
 	prevSecretHash := ""
 	if h.cfg != nil {
+		next.Home = h.cfg.Home
 		prevSecretHash = h.cfg.RemoteManagement.SecretKey
 	}
+	next.SourceHash = saved.SourceHash()
 	h.cfg = next
-	nextSecretHash := ""
-	if next != nil {
-		nextSecretHash = next.RemoteManagement.SecretKey
-	}
-	if prevSecretHash != nextSecretHash {
+	if prevSecretHash != next.RemoteManagement.SecretKey {
 		h.authCache.invalidate()
 	}
 	snapshot := h.reloadSnapshotConfigLocked()
 	h.reloadConfigAfterManagementSaveAsync(c.Request.Context(), snapshot)
+	// Secret rotation invalidates cached management credentials (upstream 51b98e746).
+	// LTS keeps its explicit no-ETag response; the disk-read ETag logic stays out.
 	c.Header("ETag", "")
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "config-version": 8})
+	useConfigServerID(c, id)
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "config-version": 8, "server-id": id})
+}
+
+func configYAMLContentType(data []byte) string {
+	if bytes.HasPrefix(data, []byte{0xff, 0xfe}) || bytes.HasPrefix(data, []byte{0xfe, 0xff}) {
+		return "application/yaml; charset=utf-16"
+	}
+	return "application/yaml; charset=utf-8"
 }
 
 func configV8StringMapKeys(node *yaml.Node) bool {
