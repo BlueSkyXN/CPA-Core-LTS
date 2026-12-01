@@ -56,8 +56,9 @@ func withoutPluginConfigs(root *yaml.Node) *yaml.Node {
 // decodeConfigShape rejects malformed host configuration (for example duplicate
 // keys) without imposing host map semantics on plugin-owned YAML.
 func decodeConfigShape(root *yaml.Node) error {
-	var shape map[string]any
-	if err := withoutPluginConfigs(root).Decode(&shape); err != nil {
+	// Upstream stage 2 resolves alias/binary keys before comparing duplicates
+	// (validateConfigYAMLShape); keep that behaviour for the host-owned part.
+	if err := validateConfigYAMLShape(withoutPluginConfigs(root)); err != nil {
 		return err
 	}
 	if plugins, configsIndex := pluginConfigsValue(root); plugins != nil && hasAliasCycle(plugins.Content[configsIndex+1]) {

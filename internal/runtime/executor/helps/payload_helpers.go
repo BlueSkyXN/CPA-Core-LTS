@@ -3,6 +3,7 @@ package helps
 import (
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,7 +56,7 @@ func ApplyPayloadConfigWithRequest(cfg *config.Config, model, protocol, fromProt
 		return payload
 	}
 	doc := ojson.NewDoc(payload)
-	touched, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, "", payloadAuthKind(selectedAuthKind), model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil)
+	touched, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, "", payloadAuthKind(selectedAuthKind), model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, nil)
 	if !mutated {
 		return payload
 	}
@@ -69,13 +70,21 @@ func ApplyPayloadConfigWithRequestDoc(cfg *config.Config, model, protocol, fromP
 	ApplyPayloadConfigWithAuthTrackedPathsForExecutorDoc(cfg, "", payloadAuthKind(selectedAuthKind), model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers)
 }
 
+// ApplyPayloadConfigWithRequestDocSourceModels applies payload config like
+// ApplyPayloadConfigWithRequestDoc and additionally lets source model IDs (the
+// upstream model IDs routed behind a requested alias) match model rules next to
+// the upstream and requested names.
+func ApplyPayloadConfigWithRequestDocSourceModels(cfg *config.Config, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel string, requestPath string, headers http.Header, selectedAuthKind []string, sourceModelIDs []string) {
+	applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, "", payloadAuthKind(selectedAuthKind), model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, sourceModelIDs)
+}
+
 // ApplyPayloadConfigWithRequestForExecutor applies payload config with explicit target executor context.
 func ApplyPayloadConfigWithRequestForExecutor(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, payload, original []byte, requestedModel string, requestPath string, headers http.Header, selectedAuthKind ...string) []byte {
 	if len(payload) == 0 {
 		return payload
 	}
 	doc := ojson.NewDoc(payload)
-	touched, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, payloadAuthKind(selectedAuthKind), model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil)
+	touched, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, payloadAuthKind(selectedAuthKind), model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, nil)
 	if !mutated {
 		return payload
 	}
@@ -114,7 +123,7 @@ func ApplyPayloadConfigWithTrackedPathsForExecutor(cfg *config.Config, targetExe
 		return payload, make(map[string]bool)
 	}
 	doc := ojson.NewDoc(payload)
-	touched, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, payloadAuthKind(selectedAuthKind), model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, trackedPaths...)
+	touched, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, payloadAuthKind(selectedAuthKind), model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, nil, trackedPaths...)
 	if !mutated {
 		return payload, touched
 	}
@@ -145,7 +154,7 @@ func ApplyPayloadConfigWithAuthTrackedPaths(cfg *config.Config, authKind, model,
 }
 
 func ApplyPayloadConfigWithAuthTrackedPathsForExecutorDoc(cfg *config.Config, targetExecutor, authKind, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, trackedPaths ...string) map[string]bool {
-	touched, _ := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, authKind, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, trackedPaths...)
+	touched, _ := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, authKind, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, nil, trackedPaths...)
 	return touched
 }
 
@@ -157,10 +166,10 @@ func payloadAuthKind(kinds []string) string {
 }
 
 func applyPayloadConfigWithTrackedPathsForExecutorDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, trackedPaths ...string) (map[string]bool, bool) {
-	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, "", model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, trackedPaths...)
+	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, "", model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, nil, trackedPaths...)
 }
 
-func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config, targetExecutor, authKind, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, trackedPaths ...string) (map[string]bool, bool) {
+func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config, targetExecutor, authKind, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, trackedPaths ...string) (map[string]bool, bool) {
 	payloadConfigEvaluations.Add(1)
 	if strings.TrimSpace(authKind) == "" && auth != nil {
 		authKind = auth.AuthKind()
@@ -260,7 +269,7 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config,
 					}
 				}
 			}
-			candidates := payloadModelCandidateSetFor(model, requestedModel)
+			candidates := payloadModelCandidateSetFor(model, requestedModel, sourceModelIDs...)
 			appliedDefaults := make(map[string]struct{})
 			var createdByDefault map[string]struct{}
 			var initialArrayLengths map[string]int
@@ -642,9 +651,9 @@ type payloadModelCandidateSet struct {
 	upstream  []string
 }
 
-func payloadModelCandidateSetFor(model, requestedModel string) payloadModelCandidateSet {
+func payloadModelCandidateSetFor(model, requestedModel string, sourceModelIDs ...string) payloadModelCandidateSet {
 	return payloadModelCandidateSet{
-		any:       payloadModelCandidates(model, requestedModel),
+		any:       payloadModelCandidates(model, requestedModel, sourceModelIDs...),
 		requested: payloadRequestedModelCandidates(requestedModel),
 		upstream:  payloadUpstreamModelCandidates(model),
 	}
@@ -658,21 +667,8 @@ func payloadModelRulesMatchDoc(rules []config.PayloadModelRule, protocol string,
 		if !payloadExecutionScopeMatches(entry, authKind, requestPath) {
 			continue
 		}
-		name := strings.TrimSpace(entry.Name)
-		if name == "" {
-			continue
-		}
-		if ep := strings.TrimSpace(entry.Protocol); ep != "" && protocol != "" && !strings.EqualFold(ep, protocol) {
-			continue
-		}
-		if !payloadFromProtocolMatches(entry.FromProtocol, fromProtocol) {
-			continue
-		}
-		if !payloadHeadersMatch(headers, entry.Headers) {
-			continue
-		}
 		for _, model := range payloadModelRuleCandidates(entry, candidates) {
-			if !matchModelPattern(name, model) {
+			if !payloadModelSelectorMatches(entry, model, protocol, fromProtocol, headers) {
 				continue
 			}
 			if payloadModelRuleConditionsMatchDoc(doc, root, entry) {
@@ -681,6 +677,11 @@ func payloadModelRulesMatchDoc(rules []config.PayloadModelRule, protocol string,
 		}
 	}
 	return false
+}
+
+func payloadModelSelectorMatches(entry config.PayloadModelRule, model, protocol, fromProtocol string, headers http.Header) bool {
+	name, ep := strings.TrimSpace(entry.Name), strings.TrimSpace(entry.Protocol)
+	return name != "" && (ep == "" || protocol == "" || strings.EqualFold(ep, protocol)) && payloadFromProtocolMatches(entry.FromProtocol, fromProtocol) && payloadHeadersMatch(headers, entry.Headers) && matchModelPattern(name, model)
 }
 
 func payloadExecutionScopeMatches(rule config.PayloadModelRule, authKind, requestPath string) bool {
@@ -952,13 +953,13 @@ func payloadHeaderValues(headers http.Header, key string) []string {
 	return values
 }
 
-func payloadModelCandidates(model, requestedModel string) []string {
+func payloadModelCandidates(model, requestedModel string, sourceModelIDs ...string) []string {
 	model = strings.TrimSpace(model)
 	requestedModel = strings.TrimSpace(requestedModel)
-	if model == "" && requestedModel == "" {
+	if model == "" && requestedModel == "" && len(sourceModelIDs) == 0 {
 		return nil
 	}
-	candidates := make([]string, 0, 3)
+	candidates := make([]string, 0, 3+len(sourceModelIDs))
 	seen := make(map[string]struct{}, 3)
 	addCandidate := func(value string) {
 		value = strings.TrimSpace(value)
@@ -977,6 +978,12 @@ func payloadModelCandidates(model, requestedModel string) []string {
 	}
 	for _, candidate := range payloadRequestedModelCandidates(requestedModel) {
 		addCandidate(candidate)
+	}
+	// Selectors are case-sensitive, so keep the canonical source spelling even if the request differs only by case.
+	for _, id := range sourceModelIDs {
+		if id := strings.TrimSpace(id); id != "" && !slices.Contains(candidates, id) {
+			candidates = append(candidates, id)
+		}
 	}
 	return candidates
 }

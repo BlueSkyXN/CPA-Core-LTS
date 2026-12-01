@@ -25,7 +25,7 @@ func TestAfterAuthInterceptorRejectsIncompatiblePathOverride(t *testing.T) {
 				return cliproxyexecutor.RequestAfterAuthInterceptResponse{Path: tc.override}
 			},
 		}
-		_, gotOpts, err := applyRequestAfterAuthInterceptorWithManager(nil, context.Background(), nil, &Auth{ID: "a"}, "openai", cliproxyexecutor.Request{Model: "m"}, opts, "m")
+		_, gotOpts, err := prepareRequestAfterAuth(nil, context.Background(), nil, &Auth{ID: "a"}, "openai", cliproxyexecutor.Request{Model: "m"}, opts, "m")
 		if tc.wantErr {
 			var pathErr *cliproxyexecutor.RequestPathOverrideError
 			if !errors.As(err, &pathErr) || !isRequestScopedError(err) {

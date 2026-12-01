@@ -449,8 +449,10 @@ upstream:
         # Why: the upstream smuggles `server_is_overloaded` rejections *inside* an HTTP 200 stream,
         # right after those handshake events, instead of returning 503 on the wire. Buffering them
         # keeps the downstream response headers uncommitted long enough to transparently retry on
-        # another credential. Only overload/rate-limit rejections trigger failover; every other terminal
-        # failure is still delivered in-stream exactly as before. One pre-existing behaviour is worth
+        # another credential. Only overload/rate-limit rejections and structured billing quota exhaustion
+        # (`insufficient_quota` / `credit_balance_exhausted`) trigger failover while the bootstrap window
+        # is still uncommitted; every other terminal failure, and any error after output/tool events commit
+        # the stream, is still delivered in-stream with no replay. One pre-existing behaviour is worth
         # knowing, because this option makes the window it lives in much longer: if the stream ends while
         # the bootstrap is still holding, the attempt ends instead of the error reaching the client, and
         # whether another credential is then tried depends on how it ended. A clean end with no terminal
@@ -545,6 +547,11 @@ models:
     codex-catalog: ""
     devin-catalog: ""
 server:
+    # Deployment UUID. An empty value generates an ID for the running process.
+    # An unrelated management edit or upload preparation persists that ID. Set a UUID
+    # explicitly to keep the same identity across restarts before the first save.
+    server-id: ""
+
     # Graceful shutdown drain budget, in seconds. When the process receives SIGINT/SIGTERM,
     # in-flight HTTP requests are allowed to finish for up to this many seconds before
     # remaining connections are forcibly closed. Shutdown never hangs longer than this budget.
@@ -850,6 +857,11 @@ config-version: 8
 #       prefix: "test"                              # optional: require calls like "test/vertex-pro" to target this credential
 #       disable-cooling: false                       # optional override: true disables cooling, false enables it; omit to inherit global
 #       request-retry: 3                             # optional per-auth override; 0 disables additional rounds; omit or set < 0 to inherit global
+#       request-scoped-errors:                       # optional: custom rules to classify upstream errors by status and body patterns
+#         - status: 400
+#           match:
+#             - "invalid_argument"
+#           action: "stop"
 #       base-url: "https://example.com/api"         # optional, e.g. https://zenmux.ai/api; falls back to Google Vertex when omitted
 #       proxy-url: "socks5://proxy.example.com:1080" # optional per-key proxy override
 #       # proxy-url: "direct" # optional: explicit direct connect for this credential

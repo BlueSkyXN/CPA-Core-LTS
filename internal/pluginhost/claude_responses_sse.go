@@ -145,6 +145,7 @@ func (a *executorAdapter) translateClaudePluginStream(ctx context.Context, cance
 			}
 			// 转换结果决定统计终态；清理取消不能抢先记成成功或覆盖协议错误。
 			if reporter != nil {
+				observePluginStreamFailure(&usage, outcome)
 				setPluginUsageProvenance(reporter, &usage)
 				if outcome != nil {
 					if !usage.PublishFailure(ctx, reporter, outcome) {

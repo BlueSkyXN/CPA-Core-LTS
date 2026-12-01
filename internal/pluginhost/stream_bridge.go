@@ -72,6 +72,7 @@ type rpcStreamCloseRequest struct {
 // plain message cannot carry.
 func rpcStreamError(message string, detail *pluginabi.Error) error {
 	if detail != nil {
+		partial := decodeStreamPartialUsage(detail.PartialUsage)
 		text := strings.TrimSpace(detail.Message)
 		if text == "" {
 			text = strings.TrimSpace(message)
@@ -81,18 +82,19 @@ func rpcStreamError(message string, detail *pluginabi.Error) error {
 		}
 		if strings.TrimSpace(detail.Code) == coreauth.ErrorCodeConnectionLifecycle {
 			cause := &coreauth.Error{Code: strings.TrimSpace(detail.Code), Message: text, Retryable: detail.Retryable, HTTPStatus: detail.HTTPStatus}
-			if detail.FailureReason != "" {
-				return &streamFailureDiagnostic{cause: cause, reason: detail.FailureReason}
+			if detail.FailureReason != "" || partial.detail != nil {
+				return &streamFailureDiagnostic{cause: cause, reason: detail.FailureReason, streamPartialUsage: partial}
 			}
 			return cause
 		}
 		return rpcError{
-			failureReason:     detail.FailureReason,
-			Code:              strings.TrimSpace(detail.Code),
-			message:           text,
-			statusCode:        detail.HTTPStatus,
-			retryAfterSeconds: detail.RetryAfterSeconds,
-			credentialScoped:  detail.CredentialScoped,
+			streamPartialUsage: partial,
+			failureReason:      detail.FailureReason,
+			Code:               strings.TrimSpace(detail.Code),
+			message:            text,
+			statusCode:         detail.HTTPStatus,
+			retryAfterSeconds:  detail.RetryAfterSeconds,
+			credentialScoped:   detail.CredentialScoped,
 		}
 	}
 	if message != "" {
@@ -102,6 +104,7 @@ func rpcStreamError(message string, detail *pluginabi.Error) error {
 }
 
 type streamFailureDiagnostic struct {
+	streamPartialUsage
 	cause  *coreauth.Error
 	reason string
 }

@@ -23,6 +23,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Client.Codex.EnableApplyPatch != newCfg.Client.Codex.EnableApplyPatch {
 		changes = append(changes, fmt.Sprintf("client.codex.enable-apply-patch: %t -> %t", oldCfg.Client.Codex.EnableApplyPatch, newCfg.Client.Codex.EnableApplyPatch))
 	}
+	if oldCfg.ServerID != newCfg.ServerID {
+		changes = append(changes, fmt.Sprintf("server.server-id: %s -> %s", oldCfg.ServerID, newCfg.ServerID))
+	}
 	if oldCfg.Port != newCfg.Port {
 		changes = append(changes, fmt.Sprintf("port: %d -> %d", oldCfg.Port, newCfg.Port))
 	}
@@ -689,6 +692,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 				changes = append(changes, fmt.Sprintf("vertex[%d].headers: updated", i))
 			}
 			changes = appendOptionalIntChange(changes, fmt.Sprintf("vertex[%d].request-retry", i), o.RequestRetry, n.RequestRetry)
+			if !equalRequestScopedErrorRules(o.RequestScopedErrors, n.RequestScopedErrors) {
+				changes = append(changes, fmt.Sprintf("vertex[%d].request-scoped-errors: updated (%d -> %d entries)", i, len(o.RequestScopedErrors), len(n.RequestScopedErrors)))
+			}
 		}
 	}
 
@@ -703,6 +709,30 @@ func appendCodexClientMetadataChanges(changes []string, oldCfg, newCfg config.Ef
 		changes = append(changes, fmt.Sprintf("codex.client-metadata.workspace-policy: %s -> %s", oldCfg.WorkspacePolicy, newCfg.WorkspacePolicy))
 	}
 	return changes
+}
+
+func equalRequestScopedErrorRules(a, b []config.RequestScopedErrorRule) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Status != b[i].Status || a[i].Action != b[i].Action || !equalStringSlices(a[i].Match, b[i].Match) || !equalStringSlices(a[i].MatchRegexr, b[i].MatchRegexr) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func trimStrings(in []string) []string {

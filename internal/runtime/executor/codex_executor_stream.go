@@ -83,6 +83,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 	originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
 	doc := ojson.NewDoc(body)
+	if shouldPreserveFullCodexOpenAIInclude(ctx, auth, baseURL, opts.Headers) {
+		originalTranslated = helps.PreserveCodexOpenAIResponsesInclude(originalTranslated, originalPayload, from)
+		helps.PreserveCodexOpenAIResponsesIncludeDoc(doc, req.Payload, from)
+	}
 	if !nativeAPI {
 		normalizeCodexOutputBudgetDoc(doc)
 	}
@@ -340,7 +344,12 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				reporter.SetUpstreamModel(helps.CodexUpstreamResponseModel(data))
 				observeCodexTokenEvent(reporter, data)
 				if streamErr, terminalBody, ok := codexTerminalFailureErrWithCooling(data, e.modelLevelCooling()); ok {
-					if isCodexOverloadBootstrapFailure(terminalBody) {
+					overloadFailover := isCodexOverloadBootstrapFailure(terminalBody)
+					// Upstream (v8.1.8 #8527): a structured billing quota rejection smuggled
+					// into an HTTP 200 stream belongs to the credential and fails over the
+					// same way before anything was delivered downstream.
+					billingQuotaFailover := isCodexBillingQuotaError(terminalBody)
+					if overloadFailover || billingQuotaFailover {
 						timeSinceStart := nowCodexBootstrap().Sub(bootstrapStart)
 						timeoutReached := bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout
 						if !timeoutReached {
@@ -349,6 +358,12 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 								helps.RecordAPIResponseError(ctx, e.cfg, errClearReplay)
 								reporter.PublishFailure(ctx, errClearReplay)
 								return nil, errClearReplay
+							}
+							if billingQuotaFailover {
+								helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+								reporter.PublishFailure(ctx, streamErr)
+								helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap billing quota rejection after %d buffered frames, failing over", bufferedFrames)
+								return nil, streamErr
 							}
 							overloadErr := newCodexBootstrapOverloadErrWithRetryAfter(terminalBody, streamErr.RetryAfter())
 							if streamErr.StatusCode() == http.StatusTooManyRequests && streamErr.RetryAfter() != nil {

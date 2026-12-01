@@ -182,7 +182,11 @@ func TestDynamicCopilotPluginLoadHelper(t *testing.T) {
 		t.Fatalf("registered plugins = %#v", plugins)
 	}
 	metadata := plugins[0].Metadata
-	if metadata.Name != pluginName || metadata.Version != pluginVersion || metadata.Author == "" || metadata.GitHubRepository != "https://github.com/BlueSkyXN/CPA-Core-LTS" {
+	wantVersion := os.Getenv("COPILOT_TEST_LIBRARY_VERSION")
+	if wantVersion == "" {
+		wantVersion = pluginVersion
+	}
+	if metadata.Name != pluginName || metadata.Version != wantVersion || metadata.Author == "" || metadata.GitHubRepository != "https://github.com/BlueSkyXN/CPA-Core-LTS" {
 		t.Fatalf("metadata = %#v", metadata)
 	}
 	if !plugins[0].SupportsOAuth || plugins[0].OAuthProvider != pluginIdentifier {
@@ -273,8 +277,18 @@ func TestDynamicCopilotPluginLoadHelper(t *testing.T) {
 	if _, err := manager.Register(ctx, auth); err != nil {
 		t.Fatal(err)
 	}
-	registry.GetGlobalRegistry().RegisterClient(auth.ID, pluginIdentifier, models.Models)
+	// The Core Service publishes plugin-owned Copilot routes as declared (bare IDs)
+	// and marks each with its source, which is what lets the conductor's
+	// published-route rules resolve them; mirror that shaping here.
+	published := make([]*registry.ModelInfo, 0, len(models.Models))
+	for _, model := range models.Models {
+		route := *model
+		route.SourceModelID = route.ID
+		published = append(published, &route)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, pluginIdentifier, published)
 	defer registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	manager.RefreshSchedulerEntry(auth.ID)
 	gin.SetMode(gin.TestMode)
 	base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
 	testCopilotProtocolMatrix(t, base, &protocolWire, sink, auth.Index)

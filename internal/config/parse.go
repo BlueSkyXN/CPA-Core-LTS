@@ -12,12 +12,59 @@ import (
 // ParseConfigBytes parses a YAML configuration payload into Config and applies the same
 // in-memory normalizations as LoadConfigOptional, without persisting any changes to disk.
 func ParseConfigBytes(data []byte) (*Config, error) {
-	if len(data) == 0 {
-		return nil, fmt.Errorf("config payload is empty")
+	parsed, err := validateStartupConfig(data, false)
+	if err != nil {
+		return nil, err
 	}
+	if errHash := parsed.hashManagementSecret(); errHash != nil {
+		return nil, errHash
+	}
+	// LTS: keep the resource allowlist gate on the direct parse path.
+	if err := parsed.cfg.ValidateResourceAllowlists(); err != nil {
+		return nil, err
+	}
+	if errSanitize := parsed.cfg.sanitizeStartupConfig(); errSanitize != nil {
+		return nil, errSanitize
+	}
+	return parsed.cfg, nil
+}
 
-	if errValidate := validateCredentialWeightYAML(data); errValidate != nil {
-		return nil, errValidate
+// ParsePreparedConfigBytes loads the exact snapshot returned by upload preparation
+// and records its hash without reopening or rewriting the local mirror. A nil
+// snapshot is the optional standby result returned by upload preparation.
+func ParsePreparedConfigBytes(data []byte) (*Config, error) {
+	if data == nil {
+		return standbyConfig(), nil
+	}
+	cfg, errParse := ParseConfigBytes(data)
+	if errParse != nil {
+		return nil, errParse
+	}
+	cfg.SourceHash = ComputeSourceHash(data)
+	return cfg, nil
+}
+
+type startupConfig struct {
+	cfg  *Config
+	docs []*yaml.Node
+}
+
+func standbyConfig() *Config {
+	cfg := &Config{CredentialInFlight: DefaultCredentialInFlightConfig()}
+	cfg.NormalizePluginsConfig()
+	cfg.NormalizeClaudeConfig()
+	return cfg
+}
+
+// Decode errors and malformed YAML weights keep optional deployments in standby.
+// Runtime validation errors (including bcrypt's byte limit) still fail startup.
+func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
+	docs, err := decodeConfigStream(data)
+	if err == nil && len(docs) == 0 {
+		err = fmt.Errorf("config payload is empty")
+	}
+	if err == nil {
+		err = validateCredentialWeightsNode(docs[0].Content[0])
 	}
 
 	var cfg Config
@@ -41,42 +88,16 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 	cfg.RemoteManagement.PanelGitHubRepository = DefaultPanelGitHubRepository
 	cfg.CredentialInFlight = DefaultCredentialInFlightConfig()
 
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	if err == nil {
+		err = docs[0].Decode(&cfg)
+	}
+	if err != nil {
+		if optional {
+			return &startupConfig{cfg: standbyConfig()}, nil
+		}
 		return nil, fmt.Errorf("parse config payload: %w", err)
 	}
-	if err := cfg.ValidateResourceAllowlists(); err != nil {
-		return nil, err
-	}
-	if err := cfg.ValidateReasoningEffort(); err != nil {
-		return nil, err
-	}
-	if err := cfg.ValidatePayloadExecutionScopes(); err != nil {
-		return nil, err
-	}
-	if err := cfg.Codex.CacheAffinity.normalizeAndValidate(); err != nil {
-		return nil, err
-	}
-	if err := cfg.Codex.Outbound.normalizeAndValidate(); err != nil {
-		return nil, err
-	}
-	if err := cfg.Codex.ZcodeContextUsage.normalizeAndValidate(); err != nil {
-		return nil, err
-	}
-	if err := validateCodexKeyRequestCompression(cfg.CodexKey); err != nil {
-		return nil, err
-	}
-	if flowErr := cfg.ValidateFlowControl(); flowErr != nil {
-		return nil, flowErr
-	}
-	if err := cfg.Codex.ClientMetadata.Validate(); err != nil {
-		return nil, fmt.Errorf("parse config payload: %w", err)
-	}
-	if err := cfg.Codex.DesktopToolOverlay.normalizeAndValidate(); err != nil {
-		return nil, fmt.Errorf("parse config payload: %w", err)
-	}
-	if err := cfg.Codex.LiveMediaRelay.Validate(); err != nil {
-		return nil, fmt.Errorf("parse config payload: %w", err)
-	}
+
 	if errValidate := validateTrustedProxies(cfg.TrustedProxies); errValidate != nil {
 		return nil, errValidate
 	}
@@ -98,13 +119,8 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 		cfg.Discovery.Subtypes = []string{"_chat-completions", "_responses", "_messages", "_generate-content", "_interactions"}
 	}
 
-	// Hash remote management key if plaintext is detected (nested), but do NOT persist.
-	if cfg.RemoteManagement.SecretKey != "" && !looksLikeBcrypt(cfg.RemoteManagement.SecretKey) {
-		hashed, errHash := bcrypt.GenerateFromPassword([]byte(cfg.RemoteManagement.SecretKey), bcrypt.DefaultCost)
-		if errHash != nil {
-			return nil, fmt.Errorf("hash remote management key: %w", errHash)
-		}
-		cfg.RemoteManagement.SecretKey = string(hashed)
+	if secret := cfg.RemoteManagement.SecretKey; len(secret) > 72 && !looksLikeBcrypt(secret) {
+		return nil, fmt.Errorf("hash remote management key: %w", bcrypt.ErrPasswordTooLong)
 	}
 
 	cfg.RemoteManagement.PanelGitHubRepository = strings.TrimSpace(cfg.RemoteManagement.PanelGitHubRepository)
@@ -147,6 +163,45 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 		return nil, errResolvePluginsDir
 	}
 
+	// LTS protected validations carried over from the legacy LoadConfig path.
+	if err := cfg.ValidateResourceAllowlists(); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateReasoningEffort(); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidatePayloadExecutionScopes(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Codex.CacheAffinity.normalizeAndValidate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Codex.Outbound.normalizeAndValidate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Codex.ZcodeContextUsage.normalizeAndValidate(); err != nil {
+		return nil, err
+	}
+	if err := validateCodexKeyRequestCompression(cfg.CodexKey); err != nil {
+		return nil, err
+	}
+	if flowErr := cfg.ValidateFlowControl(); flowErr != nil {
+		return nil, flowErr
+	}
+	if err = cfg.Codex.ClientMetadata.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+	if err = cfg.Codex.DesktopToolOverlay.normalizeAndValidate(); err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+	if err := ValidateOAuthModelPolicy(cfg.OAuthModelPolicy); err != nil {
+		return nil, err
+	}
+
+	return &startupConfig{cfg: &cfg, docs: docs}, nil
+}
+
+func (cfg *Config) sanitizeStartupConfig() error {
 	// Apply the same sanitization pipeline.
 	cfg.SanitizeGeminiKeys()
 	cfg.SanitizeInteractionsKeys()
@@ -162,16 +217,27 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 	cfg.SanitizeOpenAICompatibility()
 	cfg.OAuthExcludedModels = NormalizeOAuthExcludedModels(cfg.OAuthExcludedModels)
 	if err := ValidateOAuthModelPolicy(cfg.OAuthModelPolicy); err != nil {
-		return nil, err
+		log.WithError(err).Warn("config sanitize: invalid oauth model policy retained")
 	}
 	cfg.OAuthModelPolicy = NormalizeOAuthModelPolicy(cfg.OAuthModelPolicy)
 	cfg.SanitizeOAuthModelAlias()
 	cfg.SanitizeOAuthSettings()
 	cfg.SanitizeOAuthRequestScopedErrors()
 	cfg.SanitizePayloadRules()
+	// Sanitization may have removed an unusable or duplicate upstream key that an
+	// allowlist still references (LTS loader semantics).
+	return cfg.ValidateResourceAllowlists()
+}
 
-	if err := cfg.ValidateResourceAllowlists(); err != nil {
-		return nil, err
+func (p *startupConfig) hashManagementSecret() error {
+	secret := p.cfg.RemoteManagement.SecretKey
+	if secret == "" || looksLikeBcrypt(secret) {
+		return nil
 	}
-	return &cfg, nil
+	hashed, errHash := hashSecret(secret)
+	if errHash != nil {
+		return fmt.Errorf("hash remote management key: %w", errHash)
+	}
+	p.cfg.RemoteManagement.SecretKey = hashed
+	return nil
 }

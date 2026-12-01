@@ -83,8 +83,12 @@ func (s *codexWebsocketSession) setActiveConnection(connection codexWebsocketCon
 	s.active = codexWebsocketActive{connection: connection, ch: ch, signal: signal}
 	s.activeResponseID = ""
 	s.activeResponseTerminal = false
+	s.resetDuplexStateLocked()
 	s.activeMu.Unlock()
 	s.connMu.Unlock()
+	// Upstream (v8.1.8 #8514): a reused session or an idle duplex socket entering
+	// a new turn gets a full read window.
+	extendCodexWebsocketReadDeadline(connection.conn)
 	return signal, nil
 }
 
@@ -95,6 +99,7 @@ func (s *codexWebsocketSession) clearActiveConnection(connection codexWebsocketC
 	s.activeMu.Lock()
 	if s.active.connection == connection && s.active.ch == ch {
 		s.active.cancel(context.Canceled)
+		s.resetDuplexStateLocked()
 	}
 	s.activeMu.Unlock()
 }

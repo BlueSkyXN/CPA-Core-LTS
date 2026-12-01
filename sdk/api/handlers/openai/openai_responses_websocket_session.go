@@ -8,7 +8,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -68,17 +68,18 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketAvailableAuthsForModel(ctx
 	if h == nil || h.AuthManager == nil {
 		return nil, ""
 	}
-	providerSet, modelKey := responsesWebsocketProviderSetForModel(modelName)
+	resolvedModelName := h.responsesWebsocketResolvedModelName(ctx, modelName)
+	providerSet, modelKey := responsesWebsocketProviderSetForModel(resolvedModelName)
 	if len(providerSet) == 0 {
 		return nil, modelKey
 	}
 
-	registryRef := registry.GetGlobalRegistry()
 	now := time.Now()
 	auths := h.AuthManager.List()
 	available := make([]*coreauth.Auth, 0, len(auths))
 	for _, auth := range auths {
-		if !h.AuthManager.CheckAutoRouteAccount(ctx, auth) || !responsesWebsocketAuthMatchesModel(auth, providerSet, modelKey, registryRef, now) {
+		// LTS: auto-model routing keeps its per-account gate in front of upstream's model match.
+		if !h.AuthManager.CheckAutoRouteAccount(ctx, auth) || !h.responsesWebsocketAuthMatchesModel(auth, providerSet, resolvedModelName, modelKey, now) {
 			continue
 		}
 		available = append(available, auth)
@@ -137,34 +138,47 @@ func responsesWebsocketAuthSupportsIncrementalInput(auth *coreauth.Auth) bool {
 	return websocketUpstreamSupportsIncrementalInput(auth.Attributes, auth.Metadata)
 }
 
-func responsesWebsocketPinnedAuthMatchesModel(auth *coreauth.Auth, modelName string, pinnedModelKey string, homeRuntime bool) bool {
+func (h *OpenAIResponsesAPIHandler) responsesWebsocketPinnedAuthMatchesModel(auth *coreauth.Auth, modelName string, pinnedModelKey string, homeRuntime bool) bool {
 	if auth == nil {
 		return false
 	}
-	providerSet, modelKey := responsesWebsocketProviderSetForModel(modelName)
+	// Routed turn models are concrete once the auto route is bound; the background
+	// context only matters for a bare probe of an unbound "auto".
+	resolvedModelName := h.responsesWebsocketResolvedModelName(context.Background(), modelName)
+	providerSet, modelKey := responsesWebsocketProviderSetForModel(resolvedModelName)
+	now := time.Now()
+	if !homeRuntime {
+		return h.responsesWebsocketAuthMatchesModel(auth, providerSet, resolvedModelName, modelKey, now)
+	}
 	providerKey := strings.ToLower(strings.TrimSpace(auth.Provider))
-	if !homeRuntime || len(providerSet) > 0 {
+	if len(providerSet) > 0 {
 		if _, ok := providerSet[providerKey]; !ok {
 			return false
 		}
 	}
-	if !responsesWebsocketAuthAvailableForModel(auth, modelKey, time.Now()) {
-		return false
-	}
+	return strings.EqualFold(strings.TrimSpace(pinnedModelKey), strings.TrimSpace(modelKey)) &&
+		responsesWebsocketAuthAvailableForModel(auth, modelKey, now)
+}
 
-	if homeRuntime {
-		return strings.EqualFold(strings.TrimSpace(pinnedModelKey), strings.TrimSpace(modelKey))
+// responsesWebsocketResolvedModelName resolves a bare "auto" request to the model of
+// its auto route. LTS routes "auto" per request through Manager.ResolveAutoRoute
+// (there is no registry-wide "first available model" fallback), so an auto route
+// that cannot be resolved stays unresolved and matches no provider here.
+func (h *OpenAIResponsesAPIHandler) responsesWebsocketResolvedModelName(ctx context.Context, modelName string) string {
+	if h == nil || h.AuthManager == nil || thinking.ParseSuffix(modelName).ModelName != "auto" {
+		return modelName
 	}
-	return registry.GetGlobalRegistry().ClientSupportsModel(auth.ID, modelKey)
+	_, resolved, errResolve := h.AuthManager.ResolveAutoRoute(ctx, modelName, nil)
+	if errResolve != nil || resolved == "" {
+		return modelName
+	}
+	return resolved
 }
 
 func responsesWebsocketProviderSetForModel(resolvedModelName string) (map[string]struct{}, string) {
 	parsed := thinking.ParseSuffix(resolvedModelName)
 	baseModel := strings.TrimSpace(parsed.ModelName)
-	providers := util.GetProviderName(baseModel)
-	if len(providers) == 0 && baseModel != resolvedModelName {
-		providers = util.GetProviderName(resolvedModelName)
-	}
+	providers := handlers.RegisteredModelProviders(resolvedModelName, baseModel)
 	providerSet := make(map[string]struct{}, len(providers))
 	for _, provider := range providers {
 		providerKey := strings.TrimSpace(strings.ToLower(provider))
@@ -180,7 +194,7 @@ func responsesWebsocketProviderSetForModel(resolvedModelName string) (map[string
 	return providerSet, modelKey
 }
 
-func responsesWebsocketAuthMatchesModel(auth *coreauth.Auth, providerSet map[string]struct{}, modelKey string, registryRef *registry.ModelRegistry, now time.Time) bool {
+func (h *OpenAIResponsesAPIHandler) responsesWebsocketAuthMatchesModel(auth *coreauth.Auth, providerSet map[string]struct{}, resolvedModelName, modelKey string, now time.Time) bool {
 	if auth == nil {
 		return false
 	}
@@ -188,7 +202,11 @@ func responsesWebsocketAuthMatchesModel(auth *coreauth.Auth, providerSet map[str
 	if _, ok := providerSet[providerKey]; !ok {
 		return false
 	}
-	if modelKey != "" && registryRef != nil && !registryRef.ClientSupportsModel(auth.ID, modelKey) {
+	if (providerKey == "copilot" || providerKey == "devin") && h.AuthManager != nil && !h.AuthManager.HomeEnabled() {
+		source := h.AuthManager.ResolveExecutionModel(auth, resolvedModelName)
+		return source != "" && responsesWebsocketAuthAvailableForModel(auth, source, now)
+	}
+	if modelKey != "" && !registry.GetGlobalRegistry().ClientSupportsModel(auth.ID, modelKey) {
 		return false
 	}
 	return responsesWebsocketAuthAvailableForModel(auth, modelKey, now)

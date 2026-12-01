@@ -713,6 +713,9 @@ func reconcileAuthFileCooldownState(auth *coreauth.Auth, now time.Time) (unavail
 	// Check per-model states.
 	hasSchedulableModels := false
 	allSchedulableBlocked := true
+	// LTS keeps model cooldowns out of the credential-level decision below; the
+	// flag only feeds the orphaned-unavailable guard from upstream.
+	hasActiveModelCooldown := false
 	hadAnyModelCooldown := false
 	for _, state := range auth.ModelStates {
 		if state == nil {
@@ -724,6 +727,10 @@ func reconcileAuthFileCooldownState(auth *coreauth.Auth, now time.Time) (unavail
 		hasSchedulableModels = true
 		if !state.NextRetryAfter.IsZero() || (state.Quota.Exceeded && !state.Quota.NextRecoverAt.IsZero()) {
 			hadAnyModelCooldown = true
+		}
+		if (!state.NextRetryAfter.IsZero() && state.NextRetryAfter.After(now)) ||
+			(state.Quota.Exceeded && !state.Quota.NextRecoverAt.IsZero() && state.Quota.NextRecoverAt.After(now)) {
+			hasActiveModelCooldown = true
 		}
 		if !isModelStateBlocked(state, now) {
 			allSchedulableBlocked = false
@@ -770,6 +777,13 @@ func reconcileAuthFileCooldownState(auth *coreauth.Auth, now time.Time) (unavail
 			statusMessage = ""
 		}
 		return false, status, statusMessage, time.Time{}
+	}
+
+	// Match selector.isAuthBlockedForModelForRequest: an enabled active credential
+	// with no cooldown deadline, no error status/message, and no unresolved auth
+	// or token failure must not be reported as permanently unavailable.
+	if !hasActiveCredCooldown && !hasActiveModelCooldown && coreauth.IsOrphanedAuthUnavailable(auth, now) {
+		return false, coreauth.StatusActive, "", time.Time{}
 	}
 
 	// If nextRetry is in the past, do not expose a past retry deadline.

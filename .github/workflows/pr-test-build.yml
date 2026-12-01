@@ -83,6 +83,28 @@ jobs:
           go test -race -count=1 ./...
           go vet ./...
           go build -buildmode=c-shared -o /tmp/cpa-provider-qoder.so .
+      - name: Test Copilot plugin and account routing
+        run: |
+          go -C examples/plugin/copilot/go test -count=1 ./...
+          go -C examples/plugin/copilot/go test -race -count=1 ./...
+          go -C examples/plugin/copilot/go vet ./...
+          go test -count=1 -v ./sdk/cliproxy -run '^TestCopilotPluginAccountRoutes$'
+      - name: Check out the released Copilot 0.1.4 source
+        uses: actions/checkout@v4
+        with:
+          ref: 3a087bbed8850ec5a6a4b7c67c8eed72fc36e21f
+          path: copilot-released-source
+          persist-credentials: false
+      - name: Run the candidate host with Copilot 0.1.4
+        env:
+          COPILOT_TEST_LIBRARY_VERSION: '0.1.4'
+          GO_WANT_COPILOT_DYNAMIC_LOAD: '1'
+          COPILOT_PLUGIN_LIBRARY: ${{ runner.temp }}/released-copilot/copilot-v0.1.4.so
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/released-copilot"
+          go -C copilot-released-source/examples/plugin/copilot/go build -buildmode=c-shared -o "$COPILOT_PLUGIN_LIBRARY" .
+          go -C examples/plugin/copilot/go test -count=1 -v -run '^TestDynamicCopilotPluginLoadHelper$' .
       - name: Set up Node for synthetic crypto parity
         uses: actions/setup-node@v4
         with:

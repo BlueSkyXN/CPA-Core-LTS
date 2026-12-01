@@ -417,6 +417,8 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		h.RequestXAIToken(c)
 	case "devin":
 		h.RequestDevinToken(c)
+	// LTS: "copilot" is served by the Copilot plugin's AuthProvider through the
+	// plugin branch below, so the built-in device flow stays unused.
 	case "meta":
 		h.RequestMetaToken(c)
 	default:

@@ -923,7 +923,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				providerKey = strings.ToLower(strings.TrimSpace(pinnedAuth.Provider))
 			}
 			state, hasState := pinnedAuthByProvider[providerKey]
-			if !ok || !hasState || state.authID != pinnedAuthID || !h.AuthManager.CheckAutoRouteAccount(executionParent, pinnedAuth) || !responsesWebsocketPinnedAuthMatchesModel(pinnedAuth, routedTurnModel, state.modelKey, homeRuntime) {
+			if !ok || !hasState || state.authID != pinnedAuthID || !h.AuthManager.CheckAutoRouteAccount(executionParent, pinnedAuth) || !h.responsesWebsocketPinnedAuthMatchesModel(pinnedAuth, routedTurnModel, state.modelKey, homeRuntime) {
 				pinnedAuthID = ""
 			}
 		}
@@ -933,7 +933,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				for providerKey := range providerSet {
 					state, ok := pinnedAuthByProvider[providerKey]
 					candidateAuth, homeRuntime, okAuth := sessionAuthByIDWithSource(state.authID)
-					if ok && okAuth && h.AuthManager.CheckAutoRouteAccount(executionParent, candidateAuth) && responsesWebsocketPinnedAuthMatchesModel(candidateAuth, routedTurnModel, state.modelKey, homeRuntime) {
+					if ok && okAuth && h.AuthManager.CheckAutoRouteAccount(executionParent, candidateAuth) && h.responsesWebsocketPinnedAuthMatchesModel(candidateAuth, routedTurnModel, state.modelKey, homeRuntime) {
 						pinnedAuthID = state.authID
 					} else {
 						delete(pinnedAuthByProvider, providerKey)
@@ -1011,7 +1011,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 									observedCompactionSupported = true
 									observedCompactionReplayAuthID = observedCompaction.authID
 								}
-							} else if h.AuthManager.CheckAutoRouteAccount(executionParent, compactionAuth) && responsesWebsocketPinnedAuthMatchesModel(compactionAuth, routedTurnModel, observedCompaction.modelKey, false) {
+							} else if h.AuthManager.CheckAutoRouteAccount(executionParent, compactionAuth) && h.responsesWebsocketPinnedAuthMatchesModel(compactionAuth, routedTurnModel, observedCompaction.modelKey, false) {
 								observedCompactionSupported = true
 								observedCompactionReplayAuthID = observedCompaction.authID
 							}

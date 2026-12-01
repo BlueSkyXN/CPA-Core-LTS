@@ -106,6 +106,9 @@ func (r *pluginRuntime) openNative(req rpcExecutorRequest) (*nativeExecution, ho
 			r.releaseNative(exec)
 		}
 	}()
+	if err := exec.validatePreviousResponse(req.ExecutorRequest, normalizePluginFormat(req.Format)); err != nil {
+		return nil, hostHTTPStreamResponse{}, err
+	}
 	cfg := exec.config
 	body, err := configuredNativePayload(req.ExecutorRequest, cfg)
 	if err != nil {
@@ -114,11 +117,13 @@ func (r *pluginRuntime) openNative(req rpcExecutorRequest) (*nativeExecution, ho
 	if cfg.CopilotAPIEndpoint == "" || validateDirectURL(cfg.CopilotAPIEndpoint, "copilot_api_endpoint") != nil {
 		return nil, hostHTTPStreamResponse{}, newPluginCallError("direct_endpoint_required", "Copilot API endpoint is not configured", http.StatusServiceUnavailable, false)
 	}
-	models, err := r.nativeModels(auth, req.HostCallbackID, cfg)
+	catalog, err := r.nativeCatalog(auth, req.HostCallbackID, cfg)
 	if err != nil {
 		return nil, hostHTTPStreamResponse{}, err
 	}
-	if !catalogAllowsMethod(models, req.Model, "chat") {
+	// The Chat path only serves models that advertise Chat; Messages- and
+	// Responses-only models are reached through their routed protocol instead.
+	if !catalogAllowsEndpoint(catalog, req.Model, "/chat/completions") {
 		return nil, hostHTTPStreamResponse{}, newPluginCallError("unsupported_model", "Copilot model is unavailable for chat", http.StatusBadRequest, false)
 	}
 	if exec.isCanceled() {
