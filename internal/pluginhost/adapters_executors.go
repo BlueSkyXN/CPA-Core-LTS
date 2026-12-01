@@ -3,6 +3,8 @@ package pluginhost
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,15 +14,19 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	"gopkg.in/yaml.v3"
 )
 
 type executorManager interface {
@@ -582,6 +588,8 @@ type executorAdapter struct {
 	path              string
 	version           string
 	provider          string
+	homeAuthProvider  string
+	homePlugin        *loadedPlugin
 	executor          pluginapi.ProviderExecutor
 	canceller         pluginapi.ExecutionCanceller
 	sessionCloser     pluginapi.ExecutionSessionCloser
@@ -594,6 +602,9 @@ type executorAdapter struct {
 func (a *executorAdapter) Identifier() string {
 	if a == nil {
 		return ""
+	}
+	if a.homeAuthProvider != "" {
+		return a.homeAuthProvider
 	}
 	return a.provider
 }
@@ -620,11 +631,18 @@ type preparedExecutorCall struct {
 	zcodeSignedReasoningHistory bool
 }
 
-func (a *executorAdapter) prepareExecutorCall(req coreexecutor.Request, opts coreexecutor.Options) (preparedExecutorCall, error) {
-	return a.prepareExecutorCallForAuth(context.Background(), nil, req, opts)
+func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecutor.Request, opts coreexecutor.Options) (preparedExecutorCall, error) {
+	return a.prepareExecutorCallForAuth(ctx, nil, req, opts)
 }
 
 func (a *executorAdapter) prepareExecutorCallForAuth(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (preparedExecutorCall, error) {
+	return a.prepareExecutorCallForAuthMode(ctx, auth, req, opts, false)
+}
+
+// prepareExecutorCallForAuthMode prepares a plugin call; countTokens marks a
+// token-count call, whose payload is never model-finalized (upstream contract:
+// a Gemini count payload relies on the request model as its fallback).
+func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options, countTokens bool) (preparedExecutorCall, error) {
 	var runtimeCfg *config.Config
 	if a.host != nil {
 		runtimeCfg = a.host.currentRuntimeConfig()
@@ -640,9 +658,13 @@ func (a *executorAdapter) prepareExecutorCallForAuth(ctx context.Context, auth *
 		return preparedExecutorCall{}, errOutput
 	}
 
+	grant, local := homeplugins.ExecutorGrant(ctx)
 	baseModel := strings.TrimSpace(req.Model)
+	if local {
+		baseModel = grant.Model
+	}
 	modelInfo := a.lookupPluginModelInfo(baseModel)
-	if parsed := thinking.ParseSuffix(req.Model); parsed.HasSuffix && modelInfo == nil {
+	if parsed := thinking.ParseSuffix(req.Model); !local && parsed.HasSuffix && modelInfo == nil {
 		baseModel = strings.TrimSpace(parsed.ModelName)
 		modelInfo = a.lookupPluginModelInfo(baseModel)
 	}
@@ -656,6 +678,14 @@ func (a *executorAdapter) prepareExecutorCallForAuth(ctx context.Context, auth *
 	translatedClaude := false
 	var zcodeReplay zcodeSearchReplay
 	if inputRequested != "" && inputRequested != inputFormat {
+		if local {
+			doc := ojson.NewDoc(req.Payload)
+			if inner := doc.Get("request"); inputRequested == sdktranslator.FormatGemini && inner.IsObject() && !doc.Get("contents").Exists() {
+				doc = ojson.NewDocString(inner.Raw)
+			}
+			setLocalExecutorBodyModel(doc, baseModel)
+			req.Payload = doc.Bytes()
+		}
 		var envelope sdktranslator.RequestEnvelope
 		var errEnvelope error
 		envelope, modelInfo, translatedClaude, zcodeReplay, errEnvelope = a.prepareTranslatedExecutorEnvelope(
@@ -671,22 +701,44 @@ func (a *executorAdapter) prepareExecutorCallForAuth(ctx context.Context, auth *
 		nativeReq.Payload = translated.Body
 		updatesChanged = translated.ConfigurationUpdatesChanged
 	}
-	hasPluginThinkingTarget := modelInfo != nil ||
+	_, hasResolvedModelInfo := coreauth.ResolvedModelInfo(req)
+	hasPluginThinkingTarget := hasResolvedModelInfo || modelInfo != nil ||
 		registry.LookupModelInfo(baseModel, a.provider) != nil ||
 		thinking.GetProviderApplier(a.provider) != nil
+	if local || hasPluginThinkingTarget {
+		nativeReq.Model = baseModel
+	}
 	originalTranslated := nativeReq.Payload
 	doc := ojson.NewDoc(nativeReq.Payload)
-	if hasPluginThinkingTarget && baseModel != "" && doc.Get("model").Exists() {
-		_ = helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+	if local {
+		setLocalExecutorBodyModel(doc, baseModel)
+		original := ojson.NewDoc(opts.OriginalRequest)
+		setLocalExecutorBodyModel(original, baseModel)
+		nativeOpts.OriginalRequest = original.Bytes()
+	} else if (hasPluginThinkingTarget || a.homeAuthProvider != "") && nativeReq.Model != "" && doc.Get("model").Exists() {
+		_ = helps.SetStringIfDifferentDoc(doc, "model", nativeReq.Model)
 	}
-	if doc.Len() > 0 {
+	// A Home-local Gemini call may wrap the body in a "request" envelope; thinking
+	// and payload rules then address the inner document.
+	innerRequest := doc.Get("request")
+	wrappedGemini := inputFormat == sdktranslator.FormatGemini && innerRequest.IsObject() && !doc.Get("contents").Exists()
+	thinkingDoc := doc
+	if local && wrappedGemini {
+		thinkingDoc = ojson.NewDocString(innerRequest.Raw)
+	}
+	if thinkingDoc.Len() > 0 {
 		var errThinking error
-		doc, errThinking = a.applyPreparedExecutorThinking(
-			doc, runtimeCfg, req, opts, nativeReq.Payload,
+		thinkingDoc, errThinking = a.applyPreparedExecutorThinking(
+			thinkingDoc, runtimeCfg, req, opts, nativeReq.Payload,
 			inputRequested, inputFormat, modelInfo, translatedClaude, updatesChanged,
 		)
 		if errThinking != nil {
 			return preparedExecutorCall{}, errThinking
+		}
+	}
+	if thinkingDoc != doc {
+		if errSet := doc.SetRaw("request", thinkingDoc.String()); errSet != nil {
+			return preparedExecutorCall{}, errSet
 		}
 	}
 	// Payload rules match the suffix-free model and canonical client format.
@@ -701,7 +753,7 @@ func (a *executorAdapter) prepareExecutorCallForAuth(ctx context.Context, auth *
 				finalizeOpts.Metadata = mergeExecutorMetadata(req.Metadata, opts.Metadata)
 			}
 			root := ""
-			if inputFormat == sdktranslator.FormatAntigravity {
+			if inputFormat == sdktranslator.FormatAntigravity || wrappedGemini {
 				root = "request"
 			}
 			finalize := helps.NewPayloadFinalizer(cfg, a.provider, baseModel, inputFormat.String(), root, originalTranslated, req, finalizeOpts, auth)
@@ -711,8 +763,19 @@ func (a *executorAdapter) prepareExecutorCallForAuth(ctx context.Context, auth *
 	if hasPluginThinkingTarget {
 		nativeReq.Model = baseModel
 	}
-	if err := finalizePluginModel(doc, inputFormat, nativeReq.Model, originalTranslated, auth != nil); err != nil {
-		return preparedExecutorCall{}, err
+	// A Home-local payload rule that moved the body model away from the granted one is
+	// left visible: upstream's grant validation rejects it (local_executor_model_changed)
+	// instead of the LTS approved-model restore silently rewriting the request.
+	restorePluginModel := true
+	if local {
+		if current := doc.Get("model"); current.Type == ojson.String && current.String() != "" && current.String() != nativeReq.Model {
+			restorePluginModel = false
+		}
+	}
+	if restorePluginModel && !countTokens {
+		if err := finalizePluginModel(doc, inputFormat, nativeReq.Model, originalTranslated, auth != nil); err != nil {
+			return preparedExecutorCall{}, err
+		}
 	}
 	if doc.Len() > 0 {
 		nativeReq.Payload = doc.Bytes()
@@ -955,8 +1018,11 @@ func (a *executorAdapter) Execute(ctx context.Context, auth *coreauth.Auth, req 
 }
 
 func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (resp coreexecutor.Response, attribution *pluginapi.UsageAttribution, err error) {
-	if a == nil || a.executor == nil || a.host.isPluginFused(a.pluginID) || !a.host.pluginIdentityCurrent(a.pluginID, a.path, a.version) {
-		return coreexecutor.Response{}, nil, fmt.Errorf("plugin executor %s is unavailable", a.Identifier())
+	if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
+		if _, local := homeplugins.ExecutorGrant(ctx); local {
+			errAvailable = a.homeExecutorUnavailableError()
+		}
+		return coreexecutor.Response{}, nil, errAvailable
 	}
 	var reporter *helps.UsageReporter
 	defer func() {
@@ -964,10 +1030,18 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 			a.host.fusePlugin(a.pluginID, "Executor.Execute", recovered)
 			resp = coreexecutor.Response{}
 			attribution = nil
+			if a.homeAuthProvider != "" {
+				err = a.homeExecutorUnavailableError()
+				return
+			}
 			err = fmt.Errorf("plugin executor %s panic: %v", a.Identifier(), recovered)
 			if reporter != nil {
 				reporter.PublishFailure(ctx, err)
 			}
+			return
+		}
+		if errLifecycle := a.homeExecutorLifecycleError(err); errLifecycle != nil {
+			err = errLifecycle
 			return
 		}
 		if err != nil && reporter != nil {
@@ -979,10 +1053,20 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 	if errPrepare != nil {
 		return coreexecutor.Response{}, nil, errPrepare
 	}
-	pluginReq := buildExecutorRequest(a.host, a.provider, auth, prepared.req, prepared.opts)
+	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
 			return coreexecutor.Response{}, nil, errReady
+		}
+	}
+	if auth == nil {
+		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
+			return coreexecutor.Response{}, nil, errLocal
+		}
+	}
+	if a.homeAuthProvider != "" {
+		if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
+			return coreexecutor.Response{}, nil, errAvailable
 		}
 	}
 	if ctx != nil && ctx.Err() != nil {
@@ -1002,11 +1086,14 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		errExecute = ctx.Err()
 	}
 	if errExecute != nil {
-		if reporter != nil {
+		errReturn := a.homeLocalExecutorError(ctx, errExecute)
+		// A Home lifecycle rejection (quiesce / closed client) never reached the plugin
+		// and settles no account usage; every other RPC failure is published here.
+		if a.homeExecutorLifecycleError(errReturn) == nil && reporter != nil {
 			partial.publishFailure(ctx, reporter, errExecute)
-			reporter = nil // The RPC failure path owns publication, including a deferred cancellation settlement.
 		}
-		return coreexecutor.Response{}, nil, errExecute
+		reporter = nil // The RPC failure path owns publication, including a deferred cancellation settlement.
+		return coreexecutor.Response{}, nil, errReturn
 	}
 	internallogging.SetResponseHeaders(ctx, cloneHeader(pluginResp.Headers))
 	if reporter != nil {
@@ -1034,8 +1121,11 @@ func (a *executorAdapter) ExecuteStream(ctx context.Context, auth *coreauth.Auth
 }
 
 func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (result *coreexecutor.StreamResult, attribution *pluginapi.UsageAttribution, err error) {
-	if a == nil || a.executor == nil || a.host.isPluginFused(a.pluginID) || !a.host.pluginIdentityCurrent(a.pluginID, a.path, a.version) {
-		return nil, nil, fmt.Errorf("plugin executor %s is unavailable", a.Identifier())
+	if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
+		if _, local := homeplugins.ExecutorGrant(ctx); local {
+			errAvailable = a.homeExecutorUnavailableError()
+		}
+		return nil, nil, errAvailable
 	}
 	var reporter *helps.UsageReporter
 	defer func() {
@@ -1043,10 +1133,18 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 			a.host.fusePlugin(a.pluginID, "Executor.ExecuteStream", recovered)
 			result = nil
 			attribution = nil
+			if a.homeAuthProvider != "" {
+				err = a.homeExecutorUnavailableError()
+				return
+			}
 			err = fmt.Errorf("plugin executor %s stream panic: %v", a.Identifier(), recovered)
 			if reporter != nil {
 				reporter.PublishFailure(ctx, err)
 			}
+			return
+		}
+		if errLifecycle := a.homeExecutorLifecycleError(err); errLifecycle != nil {
+			err = errLifecycle
 			return
 		}
 		if err != nil && reporter != nil {
@@ -1058,10 +1156,20 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 	if errPrepare != nil {
 		return nil, nil, errPrepare
 	}
-	pluginReq := buildExecutorRequest(a.host, a.provider, auth, prepared.req, prepared.opts)
+	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
 			return nil, nil, errReady
+		}
+	}
+	if auth == nil {
+		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
+			return nil, nil, errLocal
+		}
+	}
+	if a.homeAuthProvider != "" {
+		if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
+			return nil, nil, errAvailable
 		}
 	}
 	if ctx != nil && ctx.Err() != nil {
@@ -1098,10 +1206,13 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		return nil, nil, ctx.Err()
 	}
 	if errExecuteStream != nil {
-		if reporter != nil {
+		errReturn := a.homeLocalExecutorError(ctx, errExecuteStream)
+		// A Home lifecycle rejection (quiesce / closed client) never reached the plugin
+		// and settles no account usage; every other RPC failure is published here.
+		if a.homeExecutorLifecycleError(errReturn) == nil && reporter != nil {
 			reporter.PublishFailure(ctx, errExecuteStream)
 		}
-		return nil, nil, errExecuteStream
+		return nil, nil, errReturn
 	}
 	// 插件调用已返回，建流桥接解除；后续请求取消由跟随请求 ctx 的转换协程处理。
 	if stopCallerBridge != nil {
@@ -1208,25 +1319,42 @@ func (a *executorAdapter) Refresh(ctx context.Context, auth *coreauth.Auth) (ref
 }
 
 func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (resp coreexecutor.Response, err error) {
-	if a == nil || a.executor == nil || a.host.isPluginFused(a.pluginID) || !a.host.pluginIdentityCurrent(a.pluginID, a.path, a.version) {
-		return coreexecutor.Response{}, fmt.Errorf("plugin executor %s is unavailable", a.Identifier())
+	if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
+		if _, local := homeplugins.ExecutorGrant(ctx); local {
+			errAvailable = a.homeExecutorUnavailableError()
+		}
+		return coreexecutor.Response{}, errAvailable
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			a.host.fusePlugin(a.pluginID, "Executor.CountTokens", recovered)
 			resp = coreexecutor.Response{}
+			if a.homeAuthProvider != "" {
+				err = a.homeExecutorUnavailableError()
+				return
+			}
 			err = fmt.Errorf("plugin executor %s count tokens panic: %v", a.Identifier(), recovered)
 		}
 	}()
 
-	prepared, errPrepare := a.prepareExecutorCallForAuth(ctx, auth, req, opts)
+	prepared, errPrepare := a.prepareExecutorCallForAuthMode(ctx, auth, req, opts, true)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, errPrepare
 	}
-	pluginReq := buildExecutorRequest(a.host, a.provider, auth, prepared.req, prepared.opts)
+	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
 			return coreexecutor.Response{}, errReady
+		}
+	}
+	if auth == nil {
+		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
+			return coreexecutor.Response{}, errLocal
+		}
+	}
+	if a.homeAuthProvider != "" {
+		if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
+			return coreexecutor.Response{}, errAvailable
 		}
 	}
 	if ctx != nil && ctx.Err() != nil {
@@ -1239,7 +1367,17 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 		return coreexecutor.Response{}, ctx.Err()
 	}
 	if errCountTokens != nil {
-		return coreexecutor.Response{}, errCountTokens
+		if errLifecycle := a.homeExecutorLifecycleError(errCountTokens); errLifecycle != nil {
+			return coreexecutor.Response{}, errLifecycle
+		}
+		if a.homeAuthProvider != "" {
+			switch clienterror.HTTPStatusFromError(errCountTokens) {
+			case http.StatusUnauthorized, http.StatusTooManyRequests:
+				usageCtx := usage.WithGenerate(ctx, false)
+				a.newUsageReporter(usageCtx, auth, req.Model).PublishFailure(usageCtx, errCountTokens)
+			}
+		}
+		return coreexecutor.Response{}, a.homeLocalExecutorError(ctx, errCountTokens)
 	}
 	var payload []byte
 	translatedTokenCount := false
@@ -1414,7 +1552,7 @@ func mergeExecutorMetadata(reqMetadata, optsMetadata map[string]any) map[string]
 	return merged
 }
 
-func mapExecutorStreamChunks(ctx context.Context, in <-chan pluginapi.ExecutorStreamChunk) <-chan coreexecutor.StreamChunk {
+func (a *executorAdapter) mapExecutorStreamChunks(ctx context.Context, in <-chan pluginapi.ExecutorStreamChunk) <-chan coreexecutor.StreamChunk {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1436,7 +1574,7 @@ func mapExecutorStreamChunks(ctx context.Context, in <-chan pluginapi.ExecutorSt
 				}
 				mapped = coreexecutor.StreamChunk{
 					Payload: bytes.Clone(chunk.Payload),
-					Err:     chunk.Err,
+					Err:     a.homeLocalExecutorError(ctx, chunk.Err),
 				}
 			}
 			select {
@@ -1447,4 +1585,122 @@ func mapExecutorStreamChunks(ctx context.Context, in <-chan pluginapi.ExecutorSt
 		}
 	}()
 	return out
+}
+
+func (a *executorAdapter) executionAvailabilityError(auth *coreauth.Auth) error {
+	if a != nil && a.homeAuthProvider != "" {
+		if a.executor != nil && strings.EqualFold(strings.TrimSpace(authProvider(auth)), a.homeAuthProvider) &&
+			a.host.homeExecutorAvailable(a.pluginID, a.homePlugin, a.homeAuthProvider) {
+			return nil
+		}
+		return a.homeExecutorUnavailableError()
+	}
+	if a != nil && a.executor != nil && !a.host.isPluginFused(a.pluginID) && a.host.pluginIdentityCurrent(a.pluginID, a.path, a.version) {
+		return nil
+	}
+	return fmt.Errorf("plugin executor %s is unavailable", a.Identifier())
+}
+
+func (a *executorAdapter) homeExecutorLifecycleError(err error) error {
+	if err == nil || a.homeAuthProvider == "" {
+		return nil
+	}
+	if localErr, ok := errors.AsType[*coreauth.Error](err); ok && localErr != nil && localErr.Code == coreauth.ErrorCodeHomeExecutorPluginUnavailable {
+		return err
+	}
+	// Unload or quiesce can race with the last availability check before RPC.
+	var pluginErr rpcError
+	if errors.Is(err, errPluginClientClosed) || (errors.As(err, &pluginErr) && pluginErr.Code == "plugin_quiesced") {
+		return coreauth.WithCause(a.homeExecutorUnavailableError(), err)
+	}
+	return nil
+}
+
+func (a *executorAdapter) homeExecutorUnavailableError() *coreauth.Error {
+	message := fmt.Sprintf("plugin executor %q is unavailable", a.pluginID)
+	if a.homeAuthProvider != "" {
+		message = fmt.Sprintf("%s for Home credential provider %q", message, a.homeAuthProvider)
+	}
+	return &coreauth.Error{
+		Code:       coreauth.ErrorCodeHomeExecutorPluginUnavailable,
+		Message:    message,
+		HTTPStatus: http.StatusServiceUnavailable,
+	}
+}
+
+func (a *executorAdapter) validateHomeLocalExecutorRequest(ctx context.Context, req pluginapi.ExecutorRequest) error {
+	grant, local := homeplugins.ExecutorGrant(ctx)
+	if !local {
+		return nil
+	}
+	modelChanged := &coreauth.Error{Code: "local_executor_model_changed", Message: "plugin payload changes the model authorized by Home", HTTPStatus: http.StatusBadRequest}
+	if req.Model != grant.Model {
+		return modelChanged
+	}
+	for _, body := range [][]byte{req.Payload, req.OriginalRequest} {
+		doc := ojson.NewDoc(body)
+		for _, path := range []string{"model", "request.model"} {
+			if value := doc.Get(path).String(); value != "" && value != grant.Model {
+				return modelChanged
+			}
+		}
+	}
+	a.host.mu.Lock()
+	loaded := a.homePlugin
+	matches := loaded != nil && a.host.loaded[a.pluginID] == loaded && !loaded.homeSuspended
+	_, fused := a.host.fused[a.pluginID]
+	var configYAML []byte
+	if matches {
+		configYAML = loaded.configYAML
+	}
+	a.host.mu.Unlock()
+
+	var values map[string]any
+	errDecode := yaml.Unmarshal(configYAML, &values)
+	raw, errMarshal := yaml.Marshal(values)
+	if !grant.Valid() || !matches || fused || errDecode != nil || errMarshal != nil ||
+		fmt.Sprintf("%x", sha256.Sum256(raw)) != grant.ConfigDigest {
+		return a.homeExecutorUnavailableError()
+	}
+	return nil
+}
+
+func (a *executorAdapter) homeLocalExecutorError(ctx context.Context, err error) error {
+	if _, local := homeplugins.ExecutorGrant(ctx); !local || err == nil {
+		return err
+	}
+	var coded interface{ ErrorCode() string }
+	if errors.As(err, &coded) {
+		switch coded.ErrorCode() {
+		case "authentication_required":
+			return coreauth.WithCause(&coreauth.Error{
+				Code: coded.ErrorCode(), Message: err.Error(), HTTPStatus: http.StatusServiceUnavailable,
+			}, err)
+		case "plugin_quiesced":
+			return coreauth.WithCause(a.homeExecutorUnavailableError(), err)
+		}
+	}
+	if errors.Is(err, errPluginClientClosed) {
+		return coreauth.WithCause(a.homeExecutorUnavailableError(), err)
+	}
+	return err
+}
+
+func setLocalExecutorBodyModel(doc *ojson.Doc, model string) {
+	for _, path := range []string{"model", "request.model"} {
+		if doc.Get(path).Exists() {
+			_ = helps.SetStringIfDifferentDoc(doc, path, model)
+		}
+	}
+}
+
+func (a *executorAdapter) newUsageReporter(ctx context.Context, auth *coreauth.Auth, model string) *helps.UsageReporter {
+	if auth == nil {
+		return nil
+	}
+	modelName := strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
+	if modelName == "" {
+		modelName = model
+	}
+	return helps.NewExecutorUsageReporter(ctx, a, modelName, auth)
 }

@@ -1091,7 +1091,7 @@ func (a *executorAdapter) settleAndTranslateExecutorStream(
 			parent = context.Background()
 		}
 		chunks := a.translateClaudePluginStream(parent, cancelStream, pluginReq, prepared, reporter, pluginResp.Chunks, cancelStreamToPlugin)
-		return &coreexecutor.StreamResult{Headers: cloneHeader(pluginResp.Headers), Chunks: mapExecutorStreamChunks(parent, chunks)}
+		return &coreexecutor.StreamResult{Headers: cloneHeader(pluginResp.Headers), Chunks: a.mapExecutorStreamChunks(parent, chunks)}
 	}
 	if !a.executorStreamPassthrough(prepared) {
 		// 所有非直通流（跨格式、同格式 OpenAIResponse、含流转换器或响应 hook 的同格式）
@@ -1105,14 +1105,14 @@ func (a *executorAdapter) settleAndTranslateExecutorStream(
 			convCtx = helps.WithUsageReporter(ctx, reporter)
 		}
 		translated := a.translateExecutorStreamChunksWithUsage(convCtx, prepared, pluginChunks, reporter, cancelStream)
-		return &coreexecutor.StreamResult{Headers: cloneHeader(pluginResp.Headers), Chunks: mapExecutorStreamChunks(ctx, translated)}
+		return &coreexecutor.StreamResult{Headers: cloneHeader(pluginResp.Headers), Chunks: a.mapExecutorStreamChunks(ctx, translated)}
 	}
 	rawPluginChunks := observeFormalPluginStreamUsage(streamCtx, reporter, prepared.outputFormat, pluginResp.Chunks)
 	pluginChunks := a.watchExecutorStreamCancellationShared(streamCtx, pluginReq, rawPluginChunks, cancelStreamToPlugin)
 	return &coreexecutor.StreamResult{
 		Headers: cloneHeader(pluginResp.Headers),
 		// 转换协程同样跟随请求 ctx：客户端取消要能终止转换与上游执行。
-		Chunks: mapExecutorStreamChunks(ctx, a.translateExecutorStreamChunksWithUsage(ctx, prepared, pluginChunks, nil, cancelStream)),
+		Chunks: a.mapExecutorStreamChunks(ctx, a.translateExecutorStreamChunksWithUsage(ctx, prepared, pluginChunks, nil, cancelStream)),
 	}
 }
 

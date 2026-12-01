@@ -34,6 +34,8 @@ type ConvertAnthropicResponseToOpenAIParams struct {
 	// Tool calls accumulator for streaming
 	ToolCallsAccumulator map[int]*ToolCallAccumulator
 	NextToolCallIndex    int
+	ToolNameMap          map[string]string
+	ToolNameMapResolved  bool
 }
 
 type claudeUsageTokens struct {
@@ -112,6 +114,53 @@ func effectiveChatResponseModel(servedModel, requestedModel string) string {
 		return servedModel
 	}
 	return requestedModel
+}
+
+func buildClaudeOpenAIToolNameRestoreMap(originalRequestRawJSON []byte) map[string]string {
+	if len(originalRequestRawJSON) == 0 {
+		return nil
+	}
+	tools := util.ParseGJSONBytesNoCopy(originalRequestRawJSON).Get("tools")
+	if !tools.IsArray() {
+		return nil
+	}
+	var restore map[string]string
+	tools.ForEach(func(_, tool ojson.Result) bool {
+		if tool.Get("type").String() != "function" {
+			return true
+		}
+		orig := tool.Get("function.name").String()
+		if orig == "" {
+			return true
+		}
+		sanitized := util.SanitizeClaudeFunctionName(orig)
+		if restore == nil {
+			restore = make(map[string]string)
+		}
+		if _, exists := restore[sanitized]; !exists {
+			restore[strings.Clone(sanitized)] = strings.Clone(orig)
+		}
+		return true
+	})
+	return restore
+}
+
+func restoreClaudeOpenAIToolName(name string, restoreMap map[string]string) string {
+	if orig, ok := restoreMap[name]; ok && orig != "" {
+		return orig
+	}
+	return name
+}
+
+func formatClaudeErrorToOpenAI(root ojson.Result) ([]byte, bool) {
+	errorData := root.Get("error")
+	if !errorData.Exists() {
+		return nil, false
+	}
+	errorDoc := ojson.NewDoc([]byte(`{"error":{"message":"","type":""}}`))
+	_ = errorDoc.Set("error.message", errorData.Get("message").String())
+	_ = errorDoc.Set("error.type", errorData.Get("type").String())
+	return errorDoc.Bytes(), true
 }
 
 // ConvertClaudeResponseToOpenAI converts Claude Code streaming response format to OpenAI Chat Completions format.
@@ -248,8 +297,12 @@ func ConvertClaudeResponseToOpenAI(ctx context.Context, modelName string, origin
 
 			if blockType == "tool_use" {
 				// Start of tool call - initialize accumulator to track arguments
+				if !p.ToolNameMapResolved {
+					p.ToolNameMap = buildClaudeOpenAIToolNameRestoreMap(originalRequestRawJSON)
+					p.ToolNameMapResolved = true
+				}
 				toolCallID := strings.Clone(contentBlock.Get("id").String())
-				toolName := strings.Clone(contentBlock.Get("name").String())
+				toolName := strings.Clone(restoreClaudeOpenAIToolName(contentBlock.Get("name").String(), p.ToolNameMap))
 				index := int(root.Get("index").Int())
 
 				if (*param).(*ConvertAnthropicResponseToOpenAIParams).ToolCallsAccumulator == nil {
@@ -399,11 +452,8 @@ func ConvertClaudeResponseToOpenAI(ctx context.Context, modelName string, origin
 
 	case "error":
 		// Error event - format and return error response
-		if errorData := root.Get("error"); errorData.Exists() {
-			errorDoc := ojson.NewDoc([]byte(`{"error":{"message":"","type":""}}`))
-			_ = errorDoc.Set("error.message", errorData.Get("message").String())
-			_ = errorDoc.Set("error.type", errorData.Get("type").String())
-			return [][]byte{errorDoc.Bytes()}
+		if errBytes, ok := formatClaudeErrorToOpenAI(root); ok {
+			return [][]byte{errBytes}
 		}
 		return [][]byte{}
 
@@ -454,6 +504,17 @@ func ConvertClaudeResponseToOpenAINonStream(_ context.Context, modelName string,
 			checked.Err = claudecommon.PluginResponseError()
 		}
 		return nil
+	}
+	// Upstream (v8.1.8): a native JSON error payload is rendered as an OpenAI error
+	// object instead of a fabricated completion. LTS plugin responses keep their
+	// fail-loud contract (TestChatMessageJSONRejectsMalformed): an error payload from
+	// a plugin is a malformed response, so only non-plugin calls take this path.
+	if checked == nil && ojson.ValidBytes(rawJSON) {
+		if root := util.ParseGJSONBytesNoCopy(rawJSON); root.Get("type").String() == "error" {
+			if errBytes, ok := formatClaudeErrorToOpenAI(root); ok {
+				return errBytes
+			}
+		}
 	}
 	// LTS: validate plugin message payloads before any normalization so
 	// malformed plugin responses stay request-scoped conversion failures.
@@ -628,6 +689,11 @@ func ConvertClaudeResponseToOpenAINonStream(_ context.Context, modelName string,
 				}
 				usageTokens.Merge(usage)
 			}
+
+		case "error":
+			if errBytes, ok := formatClaudeErrorToOpenAI(root); ok {
+				return errBytes
+			}
 		}
 	}
 
@@ -664,6 +730,7 @@ func ConvertClaudeResponseToOpenAINonStream(_ context.Context, modelName string,
 
 	// Set tool calls if any were accumulated during processing
 	if len(toolCallsAccumulator) > 0 {
+		toolNameMap := buildClaudeOpenAIToolNameRestoreMap(originalRequestRawJSON)
 		toolCallsCount := 0
 		maxIndex := -1
 		for index := range toolCallsAccumulator {
@@ -693,7 +760,7 @@ func ConvertClaudeResponseToOpenAINonStream(_ context.Context, modelName string,
 
 			_ = outDoc.Set(idPath, accumulator.ID)
 			_ = outDoc.Set(typePath, "function")
-			_ = outDoc.Set(namePath, accumulator.Name)
+			_ = outDoc.Set(namePath, restoreClaudeOpenAIToolName(accumulator.Name, toolNameMap))
 			_ = outDoc.Set(argumentsPath, arguments)
 			toolCallsCount++
 		}

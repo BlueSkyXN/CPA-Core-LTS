@@ -101,8 +101,12 @@ func (l *authAutoRefreshLoop) worker(ctx context.Context) {
 			if job == nil {
 				continue
 			}
-			if l.manager.beginRefreshJob(ctx, job) {
-				_, _ = l.manager.refreshAuthForRequestAtVersion(ctx, job.id, "", job.registrationEpoch, job.credentialVersion)
+			if release, ok := l.manager.beginAutoRefreshJob(ctx, job); ok {
+				func() {
+					defer release()
+					refreshCtx := withAutoRefreshPersistDone(ctx, release)
+					_, _ = l.manager.refreshAuthForRequestAtVersion(refreshCtx, job.id, "", job.registrationEpoch, job.credentialVersion)
+				}()
 			}
 			l.manager.finishRefreshJob(job, time.Time{}, false)
 		}

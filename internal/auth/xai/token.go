@@ -1,6 +1,7 @@
 package xai
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -49,20 +50,15 @@ func (ts *TokenStorage) SaveTokenToFile(authFilePath string) (err error) {
 		return fmt.Errorf("xai token storage: merge metadata: %w", errMerge)
 	}
 
-	file, err := misc.OpenCredentialFile(authFilePath)
-	if err != nil {
-		return fmt.Errorf("xai token storage: create token file: %w", err)
-	}
-	defer func() {
-		if errClose := file.Close(); errClose != nil && err == nil {
-			err = fmt.Errorf("xai token storage: close token file: %w", errClose)
-		}
-	}()
-
-	encoder := json.NewEncoder(file)
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
 	encoder.SetIndent("", "  ")
-	if err = encoder.Encode(data); err != nil {
-		return fmt.Errorf("xai token storage: write token file: %w", err)
+	if errEncode := encoder.Encode(data); errEncode != nil {
+		return fmt.Errorf("xai token storage: encode token file: %w", errEncode)
+	}
+
+	if errWrite := misc.WriteFileAtomic(authFilePath, buf.Bytes(), 0o600); errWrite != nil {
+		return fmt.Errorf("xai token storage: write token file: %w", errWrite)
 	}
 	return nil
 }
