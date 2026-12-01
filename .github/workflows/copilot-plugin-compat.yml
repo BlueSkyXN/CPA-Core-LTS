@@ -9,12 +9,15 @@ on:
     paths:
       - '.github/workflows/copilot-plugin-compat.yml'
       - 'internal/pluginhost/**'
+      - 'internal/registry/**'
       - 'sdk/pluginabi/**'
       - 'sdk/pluginapi/**'
-      - 'sdk/cliproxy/usage/**'
+      - 'sdk/cliproxy/**'
       - 'sdk/auth/**'
       - 'examples/plugin/copilot/**'
       - 'test/copilot_plugin_compat_test.go'
+      - 'go.mod'
+      - 'go.sum'
 
 permissions:
   contents: read
@@ -27,6 +30,7 @@ jobs:
       - name: Checkout candidate head
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -58,4 +62,7 @@ jobs:
         run: |
           set -euo pipefail
           test -s "$CPA_COPILOT_COMPAT_LIBRARY"
-          go test -count=1 -timeout=15m -v ./test -run '^TestCopilotPluginCompat$'
+          events="$RUNNER_TEMP/copilot-compat/events.jsonl"
+          go test -json -count=1 -timeout=15m -run '^TestCopilotPluginCompat$' ./test | tee "$events"
+          jq -es 'map(select(.Test == "TestCopilotPluginCompat") | .Action)
+            | (index("run") != null) and (index("pass") != null)' "$events"
