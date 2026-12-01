@@ -3211,7 +3211,10 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		return nil, nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
 	now := time.Now()
+	// All pools read after unlocking need a consistent snapshot of mutable auth state.
 	candidates = cloneAuthSlice(candidates)
+	affinitySnapshots := cloneAuthSlice(affinityCandidates)
+	accountingSnapshots := cloneAuthSlice(accountingCandidates)
 	m.mu.RUnlock()
 	candidates, errAvailable := m.filterCodexRateLimitContinuityCandidates(candidates, model, opts)
 	if errAvailable != nil {
@@ -3233,20 +3236,15 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			errAvailable = errSelector
 		}
 	}
-	// LTS lock discipline: the manager RLock is already released above before
-	// the continuity filter, so the accounting pool is computed unlocked.
 	var accountingAuths []*Auth
 	if trackPinnedAccounting && len(candidates) > 0 && errAvailable == nil {
-		fullAvailable, _, errAccounting := m.availableAuthsForSelector(ctx, selector, accountingCandidates, "mixed", model, now, true, opts.Headers)
+		fullAvailable, _, errAccounting := m.availableAuthsForSelector(ctx, selector, accountingSnapshots, "mixed", model, now, true, opts.Headers)
 		if errAccounting != nil {
 			m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errAccounting)
 			return nil, nil, "", errAccounting
 		}
 		accountingAuths = fullAvailable
 	}
-	// LTS lock discipline: the manager RLock was already released above before the
-	// continuity filter, so only the snapshot is taken here (no second unlock).
-	affinitySnapshots := cloneAuthSlice(affinityCandidates)
 
 	selected, handled, excluded, errPick := m.pickViaPluginScheduler(ctx, pluginScheduler, "mixed", providers, model, opts, tried, available)
 	effectiveTried := mergeTriedAuthIDs(tried, excluded)
