@@ -2,6 +2,8 @@ package helps
 
 import (
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
@@ -250,5 +252,88 @@ func TestNormalizeCopilotRequestPlainTextContent(t *testing.T) {
 				t.Fatalf("expected original content array, got %s", got.Raw)
 			}
 		})
+	}
+}
+
+func TestCopilotResponsesStreamDeliversTerminalItemsOnce(t *testing.T) {
+	const message = `{"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"alpha beta"}]}`
+	const tool = `{"type":"function_call","id":"f","call_id":"call_1","name":"lookup","arguments":"{\"city\":\"Paris\"}"}`
+	const messageDone = `{"type":"response.output_item.done","output_index":0,"item":` + message + `}`
+	const toolDone = `{"type":"response.output_item.done","output_index":1,"item":` + tool + `}`
+	const textPrefix = `{"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"m","delta":"alpha "}`
+	const toolAdded = `{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"f","call_id":"call_1","name":"lookup","arguments":""}}`
+	const argsPrefix = `{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"f","delta":"{\"city\":"}`
+	const argsDone = `{"type":"response.function_call_arguments.done","output_index":1,"item_id":"f","arguments":"{\"city\":\"Paris\"}"}`
+	for _, client := range []translator.Format{translator.FormatOpenAI, translator.FormatClaude} {
+		for _, tc := range []struct {
+			name   string
+			prefix []string
+		}{
+			{"terminal_only", nil},
+			{"streamed_text", []string{messageDone}},
+			{"streamed_tool", []string{toolDone}},
+			{"streamed_both", []string{messageDone, toolDone}},
+			{"announced_tool", []string{toolAdded}},
+			{"unkeyed_text", []string{`{"type":"response.output_text.delta","delta":"alpha beta"}`}},
+			{"partial_text", []string{textPrefix}},
+			{"partial_text_item_done", []string{textPrefix, messageDone}},
+			{"partial_tool", []string{toolAdded, argsPrefix}},
+			{"partial_tool_arguments_done", []string{toolAdded, argsPrefix, argsDone, toolDone}},
+			{"partial_tool_item_done", []string{toolAdded, argsPrefix, toolDone}},
+		} {
+			t.Run(client.String()+"/"+tc.name, func(t *testing.T) {
+				var state any
+				var text, arguments strings.Builder
+				var tools, stops []string
+				observe := func(data []byte) {
+					r := ojson.ParseBytes(data)
+					if client == translator.FormatOpenAI {
+						text.WriteString(r.Get("choices.0.delta.content").String())
+						for _, call := range r.Get("choices.0.delta.tool_calls").Array() {
+							if name := call.Get("function.name").String(); name != "" {
+								tools = append(tools, name)
+							}
+							arguments.WriteString(call.Get("function.arguments").String())
+						}
+						if stop := r.Get("choices.0.finish_reason").String(); stop != "" {
+							stops = append(stops, stop)
+						}
+					} else {
+						text.WriteString(r.Get("delta.text").String())
+						arguments.WriteString(r.Get("delta.partial_json").String())
+						if name := r.Get("content_block.name").String(); name != "" {
+							tools = append(tools, name)
+						}
+						if stop := r.Get("delta.stop_reason").String(); stop != "" {
+							stops = append(stops, stop)
+						}
+					}
+				}
+				events := []string{`{"type":"response.created","response":{"id":"r","status":"in_progress","output":[]}}`}
+				events = append(events, tc.prefix...)
+				events = append(events, `{"type":"response.completed","response":{"id":"r","status":"completed","output":[`+message+`,`+tool+`]}}`)
+				for _, event := range events {
+					chunks := CopilotTranslationRegistry(client, translator.FormatOpenAIResponse).TranslateStream(t.Context(), translator.FormatOpenAIResponse, client, "model", nil, nil, []byte("data: "+event), &state)
+					for _, chunk := range chunks {
+						if client == translator.FormatOpenAI {
+							observe(chunk)
+						} else {
+							for line := range strings.SplitSeq(string(chunk), "\n") {
+								if data, ok := strings.CutPrefix(line, "data: "); ok {
+									observe([]byte(data))
+								}
+							}
+						}
+					}
+				}
+				stop := "tool_calls"
+				if client == translator.FormatClaude {
+					stop = "tool_use"
+				}
+				if text.String() != "alpha beta" || arguments.String() != `{"city":"Paris"}` || !slices.Equal(tools, []string{"lookup"}) || !slices.Equal(stops, []string{stop}) {
+					t.Fatalf("text=%q arguments=%q tools=%v stops=%v", text.String(), arguments.String(), tools, stops)
+				}
+			})
+		}
 	}
 }
