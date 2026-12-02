@@ -68,6 +68,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	// Explicit creates have their own request settings. Automatic successors
 	// inherit the preceding response settings, just as they do upstream.
 	var metadataMu sync.Mutex
+	initial.requestServiceTier = coreusage.ServiceTierFromContext(ctx)
 	pending := []*codexWebsocketPrepared{initial}
 	// Only explicit creates have a known upstream dispatch boundary. Keep each
 	// reporter with its pending request rather than starting it at response.created.
@@ -402,6 +403,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			}
 			var turnHeaders http.Header
 			var allowed, keepOpen bool
+			requestedTier := helps.RequestedServiceTier(payload)
 			payload, turnHeaders, allowed, keepOpen = interceptTurnPayload(payload, opts.Headers)
 			if !allowed {
 				return keepOpen
@@ -500,6 +502,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					_ = snapshotDoc.SetRawBytes("service_tier", []byte(serviceTier.Raw))
 				}
 				compactionSettings := &codexWebsocketPrepared{
+					requestServiceTier:       requestedTier,
 					to:                       sdktranslator.FromString("codex"),
 					clientBody:               snapshotDoc.Bytes(),
 					unconfiguredInstructions: strings.Clone(snapshotDoc.Get("instructions").Raw),
@@ -507,7 +510,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				metadataMu.Lock()
 				localCompactionDeliveredAny = false
 				metadataMu.Unlock()
-				compactionResp, errCompact := e.CodexExecutor.executeCodexResponsesCompaction(writerFollowupCtx, auth, nextReq, nextOpts)
+				compactionCtx := coreusage.WithServiceTier(writerFollowupCtx, requestedTier)
+				compactionResp, errCompact := e.CodexExecutor.executeCodexResponsesCompaction(compactionCtx, auth, nextReq, nextOpts)
 				if errCompact != nil {
 					if streamCtx.Err() != nil {
 						return false
@@ -582,7 +586,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				consumedPayload = nil
 				return true
 			}
-			nextReporter := helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
+			nextReporter := helps.NewExecutorUsageReporter(coreusage.WithServiceTier(followupCtx, requestedTier), e, req.Model, auth)
 			nextReporter.SetDiagnosticsInput(nextReq.Payload)
 			nextDiagnosticsCtx := nextReporter.DiagnosticsContext(streamCtx)
 			diagnostics.Record(nextDiagnosticsCtx, diagnostics.Event{Layer: "account", Method: "websocket_connection", Result: "reused", AuthIndex: auth.Index})
@@ -602,6 +606,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				return false
 			}
 			affinityGuard := newCodexAffinityGuard(&prepared.identityState)
+			prepared.requestServiceTier = requestedTier
 			defer affinityGuard.Close()
 			if errConn := prepared.sessionInstructions.OnConnection(conn); errConn != nil {
 				return rejectPreviousResponseNotFound(eventID)
@@ -1026,7 +1031,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					if reporter == nil {
 						// An automatic successor has no unambiguous client dispatch.
 						// Preserve usage without inventing near-zero timing measurements.
-						reporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
+						reporter = helps.NewExecutorUsageReporter(coreusage.WithServiceTier(followupCtx, current.requestServiceTier), e, req.Model, auth)
 						reporter.SetTranslatedReasoningEffort(current.clientBody, current.to.String())
 						reporter.ObserveUpstreamWebsocketTransport()
 						diagnostics.Record(reporter.DiagnosticsContext(followupCtx), diagnostics.Event{Layer: "transport", Method: "websocket_successor", Result: "no_client_dispatch"})
@@ -1146,7 +1151,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					eventReporter = pendingReporters[eventPrepared]
 					delete(pendingReporters, eventPrepared)
 					if eventReporter == nil {
-						eventReporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
+						eventReporter = helps.NewExecutorUsageReporter(coreusage.WithServiceTier(followupCtx, eventPrepared.requestServiceTier), e, req.Model, auth)
 						eventReporter.SetTranslatedReasoningEffort(eventPrepared.clientBody, eventPrepared.to.String())
 					}
 					eventReporter.ObserveUpstreamResponseBytes(len(payload))

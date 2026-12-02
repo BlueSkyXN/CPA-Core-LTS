@@ -22,6 +22,9 @@ import (
 const QueryVersion = 1
 const MaxQueryPageSize = 200
 
+// Version 2 adds caller-requested Ultrafast to the existing FAST/STD classes.
+const serviceTierVersion = 2
+
 var ErrQueryInvalid = errors.New("invalid usage query")
 var ErrQueryExpired = errors.New("usage query boundary expired")
 
@@ -67,6 +70,9 @@ type QueryRequest struct {
 	IncludeOptions bool                      `json:"include_options,omitempty"`
 	Rules          map[string]QueryPriceRule `json:"rules,omitempty"`
 	HourFromMS     *int64                    `json:"hour_from_ms,omitempty"`
+
+	// Omitted by clients that consume the original two-tier price groups.
+	ServiceTierVersion int `json:"service_tier_version,omitempty"`
 }
 
 type queryBound struct {
@@ -99,6 +105,7 @@ type QueryCapabilities struct {
 	CacheObservationVersion int    `json:"cache_observation_version"`
 	ExportVersion           int    `json:"export_version"`
 	MaxExportPageSize       int    `json:"max_export_page_size"`
+	ServiceTierVersion      int    `json:"service_tier_version"`
 }
 
 func queryEncode(value any) string {
@@ -134,7 +141,7 @@ func (s *RequestStatistics) QueryCapabilities() QueryCapabilities {
 	}
 	sort.Strings(models)
 	return QueryCapabilities{
-		Version: QueryVersion, Bound: queryEncode(s.queryBoundLocked()),
+		Version: QueryVersion, ServiceTierVersion: serviceTierVersion, Bound: queryEncode(s.queryBoundLocked()),
 		NowMS: time.Now().UnixMilli(), Models: models, MaxPageSize: MaxQueryPageSize,
 		AnalyticsVersion: AnalyticsVersion, MaxAnalyticsRows: MaxAnalyticsRows,
 		RequestSizeVersion: coreusage.RequestSizeVersionV1, CacheObservationVersion: 1,
@@ -190,7 +197,7 @@ func addQueryRatio(r *QueryRatio, numerator, denominator float64) {
 	r.Samples++
 }
 
-func (m *QueryMetrics) add(d RequestDetail, model string, rule QueryPriceRule, prices bool) {
+func (m *QueryMetrics) add(d RequestDetail, model string, rule QueryPriceRule, prices bool, tierVersion int) {
 	t := d.Tokens
 	m.Requests++
 	if d.Failed {
@@ -229,7 +236,7 @@ func (m *QueryMetrics) add(d RequestDetail, model string, rule QueryPriceRule, p
 	if !prices {
 		return
 	}
-	tier, evidence := queryServiceTier(d)
+	tier, evidence := queryServiceTier(d, tierVersion)
 	band := "short"
 	if rule.LongThreshold != nil && t.InputTokens >= *rule.LongThreshold {
 		band = "long"
@@ -282,11 +289,14 @@ func classifyQueryServiceTier(s string) string {
 }
 
 // 与 Panel serviceTier.ts 相同：未知的高优先级证据阻止向低优先级 Fast 回退。
-func queryServiceTier(d RequestDetail) (string, string) {
+func queryServiceTier(d RequestDetail, tierVersion int) (string, string) {
 	classify := classifyQueryServiceTier
 	effective, response, outbound, request := strings.TrimSpace(d.EffectiveServiceTier), strings.TrimSpace(d.ResponseServiceTier), strings.TrimSpace(d.OutboundServiceTier), strings.TrimSpace(d.RequestServiceTier)
 	if request == "" {
 		request = strings.TrimSpace(d.ServiceTier)
+	}
+	if tierVersion == serviceTierVersion && strings.ToLower(request) == "ultrafast" {
+		return "ultrafast", "request"
 	}
 	if tier := classify(effective); tier != "" {
 		if classify(response) == tier {
@@ -297,7 +307,8 @@ func queryServiceTier(d RequestDetail) (string, string) {
 		}
 		return tier, "effective"
 	}
-	if effective != "" {
+	// Older imports dropped canonical UF. Keep their FAST/STD fallback while retaining the raw field.
+	if effective != "" && strings.ToLower(effective) != "ultrafast" {
 		return "std", "assumed"
 	}
 	for _, item := range [][2]string{{response, "response"}, {outbound, "outbound"}, {request, "request"}} {
@@ -312,8 +323,8 @@ func queryServiceTier(d RequestDetail) (string, string) {
 }
 
 // 请求档位与现有解析结果组成互斥分类；缺失请求档位归入解析后的单一档位。
-func queryServiceTierFlow(d RequestDetail) string {
-	tier, _ := queryServiceTier(d)
+func queryServiceTierFlow(d RequestDetail, tierVersion int) string {
+	tier, _ := queryServiceTier(d, tierVersion)
 	request := strings.TrimSpace(d.RequestServiceTier)
 	if request == "" {
 		request = d.ServiceTier
@@ -372,11 +383,19 @@ func validateQuery(q *QueryRequest) (*time.Location, error) {
 	default:
 		return nil, ErrQueryInvalid
 	}
-	if q.Filter.Tier != "" && q.Filter.Tier != "fast" && q.Filter.Tier != "std" {
+	if q.ServiceTierVersion < 0 || q.ServiceTierVersion > serviceTierVersion {
+		return nil, ErrQueryInvalid
+	}
+	if q.ServiceTierVersion != serviceTierVersion && (q.Filter.Tier == "ultrafast" || q.Filter.TierFlow == "ultrafast") {
+		return nil, ErrQueryInvalid
+	}
+	switch q.Filter.Tier {
+	case "", "fast", "std", "ultrafast":
+	default:
 		return nil, ErrQueryInvalid
 	}
 	switch q.Filter.TierFlow {
-	case "", "fast", "std", "fast_to_std", "std_to_fast":
+	case "", "fast", "std", "fast_to_std", "std_to_fast", "ultrafast":
 	default:
 		return nil, ErrQueryInvalid
 	}
@@ -409,7 +428,7 @@ func queryTimeMatches(q QueryRequest, d RequestDetail) bool {
 	}
 	return q.ToMS == nil || ms > 0 && ms <= *q.ToMS
 }
-func queryFilterMatches(f QueryFilter, api, model string, d RequestDetail) bool {
+func queryFilterMatches(f QueryFilter, api, model string, d RequestDetail, tierVersion int) bool {
 	if f.Model != nil && *f.Model != model || f.API != nil && *f.API != api || f.AuthIndex != nil && *f.AuthIndex != d.AuthIndex || f.Failed != nil && *f.Failed != d.Failed {
 		return false
 	}
@@ -426,12 +445,12 @@ func queryFilterMatches(f QueryFilter, api, model string, d RequestDetail) bool 
 		}
 	}
 	if f.Tier != "" {
-		tier, _ := queryServiceTier(d)
+		tier, _ := queryServiceTier(d, tierVersion)
 		if tier != f.Tier {
 			return false
 		}
 	}
-	if f.TierFlow != "" && queryServiceTierFlow(d) != f.TierFlow {
+	if f.TierFlow != "" && queryServiceTierFlow(d, tierVersion) != f.TierFlow {
 		return false
 	}
 	if f.Effort != nil && strings.ToLower(strings.TrimSpace(d.ReasoningEffort)) != strings.ToLower(strings.TrimSpace(*f.Effort)) {
@@ -557,7 +576,7 @@ func (s *RequestStatistics) QuerySummary(ctx context.Context, q QueryRequest, pr
 			g = &QueryGroup{API: key.api, Model: key.model, Source: key.source, AuthIndex: key.auth, StartMS: key.start}
 			groups[key] = g
 		}
-		g.Metrics.add(d, model, q.Rules[model], prices)
+		g.Metrics.add(d, model, q.Rules[model], prices, q.ServiceTierVersion)
 		return nil
 	}
 	err = s.walkQuery(ctx, &q, func(api, model string, d RequestDetail) error {
@@ -571,10 +590,10 @@ func (s *RequestStatistics) QuerySummary(ctx context.Context, q QueryRequest, pr
 				}
 			}
 		}
-		if !queryTimeMatches(q, d) || !queryFilterMatches(q.Filter, api, model, d) {
+		if !queryTimeMatches(q, d) || !queryFilterMatches(q.Filter, api, model, d, q.ServiceTierVersion) {
 			return nil
 		}
-		result.Totals.add(d, model, q.Rules[model], prices)
+		result.Totals.add(d, model, q.Rules[model], prices, q.ServiceTierVersion)
 		keys := make([]queryGroupKey, 0, 8)
 		if modules["models"] {
 			keys = append(keys, queryGroupKey{module: "models", model: model})
@@ -654,6 +673,15 @@ type QueryItem struct {
 	Model  string        `json:"model"`
 	Detail RequestDetail `json:"detail"`
 }
+
+func (item *QueryItem) prepareForResponse(tierVersion int) {
+	item.ID = strconv.FormatUint(item.Detail.querySequence, 10)
+	// 旧 Panel 遇到未知 effective 会停止解析。沿用旧 Core 省略 UF 的明细形状，让它继续按原始证据归档。
+	if tierVersion < serviceTierVersion && item.Detail.EffectiveServiceTier == "ultrafast" {
+		item.Detail.EffectiveServiceTier = ""
+	}
+}
+
 type QueryOptions struct {
 	Models      []string        `json:"models"`
 	APIs        []string        `json:"apis"`
@@ -688,9 +716,10 @@ func (h *queryHeap) Pop() any          { n := len(*h); v := (*h)[n-1]; *h = (*h)
 
 func queryFilterID(q QueryRequest) string {
 	fingerprint := sha256.Sum256([]byte(queryEncode(struct {
-		From, To *int64
-		Filter   QueryFilter
-	}{q.FromMS, q.ToMS, q.Filter})))
+		From, To           *int64
+		Filter             QueryFilter
+		ServiceTierVersion int `json:",omitempty"`
+	}{q.FromMS, q.ToMS, q.Filter, q.ServiceTierVersion})))
 	return hex.EncodeToString(fingerprint[:])
 }
 
@@ -725,13 +754,13 @@ func (s *RequestStatistics) QueryDetails(ctx context.Context, q QueryRequest) (*
 			auths[d.AuthIndex] = true
 			efforts[strings.TrimSpace(d.ReasoningEffort)] = true
 			identities[QueryIdentity{d.Source, d.AuthIndex}] = true
-			r.Options.Metrics.add(d, model, QueryPriceRule{}, false)
+			r.Options.Metrics.add(d, model, QueryPriceRule{}, false, q.ServiceTierVersion)
 		}
-		if !queryFilterMatches(q.Filter, api, model, d) {
+		if !queryFilterMatches(q.Filter, api, model, d, q.ServiceTierVersion) {
 			return nil
 		}
 		r.Total++
-		r.Metrics.add(d, model, QueryPriceRule{}, false)
+		r.Metrics.add(d, model, QueryPriceRule{}, false, q.ServiceTierVersion)
 		if q.Cursor != "" {
 			ms := d.Timestamp.UnixMilli()
 			if ms > cursor.Timestamp || ms == cursor.Timestamp && d.querySequence >= cursor.Sequence {
@@ -760,7 +789,7 @@ func (s *RequestStatistics) QueryDetails(ctx context.Context, q QueryRequest) (*
 	}
 	for i := range r.Items {
 		r.Items[i].Detail = cloneRequestDetail(r.Items[i].Detail)
-		r.Items[i].ID = strconv.FormatUint(r.Items[i].Detail.querySequence, 10)
+		r.Items[i].prepareForResponse(q.ServiceTierVersion)
 	}
 	if r.Options != nil {
 		for v := range models {

@@ -1092,6 +1092,14 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 	}
 }
 
+// RequestedServiceTier captures client intent before interceptors or payload rules run.
+func RequestedServiceTier(payload []byte) string {
+	if tier := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "service_tier").String()); tier != "" {
+		return strings.Clone(tier)
+	}
+	return usage.AutoServiceTier
+}
+
 func explicitOutboundServiceTier(payload []byte) string {
 	if len(payload) == 0 || !ojson.ValidBytes(payload) {
 		return ""

@@ -192,6 +192,7 @@ require_grep 'max_export_page_size' internal/usage/query.go
 require_grep 'mgmt.POST("/usage/query/export"' internal/api/server_management.go
 require_path internal/usage/query_export.go
 require_grep 'analytics_version' internal/usage/query.go
+require_grep 'service_tier_version' internal/usage/query.go
 require_grep 'mgmt.POST("/usage/query/analytics"' internal/api/server_management.go
 require_path internal/usage/query.go
 require_path internal/api/handlers/management/usage_query.go

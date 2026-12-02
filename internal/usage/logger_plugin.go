@@ -1087,7 +1087,11 @@ func normaliseServiceTierAliases(detail RequestDetail) RequestDetail {
 		detail.ServiceTier = detail.RequestServiceTier
 	}
 	detail.OutboundServiceTier = strings.TrimSpace(detail.OutboundServiceTier)
-	detail.EffectiveServiceTier = coreusage.CanonicalEffectiveServiceTier(detail.EffectiveServiceTier)
+	// 快照可能来自较新的 Core，保留它明确记录的未知值，供查询判断证据优先级。
+	detail.EffectiveServiceTier = strings.TrimSpace(detail.EffectiveServiceTier)
+	if canonical := coreusage.CanonicalEffectiveServiceTier(detail.EffectiveServiceTier); canonical != "" {
+		detail.EffectiveServiceTier = canonical
+	}
 	detail.ResponseCyberProgram = coreusage.CanonicalResponseCyberProgram(detail.ResponseCyberProgram)
 	return detail
 }

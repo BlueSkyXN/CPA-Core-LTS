@@ -274,7 +274,7 @@ func (h *BaseAPIHandler) executeWithPluginExecutor(ctx context.Context, entryPro
 		lifecycle.completeError(execCtx, interceptErr)
 		return nil, nil, interceptErr
 	}
-	execCtx = enrichContextWithSessionHierarchy(execCtx, opts.Headers, req.Payload, opts.Metadata)
+	execCtx = pluginExecutorUsageContext(execCtx, req, opts)
 	if grant != nil {
 		execCtx = grant.prepare(execCtx, &req, originalRequestedModel)
 	}
@@ -357,6 +357,13 @@ func (h *BaseAPIHandler) countWithPluginExecutor(ctx context.Context, handlerTyp
 	body, responseHeaders := h.applyResponseInterceptors(ctx, pluginapi.ResponseInterceptKindCountTokens, lifecycle.requestID(), handlerType, modelName, originalRequestedModel, opts, rawResponseHeaders, responseHeaders, opts.OriginalRequest, req.Payload, resp.Payload, http.StatusOK, execOptions.SkipInterceptorPluginID, passthroughHeaders)
 	lifecycle.complete(pluginapi.RequestCompletionSucceeded, http.StatusOK, nil)
 	return body, responseHeaders, nil
+}
+
+func pluginExecutorUsageContext(ctx context.Context, req coreexecutor.Request, opts coreexecutor.Options) context.Context {
+	if requested, ok := opts.Metadata[coreexecutor.ServiceTierMetadataKey].(string); ok {
+		ctx = coreusage.WithServiceTier(ctx, requested)
+	}
+	return enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)
 }
 
 func (h *BaseAPIHandler) preparePluginExecutorRequest(ctx context.Context, entryProtocol, responseProtocol, modelName, originalRequestedModel string, rawJSON []byte, alt string, stream bool, execOptions modelExecutionOptions) (coreexecutor.Request, coreexecutor.Options, *requestLifecycleTracker, *interfaces.ErrorMessage) {

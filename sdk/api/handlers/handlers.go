@@ -20,6 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -497,15 +498,7 @@ func setServiceTierMetadata(meta map[string]any, rawJSON []byte) {
 	if meta == nil {
 		return
 	}
-	serviceTier := coreusage.AutoServiceTier
-	node := ojson.GetBytesNoCopy(rawJSON, "service_tier")
-	if node.Exists() {
-		value := strings.TrimSpace(node.String())
-		if value != "" {
-			serviceTier = strings.Clone(value)
-		}
-	}
-	meta[coreexecutor.ServiceTierMetadataKey] = serviceTier
+	meta[coreexecutor.ServiceTierMetadataKey] = helps.RequestedServiceTier(rawJSON)
 }
 
 func setGenerateMetadata(meta map[string]any, rawJSON []byte) {

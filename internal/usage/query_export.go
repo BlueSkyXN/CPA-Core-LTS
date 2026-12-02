@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"sort"
-	"strconv"
 	"sync"
 	"time"
 )
@@ -88,7 +87,7 @@ func (s *RequestStatistics) exportIndex(ctx context.Context, q QueryRequest, key
 	s.mu.RUnlock()
 	refs := make([]exportRef, 0, int(capacity))
 	err := s.walkQueryRows(ctx, &q, func(api, model string, bucket *modelStats, offset int, d RequestDetail) error {
-		if queryTimeMatches(q, d) && queryFilterMatches(q.Filter, api, model, d) {
+		if queryTimeMatches(q, d) && queryFilterMatches(q.Filter, api, model, d, q.ServiceTierVersion) {
 			if len(refs) >= exportIndexRows {
 				return errExportIndexLarge
 			}
@@ -192,7 +191,7 @@ func (s *RequestStatistics) QueryExport(ctx context.Context, q QueryRequest) (*Q
 		s.exportQueries.mu.Unlock()
 		h := &exportHeap{}
 		err := s.walkQueryRows(ctx, &q, func(api, model string, bucket *modelStats, offset int, d RequestDetail) error {
-			if !queryTimeMatches(q, d) || !queryFilterMatches(q.Filter, api, model, d) {
+			if !queryTimeMatches(q, d) || !queryFilterMatches(q.Filter, api, model, d, q.ServiceTierVersion) {
 				return nil
 			}
 			total++
@@ -226,7 +225,8 @@ func (s *RequestStatistics) QueryExport(ctx context.Context, q QueryRequest) (*Q
 	}
 	for i := range result.Items {
 		ref := refs[i]
-		result.Items[i] = QueryItem{ID: strconv.FormatUint(ref.sequence, 10), API: ref.api, Model: ref.model, Detail: ref.bucket.Details[ref.offset]}
+		result.Items[i] = QueryItem{API: ref.api, Model: ref.model, Detail: ref.bucket.Details[ref.offset]}
+		result.Items[i].prepareForResponse(q.ServiceTierVersion)
 	}
 	s.mu.RUnlock()
 	if len(refs) > limit {

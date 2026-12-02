@@ -1043,6 +1043,20 @@ func TestConvertOpenAIResponsesRequestToCodex_ServiceTier(t *testing.T) {
 			wantTier:   "priority",
 		},
 		{
+			name:       "ultrafast Unicode whitespace",
+			tierJSON:   `"\u0085UlTrAfAsT\u0085"`,
+			wantExists: true,
+			wantTier:   "ultrafast",
+		},
+		{
+			name:     "ultrafast leading BOM",
+			tierJSON: `"\uFEFFultrafast"`,
+		},
+		{
+			name:     "ultrafast long s",
+			tierJSON: `"ultrafa\u017ft"`,
+		},
+		{
 			name:       "ultrafast preserved",
 			tierJSON:   `"ultrafast"`,
 			wantExists: true,

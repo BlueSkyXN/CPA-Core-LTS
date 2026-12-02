@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -60,13 +61,14 @@ func runCodexDuplexPayloadTurns(t *testing.T, rules config.PayloadConfig, turns 
 				continue
 			}
 			if ojson.GetBytes(body, "type").String() == "response.steer" {
-				if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.steer.accepted","steer":{"id":"s1","previous_response_id":"r0"}}`)); errWrite != nil {
+				ack := fmt.Sprintf(`{"type":"response.steer.accepted","steer":{"id":"s1","previous_response_id":%q}}`, ojson.GetBytes(body, "previous_response_id").String())
+				if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(ack)); errWrite != nil {
 					t.Error(errWrite)
 					return
 				}
 			}
 			for _, kind := range []string{"response.created", "response.completed"} {
-				response := fmt.Sprintf(`{"type":%q,"response":{"id":"r%d","status":"completed","output":[]}}`, kind, turn)
+				response := fmt.Sprintf(`{"type":%q,"response":{"id":"r%d","status":"completed","output":[],"service_tier":"default","usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}`, kind, turn)
 				if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(response)); errWrite != nil {
 					t.Error(errWrite)
 					return
@@ -92,6 +94,8 @@ func runCodexDuplexPayloadTurns(t *testing.T, rules config.PayloadConfig, turns 
 	defer cancel()
 	input := make(chan core.WebsocketInput, 1)
 	ctx = core.WithWebsocketInput(core.WithDownstreamWebsocket(ctx), input)
+	ctx = coreusage.WithRequestedModelAlias(ctx, t.Name())
+	ctx = coreusage.WithServiceTier(ctx, helps.RequestedServiceTier([]byte(turns[0])))
 	var finalized atomic.Int32
 	opts := core.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, ResponseFormat: sdktranslator.FormatOpenAIResponse, Metadata: map[string]any{core.ExecutionSessionMetadataKey: t.Name(), core.FinalizedResponseFormatCallbackMetadataKey: func(string) { finalized.Add(1) }}}
 	if len(clientHeaders) > 0 {
@@ -145,6 +149,53 @@ func runCodexDuplexPayloadTurns(t *testing.T, rules config.PayloadConfig, turns 
 	}
 	<-serverDone
 	return bodies
+}
+
+func TestCodexDuplexUsageTracksRequestedTierPerTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		compat           bool
+		turns, requested []string
+	}{
+		{"create_append_and_steer", false, []string{
+			`{"service_tier":"priority","input":[]}`,
+			`{"type":"response.create","service_tier":"ultrafast","input":[]}`,
+			`{"type":"response.steer","previous_response_id":"r1","input":"continue"}`,
+			`{"type":"response.append","service_tier":"priority","input":[]}`,
+			`{"type":"response.append","input":[]}`,
+			`{"type":"response.create","service_tier":"ultrafast","event_id":"reject","input":[]}`,
+		}, []string{"priority", "ultrafast", "ultrafast", "priority", "auto", "ultrafast"}},
+		{"local_compaction", true, []string{
+			`{"service_tier":"priority","input":[]}`,
+			`{"type":"response.create","service_tier":"ultrafast","input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}]}`,
+			`{"type":"response.append","previous_response_id":"$previous","input":"continue"}`,
+		}, []string{"priority", "ultrafast", "auto"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := &codexResponseModelUsageCapture{alias: t.Name(), records: make(chan coreusage.Record, len(tc.turns))}
+			coreusage.RegisterNamedPlugin(t.Name(), capture)
+			t.Cleanup(func() { coreusage.RegisterNamedPlugin(t.Name(), codexResponseModelNoopUsagePlugin{}) })
+			// Simulate outbound overrides so parent/successor attribution cannot be inferred from the wire.
+			rules := config.PayloadConfig{Override: []config.PayloadRule{
+				{Models: []config.PayloadModelRule{{Name: "*"}}, Params: map[string]any{"service_tier": "priority"}},
+			}}
+			bodies := runCodexDuplexPayloadTurns(t, rules, tc.turns, tc.compat, false)
+			for i, requested := range tc.requested {
+				rec := capture.await(t)
+				if rec.RequestServiceTier != requested || rec.ServiceTier != requested {
+					t.Errorf("turn %d: request=%q alias=%q, want %q", i, rec.RequestServiceTier, rec.ServiceTier, requested)
+				}
+				if !tc.compat && !rec.Failed {
+					if rec.OutboundServiceTier != "priority" || rec.ResponseServiceTier != "default" {
+						t.Errorf("turn %d: outbound=%q response=%q", i, rec.OutboundServiceTier, rec.ResponseServiceTier)
+					}
+					if ojson.Get(tc.turns[i], "type").String() != "response.steer" && ojson.GetBytes(bodies[i], "service_tier").String() != rec.OutboundServiceTier {
+						t.Errorf("turn %d: recorded outbound tier differs from wire", i)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestCodexDuplexPayloadInstructionsDoNotAccumulate(t *testing.T) {
