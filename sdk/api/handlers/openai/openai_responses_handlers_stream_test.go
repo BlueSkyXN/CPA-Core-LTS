@@ -203,34 +203,47 @@ func TestForwardResponsesStreamSeparatesDataOnlySSEChunks(t *testing.T) {
 	}
 }
 
-func TestForwardResponsesStreamRepairsEmptyCompletedOutputFromDoneItems(t *testing.T) {
-	h, recorder, c, flusher := newResponsesStreamTestHandler(t)
+func TestForwardResponsesStreamRepairsEmptyTerminalOutputFromDoneItems(t *testing.T) {
+	for _, tc := range []struct{ status, terminal string }{
+		{"completed", `{"type":"response.completed","response":{"id":"resp-1","status":"completed","output":[]}}`},
+		{"incomplete", `{"type":"response.incomplete","response":{"id":"resp-1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}}`},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			h, recorder, c, flusher := newResponsesStreamTestHandler(t)
 
-	data := make(chan []byte, 3)
-	errs := make(chan *interfaces.ErrorMessage)
-	data <- []byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs-1","summary":[]}}`)
-	data <- []byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc-1","call_id":"call-1","name":"shell","arguments":"{\"cmd\":\"pwd\"}","status":"completed"}}`)
-	data <- []byte(`data: {"type":"response.completed","response":{"id":"resp-1","output":[]}}`)
-	close(data)
-	close(errs)
+			data := make(chan []byte, 3)
+			errs := make(chan *interfaces.ErrorMessage)
+			data <- []byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs-1","summary":[]}}`)
+			data <- []byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc-1","call_id":"call-1","name":"shell","arguments":"{\"cmd\":\"pwd\"}","status":"completed"}}`)
+			data <- []byte("data: " + tc.terminal)
+			close(data)
+			close(errs)
 
-	h.forwardResponsesStream(c, flusher, func(error) {}, data, errs, nil)
+			h.forwardResponsesStream(c, flusher, func(error) {}, data, errs, nil)
 
-	parts := strings.Split(strings.TrimSpace(recorder.Body.String()), "\n\n")
-	if len(parts) != 3 {
-		t.Fatalf("expected 3 SSE events, got %d. Body: %q", len(parts), recorder.Body.String())
-	}
+			parts := strings.Split(strings.TrimSpace(recorder.Body.String()), "\n\n")
+			if len(parts) != 3 {
+				t.Fatalf("expected 3 SSE events, got %d. Body: %q", len(parts), recorder.Body.String())
+			}
 
-	payload := strings.TrimPrefix(parts[2], "data: ")
-	output := ojson.Get(payload, "response.output")
-	if !output.IsArray() || len(output.Array()) != 2 {
-		t.Fatalf("expected repaired completed output with 2 items, got %s", output.Raw)
-	}
-	if got := ojson.Get(payload, "response.output.1.name").String(); got != "shell" {
-		t.Fatalf("expected function_call name to be preserved, got %q in %s", got, payload)
-	}
-	if got := ojson.Get(payload, "response.output.1.arguments").String(); got != `{"cmd":"pwd"}` {
-		t.Fatalf("expected function_call arguments to be preserved, got %q in %s", got, payload)
+			payload := strings.TrimPrefix(parts[2], "data: ")
+			if got := ojson.Get(payload, "type").String(); got != "response."+tc.status {
+				t.Fatalf("terminal type = %q", got)
+			}
+			if tc.status == "incomplete" && ojson.Get(payload, "response.incomplete_details.reason").String() != "max_output_tokens" {
+				t.Fatalf("lost incomplete reason: %s", payload)
+			}
+			output := ojson.Get(payload, "response.output")
+			if !output.IsArray() || len(output.Array()) != 2 {
+				t.Fatalf("expected repaired terminal output with 2 items, got %s", output.Raw)
+			}
+			if got := ojson.Get(payload, "response.output.1.name").String(); got != "shell" {
+				t.Fatalf("expected function_call name to be preserved, got %q in %s", got, payload)
+			}
+			if got := ojson.Get(payload, "response.output.1.arguments").String(); got != `{"cmd":"pwd"}` {
+				t.Fatalf("expected function_call arguments to be preserved, got %q in %s", got, payload)
+			}
+		})
 	}
 }
 

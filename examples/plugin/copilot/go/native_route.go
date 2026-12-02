@@ -303,13 +303,12 @@ type routedAggregator struct {
 	response ojson.Result
 	message  map[string]any
 	blocks   map[int]map[string]any
-	text     map[int]string
 	order    []int
 	complete bool
 }
 
 func newRoutedAggregator(format sdktranslator.Format) *routedAggregator {
-	return &routedAggregator{format: format, blocks: map[int]map[string]any{}, text: map[int]string{}}
+	return &routedAggregator{format: format, blocks: map[int]map[string]any{}}
 }
 
 func (a *routedAggregator) observe(event ojson.Result) {
@@ -342,7 +341,9 @@ func (a *routedAggregator) observe(event ojson.Result) {
 			}
 			switch event.Get("delta.type").String() {
 			case "text_delta":
-				a.text[index] += event.Get("delta.text").String()
+				block := a.blocks[index]
+				current, _ := block["text"].(string)
+				block["text"] = current + event.Get("delta.text").String()
 			case "input_json_delta":
 				current, _ := a.blocks[index]["input"].(string)
 				a.blocks[index]["input"] = current + event.Get("delta.partial_json").String()
@@ -360,9 +361,6 @@ func (a *routedAggregator) observe(event ojson.Result) {
 			}
 		case "content_block_stop":
 			if block := a.blocks[index]; block != nil {
-				if text := a.text[index]; text != "" {
-					block["text"] = text
-				}
 				if raw, ok := block["input"].(string); ok {
 					var parsed any
 					if json.Unmarshal([]byte(raw), &parsed) == nil {

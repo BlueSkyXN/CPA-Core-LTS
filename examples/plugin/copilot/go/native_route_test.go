@@ -226,8 +226,8 @@ func TestNativeRoutedMessagesNonStreamAssemblesMessage(t *testing.T) {
 	runtime, _, upstream := routedFixture(t, func(w http.ResponseWriter, path string, _ []byte) {
 		sse(w,
 			`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"gpt-5-codex","content":[],"usage":{"input_tokens":3,"output_tokens":1}}}`,
-			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
-			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hel"}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"he"}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"l"}}`,
 			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}`,
 			`{"type":"content_block_stop","index":0}`,
 			`{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}`,

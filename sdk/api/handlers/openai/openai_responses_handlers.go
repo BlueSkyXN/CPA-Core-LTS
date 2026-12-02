@@ -335,7 +335,7 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 	switch eventType {
 	case "response.output_item.done":
 		f.outputItems.RecordDone(ojson.ParseBytes(payload))
-	case "response.completed":
+	case "response.completed", "response.incomplete":
 		repaired := f.outputItems.RestoreTerminal(payload)
 		if !bytes.Equal(repaired, payload) {
 			return responsesSSEFrameWithData(frame, repaired)

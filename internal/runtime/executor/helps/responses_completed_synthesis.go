@@ -21,6 +21,7 @@ type responsesPartIdxKey struct {
 // missing message streaming events before a terminal response.completed or
 // response.incomplete event when upstream omitted item-level SSE frames.
 type ResponsesStreamOutputTracker struct {
+	copilot                  *copilotStreamFragments
 	addedIDs                 map[string]bool
 	seenIDs                  map[string]bool
 	addedIndices             map[int64]bool
@@ -134,11 +135,12 @@ func (t *ResponsesStreamOutputTracker) Observe(eventType string, eventData []byt
 			t.addedPartIndices[responsesPartIdxKey{outputIndex: idx, contentIndex: ci}] = true
 		}
 	case "response.output_item.done":
-		if root.Get("item.type").String() != "message" {
+		item := root.Get("item")
+		if item.Get("type").String() != "message" && !t.tracksTool(item) {
 			return
 		}
-		itemID := root.Get("item.id").String()
-		if !markTrackerKey(&t.seenIDs, &t.seenIndices, &t.seenFallbackIndices, itemID, hasIdx, idx) {
+		itemID := responseOutputIdentity(item)
+		if !markTrackerKey(&t.seenIDs, &t.seenIndices, &t.seenFallbackIndices, itemID, hasIdx, idx) && item.Get("type").String() == "message" {
 			t.sawUnkeyedOutput = true
 		}
 	case "response.output_text.delta",
@@ -153,8 +155,22 @@ func (t *ResponsesStreamOutputTracker) Observe(eventType string, eventData []byt
 	}
 }
 
-// SynthesizeMissingOutputEvents emits synthetic streaming events for unstreamed
-// message items present in a terminal response.completed or response.incomplete event.
+func (t *ResponsesStreamOutputTracker) tracksTool(item ojson.Result) bool {
+	if t.copilot == nil {
+		return false
+	}
+	kind := item.Get("type").String()
+	return kind == "function_call" || kind == "custom_tool_call"
+}
+
+func responseOutputIdentity(item ojson.Result) string {
+	if id := item.Get("id").String(); id != "" {
+		return id
+	}
+	return item.Get("call_id").String()
+}
+
+// SynthesizeMissingOutputEvents emits missing item events in terminal output order.
 func (t *ResponsesStreamOutputTracker) SynthesizeMissingOutputEvents(eventData []byte) ([][]byte, []byte) {
 	if t == nil || len(eventData) == 0 {
 		return nil, eventData
@@ -167,12 +183,25 @@ func (t *ResponsesStreamOutputTracker) SynthesizeMissingOutputEvents(eventData [
 
 	var synthesized [][]byte
 	for i, item := range output.Array() {
-		if item.Get("type").String() != "message" {
+		tool := t.tracksTool(item)
+		if item.Get("type").String() != "message" && !tool {
 			continue
 		}
 		idx := int64(i)
-		itemID := item.Get("id").String()
-		if t.sawUnkeyedOutput || matchesTrackerKey(t.seenIDs, t.seenIndices, t.seenFallbackIndices, itemID, idx) {
+		itemID := responseOutputIdentity(item)
+		if t.copilot != nil {
+			synthesized = append(synthesized, t.copilot.completeItem(item, idx)...)
+		}
+		if (!tool && t.sawUnkeyedOutput) || matchesTrackerKey(t.seenIDs, t.seenIndices, t.seenFallbackIndices, itemID, idx) {
+			continue
+		}
+		if tool {
+			// Both translators accept a done item on its own and finish a call
+			// already announced by output_item.added without repeating its name.
+			done := t.newEventDoc("response.output_item.done")
+			_ = done.Set("output_index", idx)
+			_ = done.SetRaw("item", item.Raw)
+			synthesized = append(synthesized, done.Bytes())
 			continue
 		}
 		alreadyAdded := matchesTrackerKey(t.addedIDs, t.addedIndices, t.addedFallbackIndices, itemID, idx)
