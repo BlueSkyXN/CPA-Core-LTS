@@ -40,7 +40,7 @@ func TestUsageCyberProgramSnapshotQueryAndDedup(t *testing.T) {
 			if got := result.Items[0].Detail.ResponseCyberProgram; got != program {
 				t.Fatalf("program=%q want=%q", got, program)
 			}
-			if tier, _ := queryServiceTier(result.Items[0].Detail); tier != "fast" {
+			if tier, _ := queryServiceTier(result.Items[0].Detail, 0); tier != "fast" {
 				t.Fatalf("program changed tier: %q", tier)
 			}
 			details := snapshot.APIs["synthetic-client"].Models["gpt-test"].Details

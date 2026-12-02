@@ -42,7 +42,10 @@ POST JSON 公共字段：`bound`、`now_ms`、`from_ms`、`to_ms`、`timezone`�
 - `limit` 默认 100，最大 200；`cursor` 使用上页返回的 `next_cursor`。
 - 首次 `include_options: true` 返回仅受时间范围限制的模型、API、来源/凭据身份、effort 和字段可用性；翻页与其他筛选不必重复读取选项。
 - `filter` 支持 `model`、`api`、`auth_index`、来源与凭据配对的 `identities`、`tier`、`tier_flow`、`effort`、`failed`、`cached`，以及 token `metric` 的 `minimum`/`maximum`。metric 对齐 Panel 现有八种数值筛选。
-- `tier` 保留按最终解析档位筛选的既有 `fast/std` 语义。`tier_flow` 为互斥的 `fast`、`std`、`fast_to_std`、`std_to_fast`：转换方向取客户端请求档位到现有证据链解析出的生效档位，转换请求不再计入单独的 `fast/std`。请求档位缺失或无法识别时，归入解析后的单一档位；生效证据缺失/未知时仍遵循原有 Std 兼容推定，分类不新增实际降级的证据。
+- 能力响应声明 `service_tier_version: 2`。查询显式传入同名字段及版本后，客户端请求 `ultrafast` 的明细按 UF 统计，可用 `tier` 或 `tier_flow` 筛选 `ultrafast`。价格分组返回 `tier: "ultrafast"`、`evidence: "request"`。优先读取 `request_service_tier`，缺失时读取旧字段 `service_tier`。出站、响应和生效档位继续记录原始证据。未指定版本的调用使用原有分类和价格分组。
+- 双工 WebSocket 的显式 create / append 分别记录各自的请求档位，省略时记为 `auto`。上游自动续轮沿用父轮的请求档位。历史快照只有生效字段为 `ultrafast` 时，Fast / Std 分组继续依据响应、出站和请求字段判断。
+- 对于生效档位为 `ultrafast` 的记录，未指定服务层级版本或指定版本 1 的 `/usage/query/details` 和 `/usage/query/export` 省略 `effective_service_tier`，使旧 Panel 的逐条估价与同一查询的价格分组一致。版本 2 明细和完整备份保留该字段。导入时会保留快照中非空的未知生效档位，Fast / Std 分类将其计为 `std / assumed`。
+- 对其他请求，`tier` 保留按最终解析档位筛选的既有 `fast/std` 语义。`tier_flow` 为互斥的 `fast`、`std`、`fast_to_std`、`std_to_fast`：转换方向取客户端请求档位到现有证据链解析出的生效档位，转换请求不再计入单独的 `fast/std`。请求档位缺失或无法识别时，归入解析后的单一档位；生效证据缺失/未知时仍遵循原有 Std 兼容推定，分类不新增实际降级的证据。
 - `effort` 按去空白、不区分大小写的原始强度匹配；空字符串专门匹配缺失/空值，省略表示不限制。未知自定义强度保留，不根据模型名称推断。
 - `tier_flow` 是新增的查询字段；旧 Core 会明确拒绝，不应删除条件重试或显示未筛选结果。该筛选需要 Core 与 Panel 配套更新，旧 `tier` 调用继续兼容。
 - bound 固定实例代次、已记录序号上界和当时的明细淘汰计数。cursor 另绑定时间范围、筛选及排序位置。同一会话的摘要、费用和明细传递同一 bound。

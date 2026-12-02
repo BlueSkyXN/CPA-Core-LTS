@@ -90,8 +90,13 @@ func TestHandlerPluginExecutorPublishesUsageNonStreamOpenAIResponseWithServiceTi
 
 	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
 	handler.SetModelRouterHost(mockHost)
+	handler.SetPluginHost(&handlerInterceptorTestHost{
+		interceptRequestAfterAuth: func(_ context.Context, req pluginapi.RequestInterceptRequest) pluginapi.RequestInterceptResponse {
+			return pluginapi.RequestInterceptResponse{Body: []byte(fmt.Sprintf(`{"model":%q,"service_tier":"priority"}`, originalModel))}
+		},
+	})
 
-	body, _, errMsg := handler.ExecuteWithAuthManager(context.Background(), "openai-response", originalModel, []byte(fmt.Sprintf(`{"model":%q}`, originalModel)), "")
+	body, _, errMsg := handler.ExecuteWithAuthManager(context.Background(), "openai-response", originalModel, []byte(fmt.Sprintf(`{"model":%q,"service_tier":"ultrafast"}`, originalModel)), "")
 	if errMsg != nil {
 		t.Fatalf("ExecuteWithAuthManager() error = %+v", errMsg)
 	}
@@ -108,6 +113,9 @@ func TestHandlerPluginExecutorPublishesUsageNonStreamOpenAIResponseWithServiceTi
 	}
 	if record.Detail.InputTokens != 34 || record.Detail.OutputTokens != 499 || record.Detail.TotalTokens != 533 {
 		t.Errorf("record.Detail = %+v, want input=34 output=499 total=533", record.Detail)
+	}
+	if record.RequestServiceTier != "ultrafast" || record.OutboundServiceTier != "priority" || record.ResponseServiceTier != "default" {
+		t.Errorf("request=%q outbound=%q response=%q", record.RequestServiceTier, record.OutboundServiceTier, record.ResponseServiceTier)
 	}
 	if record.Detail.ResponseServiceTier != "default" {
 		t.Errorf("record.Detail.ResponseServiceTier = %q, want default", record.Detail.ResponseServiceTier)
@@ -153,6 +161,9 @@ func TestHandlerPluginExecutorPublishesUsageNonStreamOpenAI(t *testing.T) {
 	}
 
 	record := plugin.waitRecord(t)
+	if record.RequestServiceTier != "auto" {
+		t.Errorf("omitted request tier = %q, want auto", record.RequestServiceTier)
+	}
 	if record.Provider != targetPluginID {
 		t.Errorf("record.Provider = %q, want %q", record.Provider, targetPluginID)
 	}
@@ -231,7 +242,7 @@ func TestHandlerPluginExecutorPublishesUsageStreamCodex(t *testing.T) {
 	originalModel := "codex-5.2"
 
 	chunks := make(chan coreexecutor.StreamChunk, 2)
-	chunks <- coreexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":18,\"output_tokens\":22,\"total_tokens\":40}}}\n\n")}
+	chunks <- coreexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\",\"response\":{\"service_tier\":\"default\",\"usage\":{\"input_tokens\":18,\"output_tokens\":22,\"total_tokens\":40}}}\n\n")}
 	chunks <- coreexecutor.StreamChunk{Payload: []byte("data: [DONE]\n\n")}
 	close(chunks)
 
@@ -246,7 +257,7 @@ func TestHandlerPluginExecutorPublishesUsageStreamCodex(t *testing.T) {
 	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
 	handler.SetModelRouterHost(mockHost)
 
-	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(context.Background(), "openai-response", originalModel, []byte(fmt.Sprintf(`{"model":%q,"stream":true}`, originalModel)), "")
+	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(context.Background(), "openai-response", originalModel, []byte(fmt.Sprintf(`{"model":%q,"stream":true,"service_tier":"ultrafast"}`, originalModel)), "")
 	for range dataChan {
 	}
 	for err := range errChan {
@@ -256,6 +267,9 @@ func TestHandlerPluginExecutorPublishesUsageStreamCodex(t *testing.T) {
 	}
 
 	record := plugin.waitRecord(t)
+	if record.RequestServiceTier != "ultrafast" || record.OutboundServiceTier != "ultrafast" || record.ResponseServiceTier != "default" {
+		t.Errorf("request=%q outbound=%q response=%q", record.RequestServiceTier, record.OutboundServiceTier, record.ResponseServiceTier)
+	}
 	if record.Provider != targetPluginID {
 		t.Errorf("record.Provider = %q, want %q", record.Provider, targetPluginID)
 	}

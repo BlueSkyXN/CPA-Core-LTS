@@ -221,7 +221,7 @@ func TestHomeLocalExecutorHTTP(t *testing.T) {
 		}
 	}
 	chatBody := func(name string, stream bool) string {
-		body := `{"model":"` + name + `","messages":[{"role":"user","content":"test"}],"temperature":0.9}`
+		body := `{"model":"` + name + `","messages":[{"role":"user","content":"test"}],"temperature":0.9,"service_tier":"ultrafast"}`
 		if stream {
 			body = strings.TrimSuffix(body, "}") + `,"stream":true}`
 		}
@@ -232,7 +232,7 @@ func TestHomeLocalExecutorHTTP(t *testing.T) {
 		usageRecord := usage.waitRecord(t, 3*time.Second)
 		if usageRecord.APIKey != key || usageRecord.Model != model || usageRecord.Alias != alias ||
 			usageRecord.ExecutorType != "plugin:"+pluginID || usageRecord.AuthID != "" ||
-			usageRecord.AuthIndex != attr.AuthIndex || usageRecord.Stream != stream {
+			usageRecord.AuthIndex != attr.AuthIndex || usageRecord.Stream != stream || usageRecord.RequestServiceTier != "ultrafast" {
 			t.Fatal("local execution usage lost caller/model/plugin attribution")
 		}
 	}

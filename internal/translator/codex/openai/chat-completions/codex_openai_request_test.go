@@ -1882,6 +1882,23 @@ func TestConvertOpenAIRequestToCodexServiceTier(t *testing.T) {
 			wantEffort: "medium",
 		},
 		{
+			name:       "ultrafast Unicode whitespace",
+			body:       `{"model":"gpt-6-sol","messages":[],"service_tier":"\u0085UlTrAfAsT\u0085"}`,
+			wantEffort: "medium",
+			wantExists: true,
+			wantTier:   "ultrafast",
+		},
+		{
+			name:       "ultrafast leading BOM",
+			body:       `{"model":"gpt-6-sol","messages":[],"service_tier":"\uFEFFultrafast"}`,
+			wantEffort: "medium",
+		},
+		{
+			name:       "ultrafast long s",
+			body:       `{"model":"gpt-6-sol","messages":[],"service_tier":"ultrafa\u017ft"}`,
+			wantEffort: "medium",
+		},
+		{
 			name:       "ultrafast service tier preserved",
 			body:       `{"model":"gpt-6-sol","messages":[{"role":"user","content":"hi"}],"service_tier":"ultrafast"}`,
 			wantTier:   "ultrafast",

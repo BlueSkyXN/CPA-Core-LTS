@@ -30,7 +30,7 @@ func TestOutputTimingMetricsAndTrendUseSameSamples(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := RequestDetail{LatencyMs: 10000, TTFBMs: 100, OutputTiming: tc.timing, Tokens: TokenStats{OutputTokens: 100}, Failed: true}
 			var m QueryMetrics
-			m.add(d, "test", QueryPriceRule{}, false)
+			m.add(d, "test", QueryPriceRule{}, false, 0)
 			var p AnalyticsThroughputPoint
 			analyticsAddThroughput(&p, d)
 			if m.OutputTPS.Samples != tc.samples || m.OutputTPS.Denominator != tc.duration || p.OutputSamples != tc.samples || p.DecodeDurationMS != tc.duration {

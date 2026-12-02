@@ -99,6 +99,8 @@ func TestResolveEffectiveServiceTier(t *testing.T) {
 	}{
 		{name: "recognized response wins", response: " fast ", outbound: "standard", want: "priority"},
 		{name: "recognized standard response wins", response: "default", outbound: "priority", want: "standard"},
+		{name: "standard response wins over ultrafast outbound", response: "default", outbound: "ultrafast", want: "standard"},
+		{name: "reported ultrafast", response: " UltraFast ", want: "ultrafast"},
 		{name: "unknown response blocks fallback", response: "flex", outbound: "priority", want: ""},
 		{name: "missing response uses explicit outbound priority", outbound: "fast", want: "priority"},
 		{name: "missing response uses explicit outbound standard", outbound: "default", want: "standard"},

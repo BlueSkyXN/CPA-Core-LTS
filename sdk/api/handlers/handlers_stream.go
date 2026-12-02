@@ -117,7 +117,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		close(errChan)
 		return nil, nil, errChan
 	}
-	execCtx = enrichContextWithSessionHierarchy(execCtx, opts.Headers, req.Payload, opts.Metadata)
+	execCtx = pluginExecutorUsageContext(execCtx, req, opts)
 	if grant != nil {
 		execCtx = grant.prepare(execCtx, &req, originalRequestedModel)
 	}

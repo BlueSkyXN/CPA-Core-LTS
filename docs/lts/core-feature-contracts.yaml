@@ -283,6 +283,7 @@ features:
       - max_export_page_size
       - 'mgmt.POST("/usage/query/export"'
       - analytics_version
+      - service_tier_version
       - request_size_version
       - requestSize
       - Accept-Encoding

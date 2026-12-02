@@ -32,7 +32,7 @@ func TestCanonicalPerformanceTokensAcrossProviders(t *testing.T) {
 				t.Fatal("raw output counter changed")
 			}
 			var m QueryMetrics
-			m.add(d, "model", QueryPriceRule{}, false)
+			m.add(d, "model", QueryPriceRule{}, false, 0)
 			if m.OutputTPS.Numerator != 140 || m.OutputTPS.Denominator != 500 || m.VisibleTPS.Numerator != 100 || m.AverageTPS.Numerator != 140 || m.ReasoningRatio.Numerator != 40 || m.ReasoningRatio.Denominator != 140 {
 				t.Fatalf("metrics=%+v", m)
 			}
@@ -42,7 +42,7 @@ func TestCanonicalPerformanceTokensAcrossProviders(t *testing.T) {
 				t.Fatalf("trend=%+v", trend)
 			}
 			min, max := float64(90), float64(110)
-			if !queryFilterMatches(QueryFilter{Metric: "displayedOutputTokens", Minimum: &min, Maximum: &max}, "test", "model", d) {
+			if !queryFilterMatches(QueryFilter{Metric: "displayedOutputTokens", Minimum: &min, Maximum: &max}, "test", "model", d, 0) {
 				t.Fatal("filter did not use non-reasoning count")
 			}
 			imported := NewRequestStatistics()
@@ -63,17 +63,17 @@ func TestUnclassifiedPerformanceTokensDoNotGuessSubset(t *testing.T) {
 	b := coreusage.NewUnclassifiedTokenBreakdown(150)
 	d := RequestDetail{LatencyMs: 1000, TTFBMs: 100, Tokens: TokenStats{InputTokens: 10, OutputTokens: 100, ReasoningTokens: 40, TotalTokens: 150}, TokenBreakdown: &b}
 	var m QueryMetrics
-	m.add(d, "unknown", QueryPriceRule{}, false)
+	m.add(d, "unknown", QueryPriceRule{}, false, 0)
 	if m.OutputTPS.Samples != 0 || m.AverageTPS.Samples != 0 || m.VisibleTPS.Samples != 0 || m.ReasoningRatio.Samples != 0 || m.Output != 100 {
 		t.Fatalf("unclassified counters=%+v", m)
 	}
 	min := float64(0)
-	if queryFilterMatches(QueryFilter{Metric: "displayedOutputTokens", Minimum: &min}, "test", "unknown", d) {
+	if queryFilterMatches(QueryFilter{Metric: "displayedOutputTokens", Minimum: &min}, "test", "unknown", d, 0) {
 		t.Fatal("unclassified output must not match a numeric bound")
 	}
 	d.TokenBreakdown = nil
 	m = QueryMetrics{}
-	m.add(d, "legacy", QueryPriceRule{}, false)
+	m.add(d, "legacy", QueryPriceRule{}, false, 0)
 	if m.AverageTPS.Numerator != 100 || m.VisibleTPS.Numerator != 60 {
 		t.Fatal("legacy estimate changed")
 	}

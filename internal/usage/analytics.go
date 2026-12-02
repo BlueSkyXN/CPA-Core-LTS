@@ -417,7 +417,7 @@ func (s *RequestStatistics) buildAnalytics(ctx context.Context, q QueryRequest, 
 				return ErrAnalyticsTooLarge
 			}
 		}
-		if len(selected) > 0 && !selected[QueryIdentity{d.Source, d.AuthIndex}] || !queryFilterMatches(filter, api, model, d) {
+		if len(selected) > 0 && !selected[QueryIdentity{d.Source, d.AuthIndex}] || !queryFilterMatches(filter, api, model, d, q.ServiceTierVersion) {
 			return nil
 		}
 		r.Total++

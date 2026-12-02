@@ -961,6 +961,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 // codexWebsocketPrepared contains the request pipeline output shared by the
 // ordinary per-response stream and subsequent creates on a duplex connection.
 type codexWebsocketPrepared struct {
+	requestServiceTier   string
 	identityState        codexIdentityConfuseState
 	upstreamBody         []byte
 	from                 sdktranslator.Format

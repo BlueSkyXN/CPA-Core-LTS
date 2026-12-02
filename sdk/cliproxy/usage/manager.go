@@ -232,6 +232,8 @@ func CanonicalEffectiveServiceTier(tier string) string {
 	switch strings.ToLower(strings.TrimSpace(tier)) {
 	case "priority", "fast":
 		return "priority"
+	case "ultrafast":
+		return "ultrafast"
 	case "standard", "default":
 		return "standard"
 	default:
