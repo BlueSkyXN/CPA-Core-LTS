@@ -1,4 +1,5 @@
 """Exercise the installed plugin through CPA's public HTTP APIs with a local Ollama fixture."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -167,9 +168,11 @@ plugins:
         try:
             def registered():
                 entries = json.loads(call(proxy, "/v8/management/plugins", manager))["plugins"]
-                return any(p["id"] == PLUGIN_ID and p["registered"] and p["supports_quota"]
-                           and p["supports_auth"] and not p["supports_oauth"] for p in entries)
-            until(registered, process)
+                return next((p for p in entries if p["id"] == PLUGIN_ID and p["registered"]), None)
+            plugin = until(registered, process)
+            assert plugin["supports_quota"] and plugin["supports_auth"] and not plugin["supports_oauth"]
+            logo = base64.b64encode((PLUGIN / "go" / "ollama.svg").read_bytes()).decode("ascii")
+            assert plugin["logo"] == "data:image/svg+xml;base64," + logo
             call(proxy, "/v8/management/credentials?name=ollama-fixture.json", manager,
                  {"type": "ollama-cloud", "label": "Fixture", "api_key": upstream.account_key})
             def model_visible():

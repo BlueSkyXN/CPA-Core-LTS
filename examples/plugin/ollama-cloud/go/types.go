@@ -1,6 +1,8 @@
 package main
 
 import (
+	_ "embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,9 @@ const (
 	providerID    = "ollama-cloud"
 	pluginVersion = "0.1.0"
 )
+
+//go:embed ollama.svg
+var logoSVG []byte
 
 // The integration test builds the same library against a loopback Ollama fixture.
 var cloudOrigin = "https://ollama.com"
@@ -60,8 +65,14 @@ func dispatch(method string, raw []byte, call hostCall) (any, error) {
 	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
 		return map[string]any{
 			"schema_version": pluginabi.SchemaVersion,
-			"metadata":       pluginapi.Metadata{Name: "cpa-provider-ollama-cloud", Version: pluginVersion, Author: "BlueSkyXN", GitHubRepository: "https://github.com/BlueSkyXN/CPA-Core-LTS"},
-			"capabilities":   map[string]bool{"auth_provider": true, "auth_import_only": true, "model_provider": true, "quota_provider": true},
+			"metadata": pluginapi.Metadata{
+				Name:             "cpa-provider-ollama-cloud",
+				Version:          pluginVersion,
+				Author:           "BlueSkyXN",
+				GitHubRepository: "https://github.com/BlueSkyXN/CPA-Core-LTS",
+				Logo:             "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString(logoSVG),
+			},
+			"capabilities": map[string]bool{"auth_provider": true, "auth_import_only": true, "model_provider": true, "quota_provider": true},
 		}, nil
 	case pluginabi.MethodPluginQuiesce, pluginabi.MethodPluginShutdown:
 		return struct{}{}, nil
