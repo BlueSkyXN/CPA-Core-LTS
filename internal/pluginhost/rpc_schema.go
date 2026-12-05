@@ -44,6 +44,7 @@ type rpcCapabilities struct {
 	ExecutorAuthProviders             []string                     `json:"executor_auth_providers,omitempty"`
 	ExecutorInputFormats              []string                     `json:"executor_input_formats,omitempty"`
 	ExecutorOutputFormats             []string                     `json:"executor_output_formats,omitempty"`
+	CopilotExecutionV1                bool                         `json:"copilot_execution_v1,omitempty"`
 	ExecutorRouteProtocols            []string                     `json:"executor_route_protocols,omitempty"`
 	RequestTranslator                 bool                         `json:"request_translator"`
 	RequestNormalizer                 bool                         `json:"request_normalizer"`
@@ -279,6 +280,7 @@ func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 		ExecutorAuthProviders:             append([]string(nil), caps.ExecutorAuthProviders...),
 		ExecutorInputFormats:              append([]string(nil), caps.ExecutorInputFormats...),
 		ExecutorOutputFormats:             append([]string(nil), caps.ExecutorOutputFormats...),
+		CopilotExecutionV1:                caps.CopilotExecutionV1 != nil,
 		ExecutorRouteProtocols:            append([]string(nil), caps.ExecutorRouteProtocols...),
 		RequestTranslator:                 caps.RequestTranslator != nil,
 		RequestNormalizer:                 caps.RequestNormalizer != nil,

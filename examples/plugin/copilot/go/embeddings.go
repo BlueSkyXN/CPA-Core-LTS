@@ -70,7 +70,7 @@ func (r *pluginRuntime) executeEmbeddings(req rpcExecutorRequest) (pluginapi.Exe
 	if cfg.CopilotAPIEndpoint == "" || validateDirectURL(cfg.CopilotAPIEndpoint, "copilot_api_endpoint") != nil {
 		return pluginapi.ExecutorResponse{}, newPluginCallError("direct_endpoint_required", "Copilot API endpoint is not configured", http.StatusServiceUnavailable, false)
 	}
-	models, err := r.nativeModels(auth, req.HostCallbackID, cfg)
+	models, err := r.nativeModels(auth.forCatalog(req.AuthID, req.AuthIndex), req.HostCallbackID, cfg)
 	if err != nil {
 		return pluginapi.ExecutorResponse{}, err
 	}

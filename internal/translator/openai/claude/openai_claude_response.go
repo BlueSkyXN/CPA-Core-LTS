@@ -395,12 +395,11 @@ func convertOpenAIStreamingChunkToAnthropic(rawJSON []byte, param *ConvertOpenAI
 	}
 
 	// Emit message_delta and message_stop only when generation is finished:
-	// - Upstream sent a trailing usage-only chunk (choices array is empty or absent) after content/tools started, or
+	// - Upstream sent a trailing usage-only chunk (choices array is empty or absent) after finish_reason was received, or
 	// - Upstream sent [DONE] (handled in convertOpenAIDoneToAnthropic).
 	// Content chunks with finish_reason and preliminary usage must not emit message_delta early,
 	// because authoritative token counts (such as cached_tokens) can arrive in the trailing usage-only chunk.
-	isTrailingUsageChunk := hasUsage && !root.Get("choices.0").Exists() &&
-		(param.FinishReason != "" || param.SawToolCall || param.TextContentBlockStarted || param.ThinkingContentBlockStarted || param.ContentAccumulator.Len() > 0 || len(param.InterleavedContentChunks) > 0)
+	isTrailingUsageChunk := hasUsage && !root.Get("choices.0").Exists() && param.FinishReason != ""
 
 	if !param.MessageDeltaSent && isTrailingUsageChunk {
 		finalizeOpenAIAnthropicContentBlocks(param, &results)
@@ -846,6 +845,32 @@ func finalizeSingleToolCall(param *ConvertOpenAIResponseToAnthropicParams, openA
 	*results = append(*results, translatorcommon.AppendSSEEventBytes(nil, "content_block_stop", contentBlockStopJSON, 2))
 	delete(param.ToolCallBlockIndexes, openAIToolIndex)
 	param.OpenToolCallIndex = -1
+}
+
+// FlushPendingToolArguments returns the received argument prefix before a terminal upstream error.
+func (p *ConvertOpenAIResponseToAnthropicParams) FlushPendingToolArguments() [][]byte {
+	if p == nil {
+		return nil
+	}
+	var indices []int
+	for i, acc := range p.ToolCallsAccumulator {
+		if _, open := p.ToolCallBlockIndexes[i]; open && acc != nil && acc.StartEmitted && acc.Arguments.Len() > 0 {
+			indices = append(indices, i)
+		}
+	}
+	sort.Ints(indices)
+	var events [][]byte
+	for _, i := range indices {
+		acc := p.ToolCallsAccumulator[i]
+		doc := ojson.NewDocString("{}")
+		_ = doc.Set("type", "content_block_delta")
+		_ = doc.Set("index", p.ToolCallBlockIndexes[i])
+		_ = doc.Set("delta.type", "input_json_delta")
+		_ = doc.Set("delta.partial_json", acc.Arguments.String())
+		events = append(events, translatorcommon.AppendSSEEventBytes(nil, "content_block_delta", doc.Bytes(), 2))
+		acc.Arguments.Reset()
+	}
+	return events
 }
 
 func emitBufferedInterleavedContent(param *ConvertOpenAIResponseToAnthropicParams, results *[][]byte) {

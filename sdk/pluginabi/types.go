@@ -114,6 +114,8 @@ const (
 	MethodExecutorCancel        = "executor.cancel"
 	MethodExecutorCloseSession  = "executor.close_session"
 	MethodExecutorReadiness     = "executor.readiness"
+	MethodCopilotContinuation   = "executor.copilot_continuation"
+	MethodHostCopilotPhase      = "host.copilot.phase"
 
 	MethodRequestTranslate       = "request.translate"
 	MethodRequestNormalize       = "request.normalize"
@@ -187,6 +189,8 @@ const (
 	// ErrorCodeRequestScoped marks a failure as caused by the request itself:
 	// CPA skips credential/model cooldown and stops credential rotation.
 	ErrorCodeRequestScoped = "request_scoped"
+	// ErrorCodeRequestStop ends the entire request before trying another credential.
+	ErrorCodeRequestStop = "request_stop"
 	// ErrorCodeForceCooldown forces cooldown scheduling even when cooling is
 	// disabled for the credential, falling back to the default transient cooldown
 	// when no status-specific deadline applies.
@@ -278,6 +282,8 @@ func (e *Error) StatusCode() int {
 	}
 	return e.HTTPStatus
 }
+
+func (e *Error) IsRequestStop() bool { return e != nil && e.Code == ErrorCodeRequestStop }
 
 // IsCredentialScoped reports whether the Error applies to the entire credential.
 func (e *Error) IsCredentialScoped() bool {

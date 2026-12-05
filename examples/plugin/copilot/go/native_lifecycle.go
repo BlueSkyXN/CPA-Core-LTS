@@ -1,18 +1,22 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 // nativeExecution 只记录在途状态；对话历史仍由客户端逐次提供。
 type nativeExecution struct {
+	engine        *runtimeexecutor.CopilotExecutor
+	cancelContext context.CancelFunc
 	turns         *helps.CopilotTurnLinks
 	replayAccount string
 	identity      executionIdentity
@@ -32,10 +36,18 @@ type nativeExecution struct {
 }
 
 func (r *pluginRuntime) registerNative(req rpcExecutorRequest, auth copilotAuth) (*nativeExecution, error) {
+	_, engine := engineModel(req)
+	return r.registerExecution(req, auth, engine)
+}
+
+func (r *pluginRuntime) registerExecution(req rpcExecutorRequest, auth copilotAuth, engine bool) (*nativeExecution, error) {
 	if strings.TrimSpace(req.RequestID) == "" || strings.TrimSpace(req.HostCallbackID) == "" || r.caller == nil {
 		return nil, newPluginCallError("invalid_request", "Copilot execution requires request_id and a host callback context", http.StatusBadRequest, false)
 	}
 	key := executionSessionKey(req.ExecutorRequest, auth)
+	if engine && req.Copilot != nil && (req.CallerScope != "" || req.Copilot.SessionID != "") {
+		key = sessionDigest([]string{req.AuthID, req.AuthIndex, req.CallerScope, req.WorkspaceIdentity, req.Copilot.SessionID, auth.tokenSource()})
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.accepting {
@@ -48,7 +60,15 @@ func (r *pluginRuntime) registerNative(req rpcExecutorRequest, auth copilotAuth)
 		key: key, authID: req.AuthID, authIndex: req.AuthIndex, callerScope: req.CallerScope,
 		workspaceIdentity: req.WorkspaceIdentity, executionSessionID: effectiveExecutionSessionID(req.ExecutorRequest),
 	}}
-	exec.replayAccount = sessionDigest([]string{req.AuthID, req.AuthIndex, req.CallerScope, req.WorkspaceIdentity, auth.tokenSource()})
+	if engine {
+		if r.engine == nil {
+			r.engine = runtimeexecutor.NewCopilotPluginExecutor()
+		}
+		exec.engine = r.engine
+		exec.replayAccount = r.engineOwnerLocked(exec.identity)
+	} else {
+		exec.replayAccount = sessionDigest([]string{req.AuthID, req.AuthIndex, req.CallerScope, req.WorkspaceIdentity, auth.tokenSource()})
+	}
 	r.nativeActive[req.RequestID] = exec
 	return exec, nil
 }
@@ -70,6 +90,9 @@ func (e *nativeExecution) closeUpstream(caller hostCaller, cancel bool) {
 	e.mu.Lock()
 	if cancel {
 		e.canceled = true
+		if e.cancelContext != nil {
+			e.cancelContext()
+		}
 	}
 	id := e.upstream
 	e.upstream = ""
@@ -110,7 +133,24 @@ func (r *pluginRuntime) closeNative(req pluginapi.CloseExecutionSessionRequest) 
 		return
 	}
 	r.mu.Lock()
+	if req.Scope == pluginapi.ExecutionSessionCloseScopeAuth || req.Scope == pluginapi.ExecutionSessionCloseScopeProvider {
+		for key := range r.nativeCatalogs {
+			if key.closedBy(req) {
+				delete(r.nativeCatalogs, key)
+			}
+		}
+		for key := range r.catalogFlights {
+			if key.closedBy(req) {
+				delete(r.catalogFlights, key)
+			}
+		}
+	}
 	var active []*nativeExecution
+	for key, session := range r.engineSessions {
+		if closeMatches(&session.identity, req) {
+			delete(r.engineSessions, key)
+		}
+	}
 	for _, e := range r.nativeActive {
 		if closeMatches(&e.identity, req) {
 			e.replayClosed = true
@@ -162,7 +202,13 @@ func (r *pluginRuntime) nativeReadiness(req pluginapi.ReadinessRequest, cfg plug
 	}
 	authState := pluginapi.ReadinessStateUnknown
 	authMessage := "selected credential was not supplied"
-	if len(req.StorageJSON) > 0 {
+	if req.Copilot != nil && req.Copilot.Home {
+		if _, _, err := homeCatalog(req.Copilot, req.AuthID, req.Model, req.AuthMetadata); err != nil {
+			authState, authMessage = pluginapi.ReadinessStateNotReady, "Home Copilot grant is unavailable"
+		} else {
+			authState, authMessage = pluginapi.ReadinessStateReady, "Home Copilot grant is available"
+		}
+	} else if len(req.StorageJSON) > 0 {
 		if _, err := parseStoredAuth(req.StorageJSON); err != nil {
 			authState, authMessage = pluginapi.ReadinessStateNotReady, "selected Copilot credential is invalid"
 		} else {

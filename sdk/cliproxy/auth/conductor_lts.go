@@ -333,10 +333,19 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	if hasAntigravityProvider(normalized) {
+		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
+	}
+	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return cliproxyexecutor.Response{}, errThread
 	}
+	ctx, opts, errCont := m.withAntigravityContinuationAuth(ctx, normalized, req, opts)
+	if errCont != nil {
+		return cliproxyexecutor.Response{}, errCont
+	}
+
 	if m.HomeEnabled() && !m.hasLegacyHomeRuntimeAuthForRequest(ctx, opts) {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, false)
 		if pinnedThread && errHome != nil && !isRequestStopError(errHome) {
@@ -349,6 +358,7 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 
 	var lastErr error
 	var preferredUpstreamErr error
+	attemptedAuths := make(map[string]struct{})
 	var selectionCooldownDeadline time.Time
 	// Upstream: a scheduler plugin may reject an entire retry round; keep
 	// earlier rounds' errors and skip post-processing fallbacks in that case.
@@ -378,6 +388,9 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 		roundAttempted := make(map[string]struct{})
 		attemptOpts = withAttemptedAuthTracker(attemptOpts, roundAttempted)
 		resp, errExec := m.executeMixedOnce(ctx, normalized, req, attemptOpts, maxRetryCredentials, retryRound, defaultRequestRetry)
+		for id := range roundAttempted {
+			attemptedAuths[id] = struct{}{}
+		}
 		if len(roundAttempted) > 0 {
 			continuitySession.priorAttemptSeen = true
 		}
@@ -389,6 +402,9 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 			return resp, nil
 		}
 		upstreamAttempted := hasUpstreamExecutionAttempt(errExec)
+		if isAntigravityCredentialReplayError(errExec) && (lastErr != nil || preferredUpstreamErr != nil) {
+			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
+		}
 		if isRequestTerminatedError(errExec) || isRequestStopError(errExec) {
 			return cliproxyexecutor.Response{}, errExec
 		}
@@ -586,14 +602,14 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 		lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
-		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallback(m, lastErr, normalized) {
+		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, attemptProviderFromError(lastErr), lastErr, normalized) {
 			if resp, ok, errCredits := m.tryAntigravityCreditsExecute(ctx, req, opts); errCredits != nil {
 				return cliproxyexecutor.Response{}, errCredits
 			} else if ok {
 				return resp, nil
 			}
 		}
-		lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
+		lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
 		if pinnedThread {
 			lastErr = claudeThreadReplayError(lastErr)
 		}
@@ -615,15 +631,24 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 	if len(normalized) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	if hasAntigravityProvider(normalized) {
+		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
+	}
+	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return nil, errThread
+	}
+	ctx, opts, errCont := m.withAntigravityContinuationAuth(ctx, normalized, req, opts)
+	if errCont != nil {
+		return nil, errCont
 	}
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
 
 	var lastErr error
 	var preferredUpstreamErr error
+	attemptedAuths := make(map[string]struct{})
 	var selectionCooldownDeadline time.Time
 	// Upstream: a scheduler plugin may reject an entire retry round; keep
 	// earlier rounds' errors and skip post-processing fallbacks in that case.
@@ -663,7 +688,10 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 		attemptOpts = withAttemptedAuthTracker(attemptOpts, roundAttempted)
 		continuitySession.setLastStreamContext(normalized, req.Model, opts)
 		continuitySession.setLastStreamProvider("")
-		result, errStream := m.executeStreamMixedOnce(ctx, normalized, req, attemptOpts, maxRetryCredentials, &homeRetryLimit, retryRound, defaultRequestRetry)
+		result, errStream := m.executeStreamMixedOnce(withRouteProviders(ctx, normalized), normalized, req, attemptOpts, maxRetryCredentials, &homeRetryLimit, retryRound, defaultRequestRetry)
+		for id := range roundAttempted {
+			attemptedAuths[id] = struct{}{}
+		}
 		if len(roundAttempted) > 0 {
 			continuitySession.priorAttemptSeen = true
 		}
@@ -675,6 +703,20 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 			return result, nil
 		}
 		upstreamAttempted := hasUpstreamExecutionAttempt(errStream)
+		if m.HomeEnabled() && !upstreamAttempted && committedAntigravityCredentialID(ctx) != "" && !errors.Is(errStream, context.Canceled) && !errors.Is(errStream, context.DeadlineExceeded) {
+			if prior := preferredExecutionAttemptError(lastErr, preferredUpstreamErr); prior != nil {
+				lastErr = prior
+				break
+			}
+		}
+		if isAntigravityCredentialReplayError(errStream) && (lastErr != nil || preferredUpstreamErr != nil) {
+			preferred := unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
+			var bootstrap *streamBootstrapError
+			if errors.As(preferred, &bootstrap) && bootstrap != nil {
+				return streamErrorResult(bootstrap.Headers(), preferred), nil
+			}
+			return nil, preferred
+		}
 		if isRequestTerminatedError(errStream) || isRequestStopError(errStream) {
 			return nil, errStream
 		}
@@ -895,12 +937,12 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 				return nil, errCtx
 			}
 		}
-		if preferredUpstreamErr != nil && !isDirectStreamTerminalError(lastErr) && (!m.HomeEnabled() || isHomeRetryRoundExhausted(lastErr)) {
+		if preferredUpstreamErr != nil && !isDirectStreamTerminalError(lastErr) && (!m.HomeEnabled() || isHomeRetryRoundExhausted(lastErr) || (!hasUpstreamExecutionAttempt(lastErr) && committedAntigravityCredentialID(ctx) != "")) {
 			lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		}
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
-		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallback(m, lastErr, normalized) {
+		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, attemptProviderFromError(lastErr), lastErr, normalized) {
 			if result, ok, errCredits := m.tryAntigravityCreditsExecuteStream(ctx, req, opts); errCredits != nil {
 				return nil, errCredits
 			} else if ok {
@@ -909,7 +951,7 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 			}
 		}
 		if !m.HomeEnabled() {
-			lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
+			lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
 		}
 		if pinnedThread {
 			lastErr = claudeThreadReplayError(lastErr)

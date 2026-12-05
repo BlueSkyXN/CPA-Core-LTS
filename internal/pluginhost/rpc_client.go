@@ -91,6 +91,8 @@ func (e rpcError) IsCredentialScoped() bool {
 	return e.credentialScoped || strings.EqualFold(strings.TrimSpace(e.Code), pluginabi.ErrorCodeCredentialQuota)
 }
 
+func (e rpcError) IsRequestStop() bool { return e.Code == pluginabi.ErrorCodeRequestStop }
+
 func (e rpcError) IsRequestScoped() bool {
 	return !e.IsCredentialScoped() && strings.EqualFold(strings.TrimSpace(e.Code), pluginabi.ErrorCodeRequestScoped)
 }
@@ -190,6 +192,9 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 			ExecutorOutputFormats:         append([]string(nil), resp.Capabilities.ExecutorOutputFormats...),
 			ExecutorRouteProtocols:        append([]string(nil), resp.Capabilities.ExecutorRouteProtocols...),
 		},
+	}
+	if resp.Capabilities.CopilotExecutionV1 && resp.Capabilities.Executor {
+		plugin.Capabilities.CopilotExecutionV1 = adapter
 	}
 	if resp.Capabilities.ModelRegistrar {
 		plugin.Capabilities.ModelRegistrar = adapter
@@ -911,6 +916,10 @@ func (a *rpcPluginAdapter) Execute(ctx context.Context, req pluginapi.ExecutorRe
 		ExecutorRequest: a.executorRequestForSchema(req),
 		HostCallbackID:  callbackID,
 	})
+}
+
+func (a *rpcPluginAdapter) CopilotContinuationOwner(ctx context.Context, req pluginapi.CopilotContinuationRequest) (pluginapi.CopilotContinuationResponse, error) {
+	return callPlugin[pluginapi.CopilotContinuationResponse](ctx, a.client, pluginabi.MethodCopilotContinuation, req)
 }
 
 func (a *rpcPluginAdapter) CountTokens(ctx context.Context, req pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {

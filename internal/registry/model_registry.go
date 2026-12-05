@@ -60,6 +60,8 @@ type ModelInfo struct {
 	ConfiguredAlias bool `json:"-" yaml:"-"`
 	// PluginCatalog records account-scoped plugin discovery even when a native executor handles inference.
 	PluginCatalog bool `json:"-" yaml:"-"`
+	// PluginOwnsExecution marks routes whose protocol support is decided by the executing plugin.
+	PluginOwnsExecution bool `json:"-" yaml:"-"`
 	// These plugin-advertised capabilities belong to a single credential's route.
 	SupportedEndpoints          []string `json:"-" yaml:"-"`
 	MaxNonStreamingOutputTokens int      `json:"-" yaml:"-"`
@@ -109,6 +111,8 @@ type ModelInfo struct {
 	// SupportsWebSearch indicates this Antigravity model is listed by
 	// fetchAvailableModels.webSearchModelIds and can execute native googleSearch.
 	SupportsWebSearch bool `json:"supports_web_search,omitempty"`
+	// SupportsDecisions declares that this route accepts the Decisions protocol.
+	SupportsDecisions bool `json:"-"`
 
 	// SupportConfigurationUpdate reports internal support for configuration_update.
 	SupportConfigurationUpdate bool `json:"-"`
@@ -147,12 +151,14 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 	type modelInfoAlias ModelInfo
 	aux := struct {
 		*modelInfoAlias
+		SupportsDecisions          bool                `json:"supports_decisions"`
 		NativeCapabilities         *NativeCapabilities `json:"native_capabilities"`
 		SupportConfigurationUpdate bool                `json:"support_configuration_update"`
 	}{modelInfoAlias: (*modelInfoAlias)(m)}
 	if errUnmarshal := json.Unmarshal(data, &aux); errUnmarshal != nil {
 		return errUnmarshal
 	}
+	m.SupportsDecisions = aux.SupportsDecisions
 	m.NativeCapabilities = aux.NativeCapabilities
 	m.SupportConfigurationUpdate = aux.SupportConfigurationUpdate
 	return nil
@@ -1581,13 +1587,15 @@ func (r *ModelRegistry) ClientModelRoute(clientID string, modelIDs ...string) (m
 	return route.MetadataModelID, route.OAuthAlias
 }
 
-// ClientModelRouteInfo describes the source and alias of a registered route.
+// ClientModelRouteInfo describes the source, alias and protocol capabilities of a registered route.
 type ClientModelRouteInfo struct {
-	ID               string
-	SourceModelID    string
-	MetadataModelID  string
-	OAuthAlias       string
-	OAuthAliasSource string
+	ID                  string
+	SourceModelID       string
+	MetadataModelID     string
+	OAuthAlias          string
+	OAuthAliasSource    string
+	SupportsDecisions   bool
+	PluginOwnsExecution bool
 }
 
 // LookupClientModelRoute returns the first matching route registered by this client.
@@ -1601,11 +1609,13 @@ func (r *ModelRegistry) LookupClientModelRoute(clientID string, modelIDs ...stri
 		return ClientModelRouteInfo{}
 	}
 	return ClientModelRouteInfo{
-		ID:               info.ID,
-		SourceModelID:    info.SourceModelID,
-		MetadataModelID:  info.MetadataModelID,
-		OAuthAlias:       info.OAuthAlias,
-		OAuthAliasSource: info.OAuthAliasSource,
+		ID:                  info.ID,
+		SourceModelID:       info.SourceModelID,
+		MetadataModelID:     info.MetadataModelID,
+		OAuthAlias:          info.OAuthAlias,
+		OAuthAliasSource:    info.OAuthAliasSource,
+		SupportsDecisions:   info.SupportsDecisions,
+		PluginOwnsExecution: info.PluginOwnsExecution,
 	}
 }
 

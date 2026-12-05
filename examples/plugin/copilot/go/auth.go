@@ -12,10 +12,16 @@ import (
 
 // 长期层凭据：github_token 是 GitHub OAuth/PAT 长期令牌；短时 Copilot token 只存内存。
 type copilotAuth struct {
+	owner       catalogOwner
 	Type        string `json:"type"`
 	AuthMode    string `json:"auth_mode"`
 	GitHubToken string `json:"github_token,omitempty"`
 	Label       string `json:"label,omitempty"`
+}
+
+func (auth copilotAuth) forCatalog(id, index string) copilotAuth {
+	auth.owner = catalogOwner{id, index}
+	return auth
 }
 
 func parseStoredAuth(raw []byte) (copilotAuth, error) {

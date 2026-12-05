@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -158,6 +159,8 @@ func TestNativeDirectPreservesRequestAndUsageWithoutRunner(t *testing.T) {
 				case "/copilot_internal/v2/token":
 					tokens.Add(1)
 					copilotTokenFixture(w)
+				case "/meta":
+					w.WriteHeader(http.StatusNotFound)
 				case "/models":
 					serveCopilotModels(w)
 				case "/chat/completions":
@@ -312,6 +315,8 @@ func TestNativeCatalogPolicyPrefixExclusionAndCache(t *testing.T) {
 		switch request.URL.Path {
 		case "/copilot_internal/v2/token":
 			copilotTokenFixture(w)
+		case "/meta":
+			w.WriteHeader(http.StatusNotFound)
 		case "/models":
 			catalogs.Add(1)
 			if request.Header.Get("Authorization") != "Bearer cc-fixture" {
@@ -399,6 +404,8 @@ func TestNativeExecutionRefreshesTokenOnceOn401(t *testing.T) {
 						return
 					}
 					fmt.Fprint(w, `{"token":"cc-fresh","refresh_in":1800}`)
+				case "/meta":
+					w.WriteHeader(http.StatusNotFound)
 				case "/models":
 					serveCopilotModels(w)
 				case "/chat/completions":
@@ -443,6 +450,8 @@ func TestNativeCatalogRefreshesTokenOn401(t *testing.T) {
 				return
 			}
 			fmt.Fprint(w, `{"token":"cc-fresh","refresh_in":1800}`)
+		case "/meta":
+			w.WriteHeader(http.StatusNotFound)
 		case "/models":
 			if models.Add(1) == 1 {
 				w.WriteHeader(http.StatusUnauthorized)
@@ -471,6 +480,8 @@ func TestNativeFailedStreamPreservesReportedUsage(t *testing.T) {
 				switch request.URL.Path {
 				case "/copilot_internal/v2/token":
 					copilotTokenFixture(w)
+				case "/meta":
+					w.WriteHeader(http.StatusNotFound)
 				case "/models":
 					serveCopilotModels(w)
 				case "/chat/completions":
@@ -515,6 +526,8 @@ func TestNativeRejectsUnknownModelAndBadFrames(t *testing.T) {
 				switch request.URL.Path {
 				case "/copilot_internal/v2/token":
 					copilotTokenFixture(w)
+				case "/meta":
+					w.WriteHeader(http.StatusNotFound)
 				case "/models":
 					serveCopilotModels(w)
 				case "/chat/completions":
@@ -550,6 +563,8 @@ func TestNativeRejectsModelsWithoutChatEndpointBeforeInference(t *testing.T) {
 		switch req.URL.Path {
 		case "/copilot_internal/v2/token":
 			copilotTokenFixture(w)
+		case "/meta":
+			w.WriteHeader(http.StatusNotFound)
 		case "/models":
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, copilotRoutedModelsPayload())
@@ -603,6 +618,8 @@ func TestNativeCancelOwnershipQuiesceAndContinuation(t *testing.T) {
 		switch request.URL.Path {
 		case "/copilot_internal/v2/token":
 			copilotTokenFixture(w)
+		case "/meta":
+			w.WriteHeader(http.StatusNotFound)
 		case "/models":
 			serveCopilotModels(w)
 		case "/chat/completions":
@@ -701,6 +718,8 @@ func TestNativeEmbeddingsExecutesThroughCatalog(t *testing.T) {
 		switch request.URL.Path {
 		case "/copilot_internal/v2/token":
 			copilotTokenFixture(w)
+		case "/meta":
+			w.WriteHeader(http.StatusNotFound)
 		case "/models":
 			serveCopilotModels(w)
 		case "/embeddings":
@@ -871,4 +890,77 @@ func TestParseNativeCatalogDropsLegacyEndpointlessModels(t *testing.T) {
 		catalogAllowsEndpoint(entry, "claude-sonnet-5.5", "/responses") || catalogAllowsEndpoint(entry, "ws-only", "/chat/completions") {
 		t.Fatal("per-model endpoints must decide which protocol the account allows")
 	}
+}
+
+func TestFusionMetaRetainsOnlyUnexpiredEntitlements(t *testing.T) {
+	var status atomic.Int32
+	var enabled atomic.Bool
+	enabled.Store(true)
+	r, _ := copilotFixture(t, func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/copilot_internal/v2/token":
+			copilotTokenFixture(w)
+		case "/models":
+			fmt.Fprint(w, copilotModelsPayload())
+		case "/meta":
+			if code := int(status.Load()); code != 0 {
+				w.WriteHeader(code)
+				return
+			}
+			fmt.Fprintf(w, `{"auto":{"enabled":%t,"tiers":[{"id":"hydrafusion","enabled":true}]}}`, enabled.Load())
+		case "/copilot_internal/user":
+			fmt.Fprint(w, `{"copilot_plan":"individual"}`)
+		default:
+			t.Errorf("unexpected path %s", req.URL.Path)
+		}
+	})
+	cfg := r.loadedConfig()
+	cfg.ModelCacheTTL = 0
+	auth := copilotAuth{Type: "copilot", AuthMode: "github_token", GitHubToken: "fixture", owner: catalogOwner{"fixture", "index"}}
+	check := func(want bool) *copilot.CatalogSnapshot {
+		t.Helper()
+		ent, err := r.nativeCatalog(auth, "fixture-callback", cfg)
+		if err != nil || catalogAllowsEndpoint(ent, copilot.FusionHighModel, copilot.Chat) != want {
+			t.Fatalf("entitlement published: want %v, err %v", want, err)
+		}
+		return ent.account.SnapshotForDispatch("fixture", sharedCopilotOrigin, copilot.FusionHighModel, time.Now())
+	}
+	first := check(true)
+	status.Store(503)
+	for range 2 {
+		if next := check(true); next == nil || !next.Fusion.ExpiresAt.Equal(first.Fusion.ExpiresAt) {
+			t.Fatal("temporary failure extended the entitlement")
+		}
+	}
+	for _, code := range []int32{401, 403, 404} {
+		status.Store(code)
+		check(false)
+		status.Store(503)
+		check(false)
+		status.Store(0)
+		check(true)
+	}
+	enabled.Store(false)
+	check(false)
+	status.Store(503)
+	check(false)
+	status.Store(0)
+	enabled.Store(true)
+	check(true)
+	r.closeNative(pluginapi.CloseExecutionSessionRequest{Scope: pluginapi.ExecutionSessionCloseScopeAuth, AuthID: "fixture"})
+	status.Store(503)
+	check(false)
+	// Seed an expired account under a still-valid model-list cache.
+	status.Store(0)
+	enabled.Store(true)
+	check(true)
+	r.mu.Lock()
+	for k, ent := range r.nativeCatalogs {
+		ent.account = copilot.NewCatalog(nil, time.Now().Add(-2*copilot.CatalogMaxAge))
+		ent.expires = time.Now().Add(time.Hour)
+		r.nativeCatalogs[k] = ent
+	}
+	r.mu.Unlock()
+	status.Store(503)
+	check(false)
 }

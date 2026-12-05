@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/MoeForge/moego/ojson"
 	"net/http"
 	"reflect"
 	"strings"
@@ -12,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	responses "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/openai/openai/responses"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -28,6 +28,8 @@ func TestNativeEmptyStreamRecovery(t *testing.T) {
 					switch req.URL.Path {
 					case "/copilot_internal/v2/token":
 						copilotTokenFixture(w)
+					case "/meta":
+						w.WriteHeader(http.StatusNotFound)
 					case "/models":
 						serveCopilotModels(w)
 					case "/chat/completions":
@@ -124,6 +126,8 @@ func TestNativeTerminalBoundaries(t *testing.T) {
 				switch req.URL.Path {
 				case "/copilot_internal/v2/token":
 					copilotTokenFixture(w)
+				case "/meta":
+					w.WriteHeader(http.StatusNotFound)
 				case "/models":
 					serveCopilotModels(w)
 				case "/chat/completions":
@@ -227,6 +231,8 @@ func TestNativeCancelDuringEmptyRetry(t *testing.T) {
 		switch req.URL.Path {
 		case "/copilot_internal/v2/token":
 			copilotTokenFixture(w)
+		case "/meta":
+			w.WriteHeader(http.StatusNotFound)
 		case "/models":
 			serveCopilotModels(w)
 		case "/chat/completions":

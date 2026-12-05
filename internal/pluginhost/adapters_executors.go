@@ -27,6 +27,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 )
 
@@ -304,6 +305,7 @@ func newExecutorAdapterRegistration(h *Host, record capabilityRecord, provider s
 			canceller:         record.plugin.Capabilities.ExecutionCanceller,
 			sessionCloser:     record.plugin.Capabilities.ExecutionSessionCloser,
 			readiness:         record.plugin.Capabilities.ProviderReadiness,
+			copilotV1:         record.plugin.Capabilities.CopilotExecutionV1,
 			inputFormats:      normalizeExecutorFormats(record.plugin.Capabilities.ExecutorInputFormats),
 			outputFormats:     normalizeExecutorFormats(record.plugin.Capabilities.ExecutorOutputFormats),
 			routeProtocols:    normalizeExecutorFormats(record.plugin.Capabilities.ExecutorRouteProtocols),
@@ -590,6 +592,7 @@ type executorAdapter struct {
 	path             string
 	version          string
 	provider         string
+	copilotV1        pluginapi.CopilotContinuationResolver
 	homeAuthProvider string
 	homePlugin       *loadedPlugin
 	executor         pluginapi.ProviderExecutor
@@ -624,6 +627,8 @@ func (a *executorAdapter) UsageExecutorType() string {
 }
 
 type preparedExecutorCall struct {
+	copilotEngine               bool
+	copilotCount                bool
 	req                         coreexecutor.Request
 	opts                        coreexecutor.Options
 	inputRequested              sdktranslator.Format
@@ -673,6 +678,16 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 	}
 
 	grant, local := homeplugins.ExecutorGrant(ctx)
+	if !local && a.useCopilotEngine(ctx, auth, req.Model, outputFormat, countTokens) {
+		// The shared engine must see client evidence before translation and apply each phase's rules once.
+		if countTokens {
+			outputFormat = requestedFormat
+		}
+		req.Format = outputFormat
+		opts.SourceFormat = inputRequested
+		opts.ResponseFormat = outputFormat
+		return preparedExecutorCall{req: req, opts: opts, inputRequested: inputRequested, requestedFormat: requestedFormat, inputFormat: inputRequested, outputFormat: outputFormat, copilotEngine: true, copilotCount: countTokens}, nil
+	}
 	baseModel := strings.TrimSpace(req.Model)
 	if local {
 		baseModel = grant.Model
@@ -1070,6 +1085,20 @@ func sendExecutorPluginStreamChunk(ctx context.Context, out chan<- pluginapi.Exe
 	}
 }
 
+// debugLogStaticSelection covers plugin routes that bypass credential selection.
+func (a *executorAdapter) debugLogStaticSelection(ctx context.Context, auth *coreauth.Auth, model string) {
+	if auth != nil || !log.IsLevelEnabled(log.DebugLevel) {
+		return
+	}
+	entry := log.NewEntry(log.StandardLogger())
+	if ctx != nil {
+		if requestID := internallogging.GetRequestID(ctx); requestID != "" {
+			entry = entry.WithField("request_id", requestID)
+		}
+	}
+	entry.Debugf("Use plugin executor plugin=%s provider=%s for model %s", a.pluginID, a.Identifier(), model)
+}
+
 func (a *executorAdapter) Execute(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
 	resp, _, err := a.executeWithAttribution(ctx, auth, req, opts)
 	return resp, err
@@ -1107,11 +1136,13 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		}
 	}()
 
+	a.debugLogStaticSelection(ctx, auth, req.Model)
 	prepared, errPrepare := a.prepareExecutorCallForAuth(ctx, auth, req, opts)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, nil, errPrepare
 	}
 	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	ctx = a.bindCopilotExecution(ctx, auth, prepared, &pluginReq)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
 			return coreexecutor.Response{}, nil, errReady
@@ -1210,11 +1241,13 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		}
 	}()
 
+	a.debugLogStaticSelection(ctx, auth, req.Model)
 	prepared, errPrepare := a.prepareExecutorCallForAuth(ctx, auth, req, opts)
 	if errPrepare != nil {
 		return nil, nil, errPrepare
 	}
 	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	ctx = a.bindCopilotExecution(ctx, auth, prepared, &pluginReq)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
 			return nil, nil, errReady
@@ -1280,6 +1313,11 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
 	}
 	internallogging.SetResponseHeaders(ctx, cloneHeader(pluginResp.Headers))
+	if reporter != nil && !isClaudePluginOpenAI(prepared) {
+		delivery := &pluginStreamDelivery{done: make(chan struct{}), stop: usage.SupportStreamDelivery(ctx)}
+		ctx = context.WithValue(ctx, pluginStreamDeliveryKey{}, delivery)
+		streamCtx = context.WithValue(streamCtx, pluginStreamDeliveryKey{}, delivery)
+	}
 	streamResult := a.settleAndTranslateExecutorStream(ctx, streamCtx, cancelStream, pluginReq, prepared, reporter, pluginResp, cancelStreamToPlugin)
 	streamHandedOff = true
 	return streamResult, pluginResp.Attribution, nil
@@ -1395,11 +1433,13 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 		}
 	}()
 
+	a.debugLogStaticSelection(ctx, auth, req.Model)
 	prepared, errPrepare := a.prepareExecutorCallForAuthMode(ctx, auth, req, opts, true)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, errPrepare
 	}
 	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	ctx = a.bindCopilotExecution(ctx, auth, prepared, &pluginReq)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
 			return coreexecutor.Response{}, errReady
@@ -1620,7 +1660,17 @@ func (a *executorAdapter) mapExecutorStreamChunks(ctx context.Context, in <-chan
 		return out
 	}
 	go func() {
-		defer close(out)
+		delivery, _ := ctx.Value(pluginStreamDeliveryKey{}).(*pluginStreamDelivery)
+		var terminalBuf []byte
+		defer func() {
+			if delivery != nil && !delivery.terminal {
+				delivery.stop()
+			}
+			close(out)
+			if delivery != nil {
+				close(delivery.done)
+			}
+		}()
 		for {
 			var mapped coreexecutor.StreamChunk
 			select {
@@ -1635,10 +1685,20 @@ func (a *executorAdapter) mapExecutorStreamChunks(ctx context.Context, in <-chan
 					Err:     a.homeLocalExecutorError(ctx, chunk.Err),
 				}
 			}
+			isTerminal := false
+			if delivery != nil {
+				if mapped.Err != nil {
+					delivery.stop()
+				}
+				isTerminal = mapped.Err == nil && !delivery.terminal && helps.ObservePluginExecutorTerminalChunk(mapped.Payload, &terminalBuf)
+			}
 			select {
 			case <-ctx.Done():
 				return
 			case out <- mapped:
+				if isTerminal {
+					delivery.terminal = true
+				}
 			}
 		}
 	}()

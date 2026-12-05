@@ -246,6 +246,7 @@ type Manager struct {
 	cacheDiagnostics          *diagnostics.Store
 	flowControl               *flowcontrol.Engine
 	flowControlError          atomic.Pointer[FlowControlUpdateFailure]
+	lazyAntigravityCatalog    func(context.Context, string)
 	inFlightTracker           *inFlightTracker
 	store                     Store
 	cooldownStore             CooldownStateStore
@@ -263,11 +264,12 @@ type Manager struct {
 	syncedVersion             atomic.Uint64
 	auths                     map[string]*Auth
 	// authGeneration is allocated under mu and never persisted.
-	authGeneration     uint64
-	authEpochs         map[string]uint64
-	scheduler          *authScheduler
-	authChangeWatchers map[string]map[chan struct{}]struct{}
-	executionSeq       atomic.Uint64
+	authGeneration              uint64
+	authEpochs                  map[string]uint64
+	scheduler                   *authScheduler
+	authChangeWatchers          map[string]map[chan struct{}]struct{}
+	executionSeq                atomic.Uint64
+	antigravitySuppressionOwner atomic.Uint64
 	// pluginScheduler runs outside m.mu before falling back to native selection.
 	pluginScheduler     PluginScheduler
 	homePluginExecutors HomePluginExecutorResolver
@@ -386,6 +388,7 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 		codexRateLimitContinuity: newCodexRateLimitContinuityStore(),
 	}
 	manager.flowControl, _ = flowcontrol.New(flowcontrol.Config{})
+	manager.antigravitySuppressionOwner.Store(NextAntigravitySuppressionOwnerID())
 	// atomic.Value requires non-nil initial value.
 	manager.runtimeConfig.Store(&internalconfig.Config{})
 	manager.apiKeyModelRouting.Store(&apiKeyModelRoutingSnapshot{config: &internalconfig.Config{}})
@@ -395,6 +398,22 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 	}
 	manager.scheduler = newAuthScheduler(selector)
 	return manager
+}
+
+// AntigravitySuppressionOwnerID returns the stable non-zero owner identifier
+// used to scope Antigravity AICode metadata suppression entries for this manager.
+func (m *Manager) AntigravitySuppressionOwnerID() uint64 {
+	if m == nil {
+		return 0
+	}
+	if id := m.antigravitySuppressionOwner.Load(); id != 0 {
+		return id
+	}
+	candidate := NextAntigravitySuppressionOwnerID()
+	if m.antigravitySuppressionOwner.CompareAndSwap(0, candidate) {
+		return candidate
+	}
+	return m.antigravitySuppressionOwner.Load()
 }
 
 // SetResultPolicy sets an execution result policy invoked before in-memory quota mutations and persistence.

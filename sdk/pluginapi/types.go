@@ -2,6 +2,7 @@
 package pluginapi
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -155,6 +156,8 @@ type Capabilities struct {
 	// and a planned protocol is forced as both the request and the response format.
 	// Empty leaves host-side route planning off.
 	ExecutorRouteProtocols []string
+	// CopilotExecutionV1 negotiates account-scoped continuations, Home credentials and per-phase host policy.
+	CopilotExecutionV1 CopilotContinuationResolver
 	// RequestTranslator converts canonical requests into provider-specific payloads.
 	RequestTranslator RequestTranslator
 	// RequestNormalizer converts provider-specific requests into canonical payloads.
@@ -275,6 +278,8 @@ type ModelInfo struct {
 	IsCompat bool `json:"IsCompat,omitempty"`
 	// UserDefined reports whether the model was provided by user configuration.
 	UserDefined bool
+	// SupportsDecisions declares that the executor accepts openai-decisions requests for this model.
+	SupportsDecisions bool `json:"supports_decisions,omitempty"`
 }
 
 // NativeCapabilities contains optional provider-hosted tool support.
@@ -288,6 +293,9 @@ type NativeCapabilities struct {
 	// not select a replay protocol.
 	WebSearchReplay string `json:"WebSearchReplay,omitempty"`
 }
+
+// GetSupportsDecisions lets hosts discover the declaration across SDK versions.
+func (m ModelInfo) GetSupportsDecisions() bool { return m.SupportsDecisions }
 
 // ThinkingSupport describes supported reasoning budget controls.
 type ThinkingSupport struct {
@@ -563,6 +571,8 @@ type AuthModelRequest struct {
 	Plugin Metadata
 	// AuthID identifies the auth record used for discovery.
 	AuthID string
+	// AuthIndex binds cached discovery to credential lifecycle notifications.
+	AuthIndex string `json:"AuthIndex,omitempty"`
 	// AuthProvider identifies the credential provider.
 	AuthProvider string
 	// StorageJSON contains provider-owned persisted auth data.
@@ -716,6 +726,15 @@ type SchedulerPickResponse struct {
 	RejectReason string
 	// RejectCode is an optional machine-readable error code for the rejection (defaults to "auth_unavailable").
 	RejectCode string
+	// RejectHTTPStatus optionally sets the HTTP status code (400-599) returned to the client
+	// when Reject is true and Handled is true.
+	RejectHTTPStatus int
+	// RejectRetryAfterSeconds optionally sets a Retry-After delay in seconds when
+	// Reject is true and Handled is true.
+	RejectRetryAfterSeconds int
+	// RejectBody optionally carries a structured JSON object error body when
+	// Reject is true and Handled is true.
+	RejectBody json.RawMessage
 	// ExcludeCandidates optionally lists auth IDs to exclude for the current selection pass
 	// when the scheduler declines handling (Handled: false) or delegates to a built-in scheduler.
 	ExcludeCandidates []string
@@ -724,20 +743,26 @@ type SchedulerPickResponse struct {
 // UnmarshalJSON supports both Go struct field names and snake_case field names.
 func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	type rawResponse struct {
-		AuthID               *string         `json:"AuthID"`
-		AltAuthID            *string         `json:"auth_id"`
-		DelegateBuiltin      *string         `json:"DelegateBuiltin"`
-		AltDelegate          *string         `json:"delegate_builtin"`
-		Handled              *bool           `json:"Handled"`
-		AltHandled           *bool           `json:"handled"`
-		Reject               *bool           `json:"Reject"`
-		AltReject            *bool           `json:"reject"`
-		RejectReason         *string         `json:"RejectReason"`
-		AltRejectReason      *string         `json:"reject_reason"`
-		RejectCode           *string         `json:"RejectCode"`
-		AltRejectCode        *string         `json:"reject_code"`
-		ExcludeCandidates    json.RawMessage `json:"ExcludeCandidates"`
-		AltExcludeCandidates json.RawMessage `json:"exclude_candidates"`
+		AuthID                     *string         `json:"AuthID"`
+		AltAuthID                  *string         `json:"auth_id"`
+		DelegateBuiltin            *string         `json:"DelegateBuiltin"`
+		AltDelegate                *string         `json:"delegate_builtin"`
+		Handled                    *bool           `json:"Handled"`
+		AltHandled                 *bool           `json:"handled"`
+		Reject                     *bool           `json:"Reject"`
+		AltReject                  *bool           `json:"reject"`
+		RejectReason               *string         `json:"RejectReason"`
+		AltRejectReason            *string         `json:"reject_reason"`
+		RejectCode                 *string         `json:"RejectCode"`
+		AltRejectCode              *string         `json:"reject_code"`
+		RejectHTTPStatus           *int            `json:"RejectHTTPStatus"`
+		AltRejectHTTPStatus        *int            `json:"reject_http_status"`
+		RejectRetryAfterSeconds    *int            `json:"RejectRetryAfterSeconds"`
+		AltRejectRetryAfterSeconds *int            `json:"reject_retry_after_seconds"`
+		RejectBody                 json.RawMessage `json:"RejectBody"`
+		AltRejectBody              json.RawMessage `json:"reject_body"`
+		ExcludeCandidates          json.RawMessage `json:"ExcludeCandidates"`
+		AltExcludeCandidates       json.RawMessage `json:"exclude_candidates"`
 	}
 	var raw rawResponse
 	if errUnmarshal := json.Unmarshal(data, &raw); errUnmarshal != nil {
@@ -773,6 +798,21 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	} else if raw.AltRejectCode != nil {
 		r.RejectCode = *raw.AltRejectCode
 	}
+	if raw.RejectHTTPStatus != nil {
+		r.RejectHTTPStatus = *raw.RejectHTTPStatus
+	} else if raw.AltRejectHTTPStatus != nil {
+		r.RejectHTTPStatus = *raw.AltRejectHTTPStatus
+	}
+	if raw.RejectRetryAfterSeconds != nil {
+		r.RejectRetryAfterSeconds = *raw.RejectRetryAfterSeconds
+	} else if raw.AltRejectRetryAfterSeconds != nil {
+		r.RejectRetryAfterSeconds = *raw.AltRejectRetryAfterSeconds
+	}
+	if len(raw.RejectBody) > 0 {
+		r.RejectBody = normalizeRejectBodyJSON(raw.RejectBody)
+	} else if len(raw.AltRejectBody) > 0 {
+		r.RejectBody = normalizeRejectBodyJSON(raw.AltRejectBody)
+	}
 	if len(raw.ExcludeCandidates) > 0 {
 		excluded, errExclude := parseExcludeCandidatesJSON(raw.ExcludeCandidates)
 		if errExclude != nil {
@@ -787,6 +827,22 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 		r.ExcludeCandidates = excluded
 	}
 	return nil
+}
+
+func normalizeRejectBodyJSON(raw []byte) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return nil
+	}
+	parsed := ojson.ParseBytes(trimmed)
+	if !parsed.IsObject() {
+		return nil
+	}
+	var compact bytes.Buffer
+	if errCompact := json.Compact(&compact, trimmed); errCompact == nil {
+		return json.RawMessage(compact.Bytes())
+	}
+	return json.RawMessage(bytes.Clone(trimmed))
 }
 
 func parseExcludeCandidatesJSON(raw []byte) ([]string, error) {
@@ -1118,18 +1174,19 @@ type ReadinessCheck struct {
 // executor call. That context is credential-bearing and must stay inside the
 // provider capability; it must not be copied into diagnostics or logs.
 type ReadinessRequest struct {
-	Purpose            ReadinessPurpose  `json:"Purpose,omitempty"`
-	Provider           string            `json:"Provider,omitempty"`
-	Model              string            `json:"Model,omitempty"`
-	AuthID             string            `json:"AuthID,omitempty"`
-	AuthIndex          string            `json:"AuthIndex,omitempty"`
-	AuthProvider       string            `json:"AuthProvider,omitempty"`
-	StorageJSON        []byte            `json:"StorageJSON,omitempty"`
-	AuthMetadata       map[string]any    `json:"AuthMetadata,omitempty"`
-	AuthAttributes     map[string]string `json:"AuthAttributes,omitempty"`
-	ExecutionSessionID string            `json:"ExecutionSessionID,omitempty"`
-	CallerScope        string            `json:"CallerScope,omitempty"`
-	WorkspaceIdentity  string            `json:"WorkspaceIdentity,omitempty"`
+	Copilot            *CopilotExecutionContext `json:"Copilot,omitempty"`
+	Purpose            ReadinessPurpose         `json:"Purpose,omitempty"`
+	Provider           string                   `json:"Provider,omitempty"`
+	Model              string                   `json:"Model,omitempty"`
+	AuthID             string                   `json:"AuthID,omitempty"`
+	AuthIndex          string                   `json:"AuthIndex,omitempty"`
+	AuthProvider       string                   `json:"AuthProvider,omitempty"`
+	StorageJSON        []byte                   `json:"StorageJSON,omitempty"`
+	AuthMetadata       map[string]any           `json:"AuthMetadata,omitempty"`
+	AuthAttributes     map[string]string        `json:"AuthAttributes,omitempty"`
+	ExecutionSessionID string                   `json:"ExecutionSessionID,omitempty"`
+	CallerScope        string                   `json:"CallerScope,omitempty"`
+	WorkspaceIdentity  string                   `json:"WorkspaceIdentity,omitempty"`
 }
 
 // ReadinessResponse reports provider execution readiness and negotiated capabilities.
@@ -1542,6 +1599,8 @@ type ExecutorHTTPResponse struct {
 
 // ExecutorRequest describes a model execution or token counting call.
 type ExecutorRequest struct {
+	// Copilot is populated by the host only for executors that negotiated CopilotExecutionV1.
+	Copilot *CopilotExecutionContext `json:"Copilot,omitempty"`
 	// RequestID identifies one execution and remains stable across auth retries.
 	RequestID string `json:"RequestID,omitempty"`
 	// ExecutionSessionID identifies a Core-owned long-lived execution session, when present.

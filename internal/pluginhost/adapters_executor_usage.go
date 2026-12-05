@@ -5,9 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/MoeForge/moego/ojson"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -65,6 +65,7 @@ type formalPluginStreamUsage struct {
 	buffer     helps.StreamUsageBuffer
 	lineBuffer []byte
 	sawPayload bool
+	settled    bool // Set by the single observer before handing final accounting to delivery.
 }
 
 func (u *formalPluginStreamUsage) observe(payload []byte) {
@@ -102,10 +103,19 @@ func observePluginStreamFailure(buffer *helps.StreamUsageBuffer, err error) {
 	}
 }
 
+type pluginStreamDeliveryKey struct{}
+
+type pluginStreamDelivery struct {
+	done     chan struct{}
+	stop     func()
+	terminal bool // written by the final output producer before closing done
+}
+
 func (u *formalPluginStreamUsage) publish(ctx context.Context, err error) {
-	if u.reporter == nil {
+	if u.reporter == nil || u.settled {
 		return
 	}
+	u.settled = true
 	if len(u.lineBuffer) > 0 {
 		helps.ObservePluginExecutorStreamUsage(u.format.String(), u.lineBuffer, &u.buffer)
 		u.lineBuffer = nil
@@ -113,6 +123,31 @@ func (u *formalPluginStreamUsage) publish(ctx context.Context, err error) {
 	if err == nil {
 		err = ctx.Err()
 	}
+	delivery, _ := ctx.Value(pluginStreamDeliveryKey{}).(*pluginStreamDelivery)
+	if delivery != nil && (err == nil || errors.Is(err, context.Canceled)) {
+		go func() {
+			<-delivery.done
+			defer delivery.stop()
+			// A consumer may need EOF before it can acknowledge its final write.
+			if ack, tracked := coreusage.WaitStreamDelivery(ctx); tracked {
+				if ack != nil || delivery.terminal {
+					err = ack
+				}
+			}
+			if delivery.terminal && errors.Is(err, context.Canceled) {
+				err = nil
+			}
+			u.publishResult(ctx, err)
+		}()
+		return
+	}
+	if delivery != nil {
+		delivery.stop()
+	}
+	u.publishResult(ctx, err)
+}
+
+func (u *formalPluginStreamUsage) publishResult(ctx context.Context, err error) {
 	if err == nil && !u.sawPayload {
 		err = emptyFormalPluginStreamError()
 	}

@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -16,8 +19,19 @@ const (
 	maxNativeCatalogItems = 256
 )
 
+type catalogOwner struct{ id, index string }
+type catalogKey struct {
+	catalogOwner
+	credential string
+}
+
+func (key catalogKey) closedBy(req pluginapi.CloseExecutionSessionRequest) bool {
+	return closeMatches(&executionIdentity{authID: key.id, authIndex: key.index}, req)
+}
+
 type nativeCatalogEntry struct {
 	models  []pluginapi.ModelInfo
+	account *copilot.Catalog
 	expires time.Time
 }
 
@@ -54,8 +68,9 @@ func (r *pluginRuntime) nativeCatalog(auth copilotAuth, callbackID string, cfg p
 	}
 	r.mu.Lock()
 	epoch := cfg.generation
-	key := sessionDigest([]string{copilotTokenCacheKey(auth, cfg.GitHubAPIEndpoint), cfg.CopilotAPIEndpoint, strconv.FormatUint(epoch, 10)})
-	if cached, ok := r.nativeCatalogs[key]; ok && time.Now().Before(cached.expires) {
+	key := catalogKey{auth.owner, sessionDigest([]string{copilotTokenCacheKey(auth, cfg.GitHubAPIEndpoint), cfg.CopilotAPIEndpoint, strconv.FormatUint(epoch, 10)})}
+	cached := r.nativeCatalogs[key]
+	if time.Now().Before(cached.expires) && cached.account.Active(time.Now()) == cached.account {
 		r.mu.Unlock()
 		return cloneCatalog(cached), nil
 	}
@@ -67,14 +82,18 @@ func (r *pluginRuntime) nativeCatalog(auth copilotAuth, callbackID string, cfg p
 	flight := &catalogFlight{done: make(chan struct{})}
 	r.catalogFlights[key] = flight
 	r.mu.Unlock()
-	entry, err := r.fetchNativeCatalog(auth, callbackID, cfg)
+	entry, err := r.fetchNativeCatalog(auth, callbackID, cfg, cached.account.Active(time.Now()))
 	r.mu.Lock()
-	if err == nil && epoch == r.generation {
+	if r.catalogFlights[key] != flight {
+		entry, err = nativeCatalogEntry{}, newPluginCallError("catalog_closed", "Copilot credential directory was invalidated", http.StatusConflict, false)
+	} else if err == nil && epoch == r.generation {
 		entry.expires = time.Now().Add(cfg.ModelCacheTTL)
 		r.nativeCatalogs[key] = entry
 	}
 	flight.entry, flight.err = entry, err
-	delete(r.catalogFlights, key)
+	if r.catalogFlights[key] == flight {
+		delete(r.catalogFlights, key)
+	}
 	close(flight.done)
 	r.mu.Unlock()
 	return cloneCatalog(entry), err
@@ -85,7 +104,7 @@ func cloneCatalog(entry nativeCatalogEntry) nativeCatalogEntry {
 	return entry
 }
 
-func (r *pluginRuntime) fetchNativeCatalog(auth copilotAuth, callbackID string, cfg pluginConfig) (nativeCatalogEntry, error) {
+func (r *pluginRuntime) fetchNativeCatalog(auth copilotAuth, callbackID string, cfg pluginConfig, previous *copilot.Catalog) (nativeCatalogEntry, error) {
 	if callbackID == "" || r.caller == nil {
 		return nativeCatalogEntry{}, newPluginCallError("catalog_unavailable", "Copilot catalog requires a host callback context", http.StatusServiceUnavailable, true)
 	}
@@ -112,7 +131,29 @@ func (r *pluginRuntime) fetchNativeCatalog(auth copilotAuth, callbackID string, 
 			}
 			return nativeCatalogEntry{}, copilotUpstreamError(response.StatusCode, response.Body)
 		}
-		return parseNativeCatalog(response.Body, cfg.ExcludedModelPrefixes)
+		entry, parseErr := parseNativeCatalog(response.Body, cfg.ExcludedModelPrefixes)
+		if entry.account == nil {
+			return entry, parseErr
+		}
+		client := &http.Client{Transport: engineTransport{caller: r.caller, callback: callbackID, cfg: cfg}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		meta, metaErr := copilot.FetchAutoMetadata(context.Background(), client, sharedCopilotOrigin, state.Token, auth.GitHubToken)
+		var status copilot.HTTPError
+		switch {
+		case metaErr == nil:
+			entry.account = entry.account.WithAuto(meta)
+		case errors.As(metaErr, &status) && (status.Code == 401 || status.Code == 403 || status.Code == 404):
+		default:
+			entry.account = entry.account.WithPreviousAuto(previous)
+		}
+		for _, tier := range copilot.FusionModels {
+			if entry.account.HasTier(tier.Tier) && !modelExcludedByPrefix(tier.Model, cfg.ExcludedModelPrefixes) && !modelExcludedByPrefix(strings.TrimPrefix(tier.Model, copilot.ModelPrefix), cfg.ExcludedModelPrefixes) {
+				entry.models = append(entry.models, pluginapi.ModelInfo{ID: tier.Model, DisplayName: tier.Name, OwnedBy: "copilot", SupportedEndpoints: []string{copilot.Chat, copilot.Responses}, SupportedGenerationMethods: []string{"chat"}})
+			}
+		}
+		if len(entry.models) > 0 {
+			return entry, nil
+		}
+		return entry, parseErr
 	}
 	return nativeCatalogEntry{}, newPluginCallError("models_schema_invalid", "Copilot catalog contains no valid enabled models", http.StatusBadGateway, true)
 }
@@ -129,13 +170,14 @@ func parseNativeCatalog(raw []byte, excludedPrefixes []string) (nativeCatalogEnt
 	var object struct {
 		Data []json.RawMessage `json:"data"`
 	}
-	if json.Unmarshal(raw, &object) != nil {
+	if json.Unmarshal(raw, &object) != nil || object.Data == nil {
 		return entry, copilotCatalogError()
 	}
 	if len(object.Data) > maxNativeCatalogItems {
 		return entry, copilotCatalogError()
 	}
 	seen := make(map[string]struct{}, len(object.Data))
+	physical := make([]copilot.Model, 0, len(object.Data))
 	for _, rawModel := range object.Data {
 		var model copilotCatalogModel
 		if json.Unmarshal(rawModel, &model) != nil {
@@ -158,9 +200,19 @@ func parseNativeCatalog(raw []byte, excludedPrefixes []string) (nativeCatalogEnt
 		if _, exists := seen[id]; exists {
 			continue
 		}
+		if copilot.ModelTier(copilot.ModelPrefix+strings.TrimPrefix(id, copilot.ModelPrefix)) != "" || strings.TrimPrefix(id, copilot.ModelPrefix) == "auto" {
+			continue
+		}
+		var entryModel copilot.Model
+		if err := json.Unmarshal(rawModel, &entryModel); err != nil {
+			return entry, copilotCatalogError()
+		}
+		entryModel.Endpoints = copilotInferenceEndpoints(model)
+		physical = append(physical, entryModel)
 		seen[id] = struct{}{}
 		entry.models = append(entry.models, copilotModelInfo(model))
 	}
+	entry.account = copilot.NewCatalog(physical, time.Now())
 	if len(entry.models) == 0 {
 		return entry, copilotCatalogError()
 	}

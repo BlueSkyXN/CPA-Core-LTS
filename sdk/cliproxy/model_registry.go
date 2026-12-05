@@ -60,6 +60,7 @@ type modelRegistrationFence struct {
 	fallbackExclusionProvider string
 	registryEpoch             uint64
 	registrationEpoch         uint64
+	generation                uint64
 	prefix                    string
 	provider                  string
 	disabled                  bool
@@ -95,6 +96,7 @@ func newModelRegistrationFence(a *coreauth.Auth, cfg *config.Config) modelRegist
 		exclusionProvider: provider,
 		registryEpoch:     GlobalModelRegistry().ClientRegistrationEpoch(a.ID),
 		registrationEpoch: a.RegistrationEpoch,
+		generation:        a.Generation,
 		prefix:            a.Prefix,
 		provider:          a.Provider,
 		disabled:          a.Disabled || a.Status == coreauth.StatusDisabled,
@@ -135,6 +137,13 @@ func (f modelRegistrationFence) publishCatalog(s *Service, authID, providerKey s
 			ok = reg.UnregisterClientIfEpochCurrent(authID, f.registryEpoch, func() bool { return true })
 		} else {
 			ok = reg.RegisterClientIfEpochCurrent(authID, providerKey, f.registryEpoch, models, func() bool { return true })
+		}
+		if ok && len(models) == 0 {
+			if f.disabled {
+				s.clearAntigravityPublishedSnapshotForDisabledAuth(authID, f.registrationEpoch, f.generation)
+			} else {
+				s.clearAntigravityPublishedSnapshotForAuth(authID, f.registrationEpoch, false)
+			}
 		}
 		if ok && committed != nil {
 			committed()

@@ -70,6 +70,7 @@ func testCopilotPluginAccountRoutes(t *testing.T, library string) {
 	const dynamic = "new-account-model"
 	const claude = "claude-opus-5.5"
 	catalogs := map[string]map[string][]string{
+		"plugin-features":   {"gpt-4.1": {"/chat/completions"}, "writer": {"/chat/completions"}, "reviewer": {"/chat/completions"}, "editor": {"/chat/completions"}, "grok-4.6": {"/responses"}, "grok-4.7": {"/responses"}, "ticket-judge": {"/v1/decisions", "/chat/completions"}},
 		"sse-messages":      {shared: {"/v1/messages"}},
 		"sse-responses":     {shared: {"/responses"}},
 		"done-items":        {shared: {"/responses"}},
@@ -84,12 +85,22 @@ func testCopilotPluginAccountRoutes(t *testing.T, library string) {
 		"a-first":           {shared: {"/v1/messages"}},
 		"b-next":            {shared: {"/responses"}},
 	}
+	for _, name := range []string{"parity-a", "parity-b"} {
+		catalogs[name] = catalogs["plugin-features"]
+	}
+	parity := &copilotParityUpstream{}
 	var mu sync.Mutex
 	var calls []copilotWireCall
 	wire := func() []copilotWireCall { mu.Lock(); defer mu.Unlock(); return slices.Clone(calls) }
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		account := strings.TrimPrefix(strings.TrimPrefix(r.Header.Get("Authorization"), "token "), "Bearer ")
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(account, "parity-") && parity.serve(w, r, account) {
+			return
+		}
+		if account == "plugin-features" && serveCopilotPluginFeature(w, r) {
+			return
+		}
 		switch r.URL.Path {
 		case "/copilot_internal/v2/token":
 			_ = json.NewEncoder(w).Encode(map[string]any{"token": account, "refresh_in": 1800, "expires_at": 4102444800})
@@ -192,7 +203,12 @@ data: {"type":"error","error":{"message":"fixture-private-detail"}}
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.OAuthModelAlias = map[string][]config.OAuthModelAlias{"copilot": {{Name: shared, Alias: "route-alias", Fork: true}}}
+	cfg.OAuthModelAlias = map[string][]config.OAuthModelAlias{"copilot": {{Name: shared, Alias: "route-alias", Fork: true}, {Name: "copilot/fusion-max", Alias: "fusion-alias", Fork: true}}}
+	cfg.PassthroughHeaders = true
+	cfg.Payload.Override = []config.PayloadRule{
+		{Models: []config.PayloadModelRule{{Name: "copilot/fusion-high", Protocol: "copilot", Headers: map[string]string{"X-Parity": "yes"}}}, Params: map[string]any{"prompt": "overridden planner prompt"}},
+		{Models: []config.PayloadModelRule{{Name: "editor", Headers: map[string]string{"X-Parity": "yes"}}}, Params: map[string]any{"messages.2.content": "overridden repair"}},
+	}
 	host := pluginhost.New()
 	host.ApplyConfig(t.Context(), cfg)
 	defer host.ShutdownAll()
@@ -240,6 +256,26 @@ data: {"type":"error","error":{"message":"fixture-private-detail"}}
 		api.Responses(ctx)
 		return out
 	}
+	loaded := host.RegisteredPlugins()
+	legacyRoutes := len(loaded) == 1 && (loaded[0].Metadata.Version == "0.1.4" || loaded[0].Metadata.Version == "0.2.1")
+	if !legacyRoutes && !(len(loaded) == 1 && loaded[0].Metadata.Version == "0.3.0") {
+		t.Run("Copilot phase and account contracts", func(t *testing.T) {
+			api := client(t, "parity-a", "parity-b")
+			exerciseCopilotParity(t, api, parity, sink)
+			t.Run("Home dispatch executes only its bound grant", func(t *testing.T) { exerciseCopilotHome(t, host) })
+		})
+	}
+	t.Run("Fusion Decisions and Grok over dynamic plugin", func(t *testing.T) {
+		if legacyRoutes {
+			t.Skip("Fusion was introduced in 0.3.0")
+		}
+		for len(sink) > 0 {
+			<-sink
+		}
+		api := client(t, "plugin-features")
+		exerciseCopilotPluginFeatures(t, api, sink)
+	})
+
 	for _, tc := range []struct {
 		account, model, path string
 		stream               bool

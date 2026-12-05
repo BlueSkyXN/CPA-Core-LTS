@@ -48,7 +48,7 @@ func closePluginStream(caller hostCaller, streamID, errorMessage, errorCode stri
 }
 
 func closeRoutedStreamFailure(caller hostCaller, streamID string, failure *pluginCallError) {
-	if failure.partialUsage == nil {
+	if failure.partialUsage == nil && failure.code != pluginabi.ErrorCodeRequestStop {
 		closePluginStream(caller, streamID, failure.message, failure.code, failure.retryable, failure.statusCode)
 		return
 	}

@@ -166,16 +166,24 @@ func TestAntigravityRefreshBoundsQueuedWorkAndCancels(t *testing.T) {
 	})
 }
 
-func TestAntigravityShutdownCancelsServiceProbes(t *testing.T) {
+func runAntigravityShutdownInChild(t *testing.T) bool {
+	t.Helper()
 	// Shutdown closes the process-wide usage dispatcher; keep its lifecycle test
 	// isolated from later integration tests that publish usage in this process.
 	const childEnv = "CPA_TEST_ANTIGRAVITY_SHUTDOWN_CHILD"
-	if os.Getenv(childEnv) != "1" {
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestAntigravityShutdownCancelsServiceProbes$", "-test.timeout=30s")
-		cmd.Env = append(os.Environ(), childEnv+"=1")
+	if os.Getenv(childEnv) != t.Name() {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=30s")
+		cmd.Env = append(os.Environ(), childEnv+"="+t.Name())
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("isolated shutdown: %v\n%s", err, output)
 		}
+		return true
+	}
+	return false
+}
+
+func TestAntigravityShutdownCancelsServiceProbes(t *testing.T) {
+	if runAntigravityShutdownInChild(t) {
 		return
 	}
 	synctest.Test(t, func(t *testing.T) {

@@ -80,13 +80,17 @@ func (a *executorAdapter) resolveCopilotRoute(auth *coreauth.Auth, req coreexecu
 		return copilotPluginRoute{}
 	}
 	model := strings.TrimPrefix(thinking.ParseSuffix(req.Model).ModelName, copilot.ModelPrefix)
+	if a.acceptsRouteProtocol(sdktranslator.FormatOpenAIDecisions) && copilot.ModelTier(copilot.ModelPrefix+model) != "" && (opts.SourceFormat == sdktranslator.FormatOpenAIResponse || opts.SourceFormat == sdktranslator.FormatCodex) {
+		return copilotPluginRoute{route: copilot.Route{Format: sdktranslator.FormatOpenAIResponse, Endpoint: copilot.Responses, Info: &registry.ModelInfo{ID: model}}}
+	}
 	if a.host != nil {
 		if cfg := a.host.currentRuntimeConfig(); cfg != nil && cfg.Home.Enabled {
 			info, _ := coreauth.ResolvedModelInfo(req)
 			if route, ok := copilot.PluginRoute(model, info); ok {
 				return copilotPluginRoute{route: route}
 			}
-			route, _ := copilot.HomeRoute(model, info)
+			catalog := auth.ActiveCopilotCatalog(now)
+			route, _ := catalog.HomeRoute(model, info)
 			return copilotPluginRoute{route: route}
 		}
 	}

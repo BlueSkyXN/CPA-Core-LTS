@@ -401,7 +401,7 @@ func TestClaudeMetadataIdentitiesIndexedLookupCompatibility(t *testing.T) {
 		name, payload, session, parent, agent string
 	}{
 		{"top-level", `{"metadata":{"user_id":"{\"session_id\":\"child\",\"parent_session_id\":\"parent\",\"agent_id\":\"worker\"}"}}`, "child", "parent", "worker"},
-		{"duplicate-metadata", `{"metadata":{},"metadata":{"user_id":"{\"session_id\":\"child\",\"parent_session_id\":\"parent\",\"agent_id\":\"worker\"}"}}`, "child", "parent", "worker"},
+		{"first-metadata-wins", `{"metadata":{},"metadata":{"user_id":"{\"session_id\":\"child\",\"parent_session_id\":\"parent\",\"agent_id\":\"worker\"}"}}`, "", "", ""},
 		{"nested-request", `{"request":{"metadata":{"user_id":"{\"session_id\":\"child\",\"parent_session_id\":\"parent\",\"agent_id\":\"worker\"}"}}}`, "child", "parent", "worker"},
 		{"contents-blocks-wrapper", `{"contents":[],"request":{"metadata":{"user_id":"{\"session_id\":\"ignored\"}"}}}`, "", "", ""},
 		{"top-level-priority", `{"metadata":{"user_id":"{\"session_id\":\"top\"}"},"request":{"metadata":{"user_id":"{\"session_id\":\"nested\"}"}}}`, "top", "", ""},

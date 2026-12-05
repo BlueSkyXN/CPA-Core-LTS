@@ -127,6 +127,8 @@ routing:
     # any：任何凭据失败后重绑；quota：临时故障只切换本次请求，保留已有绑定。
     # never：不迁移已建立的会话绑定；保留绑定并直接返回错误（或仅重试同一凭据）。
     session-affinity-rebind-on: "any"
+    # Use the never-rebind policy for the listed models when session affinity is enabled.
+    # session-affinity-rebind-on-models: ["claude-fable-5-2"]
     # When true, unprefixed model requests only use credentials without a prefix (except when prefix == model name).
     force-model-prefix: false
     cooldown:
@@ -237,6 +239,11 @@ upstream:
 
         # When true, return original model IDs in Anthropic model list responses instead of cloaked IDs.
         disable-cloaking-model-list: false
+        # cloak:
+        #     entrypoint: "cli" # or "sdk-cli"
+        #     system-prompt-prefix: ""
+        #     system-prompt-prefix-file: ""
+        #     cache-ttl: "" # 5m or 1h
         # Provider-wide Claude settings.
         # 内存模式下（server.kv-store.disabled: true 且无 Home）每个 session 的 cloaked currentDate
         # 保留天数：空闲间隔或凭据切换不能重新锚定日期、使既有 thinking 签名与 prompt cache 失效。
@@ -606,6 +613,8 @@ server:
         # auth-required: true               # Advertise that credentials are required
     # Local persistent KV store settings (bbolt). Ignored when Home mode is enabled.
     kv-store:
+        # Retention for cached thought signatures and Antigravity ownership leases, including Home KV.
+        thought-signature-ttl: "168h"
         # Disable local bbolt KV persistence and fall back to in-memory maps (default: false).
         disabled: false
         # File path for the bbolt database (default: "<auth-dir>/kv.db" when empty).
@@ -650,6 +659,14 @@ oauth:
         # claude:
         #     oauth-include-create-api-key: true
         antigravity:
+            # refresh-mode: proactive
+            # refresh-lead: 5m
+            # gzip-request-min-bytes: -1
+            # preserve-stream-usage-metadata: false
+            # user-agent-platform: host
+            # strict-hub-envelope: false
+            # aicode-endpoint-mode: "v1internal" # auto, v1internal or v1alpha
+            # skip-refresh-on-tos-violation: false
             antigravity-credits: true # Whether to use credits as last-resort fallback when all free-tier auths are exhausted for Claude models
             # sensitive-words:             # optional: words to obfuscate with zero-width characters in system instructions
             #   - "API"
@@ -771,6 +788,7 @@ config-version: 8
 #           action: "stop"     # "stop" (return error, no cooling), "stop-and-cooldown" (return error and cool down),
 #                              # "continue" (try next credential, no cooling), "continue-and-cooldown" (try next credential and cool down)
 #       base-url: "https://generativelanguage.googleapis.com"
+#       allow-vertex-signatures: false # optional: preserve Vertex bare-Tink thought signatures for Vertex-backed relays serving AI Studio paths
 #       headers:
 #         X-Custom-Header: "custom-value"
 #         # Values starting with "$" dynamically copy the header value from downstream client requests.
@@ -830,6 +848,7 @@ config-version: 8
 #             - "invalid_argument"
 #           action: "continue"
 #       base-url: "https://generativelanguage.googleapis.com"
+#       allow-vertex-signatures: false # optional: preserve Vertex bare-Tink thought signatures for Vertex-backed relays
 #       headers:
 #         X-Custom-Header: "custom-value"
 #         # Values starting with "$" dynamically copy the header value from downstream client requests.
@@ -993,8 +1012,9 @@ config-version: 8
 #                                          # "always": cloak every unconfirmed client; confirmed native Claude Code still passes through
 #                                          # "never" / "uncloak": never apply cloaking; on non-CLI API keys, also strip incoming Claude Code identity/billing attribution
 #             # This "cloak" block applies to this api-keys.claude key entry only. For Claude OAuth
-#             # credentials, set the same options in the auth/token JSON file via "cloak_mode" /
-#             # "cloak_strict_mode" / "cloak_sensitive_words" / "cloak_cache_user_id".
+#             # credentials, set shared defaults under upstream.claude.cloak (including system-prompt-prefix-file)
+#             # or per-credential options in the auth/token JSON file via "cloak_mode" / "cloak_strict_mode" /
+#             # "cloak_sensitive_words" / "cloak_cache_user_id" / "cloak_entrypoint" / "cloak_system_prompt_prefix" / "cloak_cache_ttl".
 #             # upstream.claude.disable-claude-cloak-mode is the shared default; this key can override it.
 #             strict-mode: false           # false (default): legacy-model whitelist uses a user system-reminder;
 #                                          # all other and future models use messages[].role=system
@@ -1008,6 +1028,10 @@ config-version: 8
 #               - pattern: '(?m)^You are omp[^\n]*\n?'
 #                 replacement: ""
 #             cache-user-id: true          # optional: default is false; set true to reuse cached user_id per API key instead of generating a random one each request
+#             entrypoint: "cli"            # optional: "cli" (default) or "sdk-cli" (switches identity text, cc_entrypoint, User-Agent suffix, and cli-only betas together)
+#             system-prompt-prefix: ""     # optional: extra top-level system text (or JSON array of text blocks) inserted after billing & identity
+#             system-prompt-prefix-file: "" # optional: file path loaded when system-prompt-prefix is empty
+#             cache-ttl: ""                # optional: default prompt cache TTL for cloaked requests ("5m" or "1h"; empty keeps default)
 #             # Every custom tool on a cloaked OAuth request automatically uses a caller-stable opaque mcp__<server>__<tool> alias.
 #
 #           # fingerprint-profile (optional, top-level on this api-keys.claude key entry; not a cloak sub-field):
