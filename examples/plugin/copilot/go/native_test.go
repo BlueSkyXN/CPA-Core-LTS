@@ -916,7 +916,7 @@ func TestFusionMetaRetainsOnlyUnexpiredEntitlements(t *testing.T) {
 	})
 	cfg := r.loadedConfig()
 	cfg.ModelCacheTTL = 0
-	auth := copilotAuth{Type: "copilot", AuthMode: "github_token", GitHubToken: "fixture"}
+	auth := copilotAuth{Type: "copilot", AuthMode: "github_token", GitHubToken: "fixture", owner: catalogOwner{"fixture", "index"}}
 	check := func(want bool) *copilot.CatalogSnapshot {
 		t.Helper()
 		ent, err := r.nativeCatalog(auth, "fixture-callback", cfg)
@@ -942,6 +942,12 @@ func TestFusionMetaRetainsOnlyUnexpiredEntitlements(t *testing.T) {
 	}
 	enabled.Store(false)
 	check(false)
+	status.Store(503)
+	check(false)
+	status.Store(0)
+	enabled.Store(true)
+	check(true)
+	r.closeNative(pluginapi.CloseExecutionSessionRequest{Scope: pluginapi.ExecutionSessionCloseScopeAuth, AuthID: "fixture"})
 	status.Store(503)
 	check(false)
 	// Seed an expired account under a still-valid model-list cache.

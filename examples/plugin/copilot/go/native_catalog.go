@@ -19,6 +19,16 @@ const (
 	maxNativeCatalogItems = 256
 )
 
+type catalogOwner struct{ id, index string }
+type catalogKey struct {
+	catalogOwner
+	credential string
+}
+
+func (key catalogKey) closedBy(req pluginapi.CloseExecutionSessionRequest) bool {
+	return closeMatches(&executionIdentity{authID: key.id, authIndex: key.index}, req)
+}
+
 type nativeCatalogEntry struct {
 	models  []pluginapi.ModelInfo
 	account *copilot.Catalog
@@ -58,7 +68,7 @@ func (r *pluginRuntime) nativeCatalog(auth copilotAuth, callbackID string, cfg p
 	}
 	r.mu.Lock()
 	epoch := cfg.generation
-	key := sessionDigest([]string{copilotTokenCacheKey(auth, cfg.GitHubAPIEndpoint), cfg.CopilotAPIEndpoint, strconv.FormatUint(epoch, 10)})
+	key := catalogKey{auth.owner, sessionDigest([]string{copilotTokenCacheKey(auth, cfg.GitHubAPIEndpoint), cfg.CopilotAPIEndpoint, strconv.FormatUint(epoch, 10)})}
 	cached := r.nativeCatalogs[key]
 	if time.Now().Before(cached.expires) && cached.account.Active(time.Now()) == cached.account {
 		r.mu.Unlock()
@@ -74,12 +84,16 @@ func (r *pluginRuntime) nativeCatalog(auth copilotAuth, callbackID string, cfg p
 	r.mu.Unlock()
 	entry, err := r.fetchNativeCatalog(auth, callbackID, cfg, cached.account.Active(time.Now()))
 	r.mu.Lock()
-	if err == nil && epoch == r.generation {
+	if r.catalogFlights[key] != flight {
+		entry, err = nativeCatalogEntry{}, newPluginCallError("catalog_closed", "Copilot credential directory was invalidated", http.StatusConflict, false)
+	} else if err == nil && epoch == r.generation {
 		entry.expires = time.Now().Add(cfg.ModelCacheTTL)
 		r.nativeCatalogs[key] = entry
 	}
 	flight.entry, flight.err = entry, err
-	delete(r.catalogFlights, key)
+	if r.catalogFlights[key] == flight {
+		delete(r.catalogFlights, key)
+	}
 	close(flight.done)
 	r.mu.Unlock()
 	return cloneCatalog(entry), err

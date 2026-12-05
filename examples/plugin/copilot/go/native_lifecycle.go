@@ -133,6 +133,18 @@ func (r *pluginRuntime) closeNative(req pluginapi.CloseExecutionSessionRequest) 
 		return
 	}
 	r.mu.Lock()
+	if req.Scope == pluginapi.ExecutionSessionCloseScopeAuth || req.Scope == pluginapi.ExecutionSessionCloseScopeProvider {
+		for key := range r.nativeCatalogs {
+			if key.closedBy(req) {
+				delete(r.nativeCatalogs, key)
+			}
+		}
+		for key := range r.catalogFlights {
+			if key.closedBy(req) {
+				delete(r.catalogFlights, key)
+			}
+		}
+	}
 	var active []*nativeExecution
 	for key, session := range r.engineSessions {
 		if closeMatches(&session.identity, req) {

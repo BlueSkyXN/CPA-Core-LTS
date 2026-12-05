@@ -54,7 +54,7 @@ func (r *pluginRuntime) modelsForAuth(raw []byte) (pluginapi.ModelResponse, erro
 	if errAuth != nil {
 		return pluginapi.ModelResponse{}, newPluginCallError("invalid_auth", errAuth.Error(), http.StatusBadRequest, false)
 	}
-	models, err := r.nativeModels(auth, req.HostCallbackID, r.loadedConfig())
+	models, err := r.nativeModels(auth.forCatalog(req.AuthID, req.AuthIndex), req.HostCallbackID, r.loadedConfig())
 	return pluginapi.ModelResponse{Provider: pluginIdentifier, Models: models}, err
 }
 

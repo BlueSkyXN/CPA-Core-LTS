@@ -664,6 +664,7 @@ func (h *Host) callModelsForAuth(ctx context.Context, record capabilityRecord, p
 		}
 	}()
 	return provider.ModelsForAuth(ctx, pluginapi.AuthModelRequest{
+		AuthIndex:    authIndex(auth),
 		Plugin:       record.meta,
 		AuthID:       auth.ID,
 		AuthProvider: auth.Provider,

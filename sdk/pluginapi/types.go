@@ -571,6 +571,8 @@ type AuthModelRequest struct {
 	Plugin Metadata
 	// AuthID identifies the auth record used for discovery.
 	AuthID string
+	// AuthIndex binds cached discovery to credential lifecycle notifications.
+	AuthIndex string `json:"AuthIndex,omitempty"`
 	// AuthProvider identifies the credential provider.
 	AuthProvider string
 	// StorageJSON contains provider-owned persisted auth data.

@@ -118,7 +118,7 @@ func (r *pluginRuntime) prepareEngine(req rpcExecutorRequest, model string) (*co
 	if home {
 		transport.cfg.CopilotAPIEndpoint = req.Copilot.BaseURL
 	} else {
-		catalog, err := r.nativeCatalog(stored, req.HostCallbackID, cfg)
+		catalog, err := r.nativeCatalog(stored.forCatalog(req.AuthID, req.AuthIndex), req.HostCallbackID, cfg)
 		if err != nil {
 			return nil, err
 		}

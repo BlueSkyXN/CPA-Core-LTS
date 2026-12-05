@@ -28,8 +28,8 @@ type pluginRuntime struct {
 	loginFlows       map[string]*copilotLoginFlow
 	nativeActive     map[string]*nativeExecution
 	tokenFlights     map[string]*tokenFlight
-	catalogFlights   map[string]*catalogFlight
-	nativeCatalogs   map[string]nativeCatalogEntry
+	catalogFlights   map[catalogKey]*catalogFlight
+	nativeCatalogs   map[catalogKey]nativeCatalogEntry
 	nativeReasoning  map[string]nativeReasoningReplay
 	interruptedTools []interruptedToolBatch
 	generation       uint64
@@ -56,8 +56,8 @@ func newPluginRuntime(caller hostCaller) *pluginRuntime {
 		tokenCache:   make(map[string]copilotTokenCacheEntry),
 		loginFlows:   make(map[string]*copilotLoginFlow),
 		nativeActive: make(map[string]*nativeExecution),
-		tokenFlights: make(map[string]*tokenFlight), catalogFlights: make(map[string]*catalogFlight),
-		nativeCatalogs:  make(map[string]nativeCatalogEntry),
+		tokenFlights: make(map[string]*tokenFlight), catalogFlights: make(map[catalogKey]*catalogFlight),
+		nativeCatalogs:  make(map[catalogKey]nativeCatalogEntry),
 		nativeReasoning: make(map[string]nativeReasoningReplay),
 		copilotTurns:    helps.NewCopilotTurnLinks(),
 		engineSessions:  make(map[string]*engineSession),
@@ -84,7 +84,7 @@ func (r *pluginRuntime) configure(raw []byte) error {
 	r.engineSessions = make(map[string]*engineSession)
 	r.summaryCache = make(map[string]copilotSummaryCacheEntry)
 	r.tokenCache = make(map[string]copilotTokenCacheEntry)
-	r.nativeCatalogs = make(map[string]nativeCatalogEntry)
+	r.nativeCatalogs = make(map[catalogKey]nativeCatalogEntry)
 	r.nativeReasoning = make(map[string]nativeReasoningReplay)
 	r.interruptedTools = nil
 	r.accepting = true

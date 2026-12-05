@@ -615,7 +615,7 @@ func (r *pluginRuntime) openRoutedRequest(req rpcExecutorRequest) (*nativeExecut
 	if cfg.CopilotAPIEndpoint == "" || validateDirectURL(cfg.CopilotAPIEndpoint, "copilot_api_endpoint") != nil {
 		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, routedReplay{}, newPluginCallError("direct_endpoint_required", "Copilot API endpoint is not configured", http.StatusServiceUnavailable, false)
 	}
-	catalog, err := r.nativeCatalog(auth, req.HostCallbackID, cfg)
+	catalog, err := r.nativeCatalog(auth.forCatalog(req.AuthID, req.AuthIndex), req.HostCallbackID, cfg)
 	if err != nil {
 		return nil, hostHTTPStreamResponse{}, plan, helps.CopilotTurn{}, routedReplay{}, err
 	}
