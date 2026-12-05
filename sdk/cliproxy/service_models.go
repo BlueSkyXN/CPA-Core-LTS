@@ -846,8 +846,9 @@ func (s *Service) copilotPublicPluginModels(auth *coreauth.Auth, models []*Model
 		if nativeID == "" || nativeID == "auto" || copilot.ModelTier(copilot.ModelPrefix+nativeID) != "" {
 			continue
 		}
-		if _, available := catalog.Route(nativeID); pluginExecutes || available {
+		if route, available := catalog.Route(nativeID); pluginExecutes || available {
 			clone := *model
+			clone.SupportsDecisions = available && route.Info.SupportsDecisions
 			setCopilotModelDisplayName(&clone, nativeID)
 			applyModelNamespace(&clone, "copilot", nativeID, routeID)
 			out = append(out, &clone)
@@ -1134,6 +1135,7 @@ func buildConfigModels[T modelEntry](models []T, ownedBy, modelType, metadataCha
 		}
 		if staticInfo := registry.LookupStaticModelInfoByChannel(name, metadataChannel); staticInfo != nil {
 			info.Created = staticInfo.Created
+			info.SupportsDecisions = staticInfo.SupportsDecisions
 			info.NativeCapabilities = cloneModelInfoForCatalogRoute(staticInfo).NativeCapabilities
 		}
 		out = append(out, info)

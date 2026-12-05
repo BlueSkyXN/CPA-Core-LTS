@@ -263,6 +263,8 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 		cooldownStateChanged = clearCooldownStateForAuth(auth, now) || cooldownStateChanged
 	} else if m.cooldownDisabledForAuth(auth) {
 		cooldownStateChanged = clearDisabledCooldownStateForAuth(auth, now) || cooldownStateChanged
+	} else if m.devinModelLevelCoolingEnabled() {
+		cooldownStateChanged = rescopeDevinCredentialQuotaForModelCooling(auth, now) || cooldownStateChanged
 	}
 	auth.EnsureIndex()
 	m.mu.Lock()
@@ -911,6 +913,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		// Upstream: disable-cooling keeps active ErrorCodeForceCooldown deadlines
 		// across updates; only the ordinary cooldown fields are cleared here.
 		cooldownStateChanged = clearDisabledCooldownStateForAuth(auth, now) || cooldownStateChanged
+	} else if m.devinModelLevelCoolingEnabled() {
+		cooldownStateChanged = rescopeDevinCredentialQuotaForModelCooling(auth, now) || cooldownStateChanged
 	}
 	if existing.Metadata != nil && AntigravityAuthGrantFingerprint(existing) == AntigravityAuthGrantFingerprint(auth) {
 		if persistedHints, hasHints := existing.Metadata["antigravity_capability_hints"]; hasHints {

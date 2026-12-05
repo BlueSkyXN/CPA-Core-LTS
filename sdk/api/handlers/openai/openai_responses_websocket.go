@@ -55,6 +55,10 @@ const (
 
 var responsesWebsocketCompressionEnabled atomic.Bool
 
+// responsesWebsocketBeforeTerminalWriteHook is an optional test-only hook invoked
+// after terminal close ownership is claimed and before writing terminal frames.
+var responsesWebsocketBeforeTerminalWriteHook atomic.Pointer[func()]
+
 func init() {
 	responsesWebsocketCompressionEnabled.Store(true)
 }
@@ -396,7 +400,7 @@ func queueResponsesWebsocketKeepAliveInterval(intervals chan time.Duration, inte
 	intervals <- interval
 }
 
-func (w *responsesWebsocketWriter) closeWithPayload(payload []byte) (bool, error) {
+func (w *responsesWebsocketWriter) closeWithCloseFrame(closeCode int, closeReason string) (bool, error) {
 	if w == nil || w.conn == nil {
 		return false, nil
 	}
@@ -417,9 +421,48 @@ func (w *responsesWebsocketWriter) closeWithPayload(payload []byte) (bool, error
 	}
 	defer w.writeMu.Unlock()
 
+	closePayload := websocket.FormatCloseMessage(closeCode, truncateWebsocketCloseReason(closeReason, wsCloseReasonMaxBytes))
+	errWrite := w.conn.WriteControl(websocket.CloseMessage, closePayload, deadline)
+	errClose := w.conn.Close()
+	if errWrite != nil {
+		return false, errWrite
+	}
+	return true, errClose
+}
+
+func (w *responsesWebsocketWriter) closeWithPayload(payload []byte) (bool, error) {
+	return w.closeWithPayloadAndCloseFrame(payload, 0, "")
+}
+
+func (w *responsesWebsocketWriter) closeWithPayloadAndCloseFrame(payload []byte, closeCode int, closeReason string) (bool, error) {
+	if w == nil || w.conn == nil {
+		return false, nil
+	}
+	if !w.closing.CompareAndSwap(false, true) {
+		return false, nil
+	}
+	deadline := time.Now().Add(wsTerminalWriteTimeout)
+	if !w.writeMu.TryLock() {
+		timer := time.NewTimer(wsTerminalWriterWait)
+		defer timer.Stop()
+		select {
+		case w.writeMu <- struct{}{}:
+		case <-timer.C:
+			return false, w.conn.Close()
+		}
+	}
+	defer w.writeMu.Unlock()
+
+	if hook := responsesWebsocketBeforeTerminalWriteHook.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
 	// A peer that has stopped reading must not hold session cleanup indefinitely.
 	_ = w.conn.SetWriteDeadline(deadline)
 	errWrite := w.conn.WriteMessage(websocket.TextMessage, payload)
+	if errWrite == nil && closeCode > 0 {
+		closePayload := websocket.FormatCloseMessage(closeCode, truncateWebsocketCloseReason(closeReason, wsCloseReasonMaxBytes))
+		_ = w.conn.WriteControl(websocket.CloseMessage, closePayload, time.Time{})
+	}
 	errClose := w.conn.Close()
 	if errWrite != nil {
 		return false, errWrite
@@ -447,12 +490,23 @@ func (w *responsesWebsocketWriter) closeForUpstreamDisconnect(err error, wsTimel
 		}
 		return closed
 	}
+	isOverload := isResponsesWebsocketOverloadError(errMsg)
 	payload, errBuild := buildResponsesWebsocketErrorPayload(errMsg)
 	if errBuild != nil {
+		if isOverload {
+			closed, _ := w.closeWithCloseFrame(websocket.CloseTryAgainLater, responsesWebsocketOverloadCloseReason(errMsg, nil))
+			return closed
+		}
 		closed, _ := w.closeWithoutError()
 		return closed
 	}
-	wrote, errClose := w.closeWithPayload(payload)
+	var wrote bool
+	var errClose error
+	if isOverload {
+		wrote, errClose = w.closeWithPayloadAndCloseFrame(payload, websocket.CloseTryAgainLater, responsesWebsocketOverloadCloseReason(errMsg, payload))
+	} else {
+		wrote, errClose = w.closeWithPayload(payload)
+	}
 	if wrote {
 		if timelineLog != nil {
 			timelineLog.Append("response", payload, time.Now())
@@ -737,11 +791,14 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		}
 		close(wsDone)
 		cancelSocket(nil)
-		// A disconnect subscriber may already own the final write and socket close.
-		if _, errClose := writer.closeWithoutError(); errClose != nil && !isWebsocketConnectionClosedError(errClose) {
+		closedByDefer, errClose := writer.closeWithoutError()
+		disconnectWg.Wait()
+		if !closedByDefer {
+			errClose = conn.Close()
+		}
+		if errClose != nil && !isWebsocketConnectionClosedError(errClose) {
 			log.Warnf("responses websocket: close connection error: %v", errClose)
 		}
-		disconnectWg.Wait()
 		if errMsg := recordedDisconnectErr.Load(); errMsg != nil {
 			h.LoggingAPIResponseError(c, errMsg)
 		}
@@ -1332,8 +1389,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				if !nativeWebsocketPassthrough || !pinnedAuthAttempted {
 					return false
 				}
+				isOverload := isResponsesWebsocketOverloadError(errMsg)
 				if !shouldReplayResponsesWebsocketPinnedAuthFailure(errMsg) &&
-					!isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) {
+					!isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) &&
+					!isOverload {
 					return false
 				}
 				if !requestRequiresCurrentUpstreamWebsocket {
@@ -1355,7 +1414,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					failoverInPlace = true
 					return true
 				}
-				if (responsesWebsocketErrorStatus(errMsg) == http.StatusTooManyRequests || isResponsesWebsocketQuotaOrCooldownError(errMsg.Error)) &&
+				if (responsesWebsocketErrorStatus(errMsg) == http.StatusTooManyRequests ||
+					isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) ||
+					isOverload) &&
 					!h.responsesWebsocketHasAlternativeReplayTarget(cliCtx, modelName, requestJSON, lastAttemptedAuthID) {
 					return false
 				}

@@ -333,6 +333,9 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	if hasAntigravityProvider(normalized) {
+		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
+	}
 	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
@@ -620,6 +623,9 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 	normalized := m.normalizeProviders(providers)
 	if len(normalized) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
+	}
+	if hasAntigravityProvider(normalized) {
+		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
 	}
 	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)

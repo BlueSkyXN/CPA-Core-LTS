@@ -246,6 +246,7 @@ type Manager struct {
 	cacheDiagnostics          *diagnostics.Store
 	flowControl               *flowcontrol.Engine
 	flowControlError          atomic.Pointer[FlowControlUpdateFailure]
+	lazyAntigravityCatalog    func(context.Context, string)
 	inFlightTracker           *inFlightTracker
 	store                     Store
 	cooldownStore             CooldownStateStore

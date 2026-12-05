@@ -265,7 +265,8 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	useCredits := cliproxyauth.AntigravityCreditsRequested(ctx) && antigravityCreditsRetryEnabled(e.cfg)
 
 	baseURL := resolveAntigravityRequestBaseURL(auth)
-	httpClient := newAntigravityHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient, releaseTurn := newAntigravityTurnClient(ctx, e.cfg, auth)
+	defer releaseTurn()
 	httpClient = reporter.TrackHTTPClient(httpClient)
 	httpClient = withAntigravityUserProjectRedirectGuard(httpClient, auth)
 	// Credential retry rounds are owned by the conductor. Perform one upstream
@@ -357,27 +358,13 @@ unaryLegLoop:
 				}
 				usingAICode = false
 			} else {
-				contDoc := helps.BuildAntigravityContinuationDoc(leg1BaseDoc, nextToken)
-				helps.HoistAntigravityAICodeInitialCreditsDoc(contDoc)
-				helps.StripAntigravityAICodeOnlyFieldsDoc(contDoc)
-				if built.fallbackSuppressPaidCredits {
-					contDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(contDoc)
-				}
-				contStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(contDoc, built.stagedExperienceForV1InternalDoc(contDoc))
-				helps.FinalizePayloadDoc(ctx, contDoc)
-				if !helps.HasAntigravityWireContinuationTokenDoc(contDoc) {
-					err = statusErr{code: http.StatusBadRequest, msg: "antigravity continuation aborted: continuationToken removed by payload configuration"}
+				contPayload, errCont := buildContinuationV1InternalPayload(ctx, built, leg1BaseDoc, nextToken, selection.ID)
+				if errCont != nil {
+					err = errCont
 					helps.RecordAPIResponseError(ctx, e.cfg, err)
 					return resp, err
 				}
-				legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, selection.ID)
-				contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
-				if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
-					err = errCredits
-					helps.RecordAPIResponseError(ctx, e.cfg, err)
-					return resp, err
-				}
-				currentLegPayload = helps.SerializeAntigravityPayload(contWireDoc, legIsAgent)
+				currentLegPayload = contPayload
 			}
 		}
 
@@ -988,7 +975,8 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 		reporter.SetAttemptModel(selection.ID)
 	}
 	doc := ojson.NewDoc(translated)
-	isContinuationReq := helps.HasAntigravityContinuationTokenDoc(doc)
+	incomingContToken := helps.ExtractAntigravityRequestContinuationTokenDoc(doc)
+	isContinuationReq := incomingContToken != ""
 	if !isContinuationReq {
 		if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
 			return resp, errThinking
@@ -1004,7 +992,8 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	useCredits := cliproxyauth.AntigravityCreditsRequested(ctx) && antigravityCreditsRetryEnabled(e.cfg)
 
 	baseURL := resolveAntigravityRequestBaseURL(auth)
-	httpClient := newAntigravityHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient, releaseTurn := newAntigravityTurnClient(ctx, e.cfg, auth)
+	defer releaseTurn()
 	httpClient = reporter.TrackHTTPClient(httpClient)
 	httpClient = withAntigravityUserProjectRedirectGuard(httpClient, auth)
 
@@ -1040,8 +1029,9 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	if replayScope.valid() {
 		replayRequestPayload, _ = antigravityReplayRequestEnvelopeFromDoc(doc)
 	}
+	isNativePassthrough := helps.IsAntigravityNativeContinuationPassthrough(responseFormat)
 	reqCtx := withAntigravityRequestOptions(ctx, opts, req)
-	built, errReq := e.buildRequestForModelDocRouted(reqCtx, auth, prepared.token, selection.AntigravityModelSelection, doc, true, opts.Alt, baseURL, true, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
+	built, errReq := e.buildRequestForModelDocRouted(reqCtx, auth, prepared.token, selection.AntigravityModelSelection, doc, true, opts.Alt, baseURL, !isNativePassthrough, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
 	if errReq != nil {
 		err = errReq
 		return resp, err
@@ -1060,8 +1050,23 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	}
 	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "generate")
 	sleepFn := antigravityTPURetrySleep
-	leg1BaseDoc := ojson.NewDoc(leg1UnfinalizedBase)
-	replayAccumulator := newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
+	var leg1BaseDoc *ojson.Doc
+	if len(leg1UnfinalizedBase) > 0 {
+		leg1BaseDoc = ojson.NewDoc(leg1UnfinalizedBase)
+	}
+	sigOwnershipScope := antigravitySignatureOwnershipScope(auth)
+	var replayAccumulator *antigravityReasoningReplayAccumulator
+	if isContinuationReq && incomingContToken != "" {
+		replayAccumulator = peekAntigravityPendingContinuationReplay(sigOwnershipScope, incomingContToken)
+		if replayAccumulator != nil {
+			// Require output observed during the current request before implicit clean-EOF
+			// completion can fire; an explicit terminal finishReason still marks terminal.
+			replayAccumulator.observedOutput = false
+		}
+	}
+	if replayAccumulator == nil {
+		replayAccumulator = newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
+	}
 	var (
 		httpResp          *http.Response
 		lastOKHeaders     http.Header
@@ -1073,6 +1078,8 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 		lastValidPayload  []byte
 		currentLegPayload = requestPayload
 		nextToken         string
+		contTok           string
+		sawCont           bool
 	)
 claudeLegLoop:
 	for leg := 1; leg <= helps.AntigravityMaxContinuationLegs; leg++ {
@@ -1095,29 +1102,14 @@ claudeLegLoop:
 				}
 				usingAICode = false
 			} else {
-				contDoc := helps.BuildAntigravityContinuationDoc(leg1BaseDoc, nextToken)
-				helps.HoistAntigravityAICodeInitialCreditsDoc(contDoc)
-				helps.StripAntigravityAICodeOnlyFieldsDoc(contDoc)
-				if built.fallbackSuppressPaidCredits {
-					contDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(contDoc)
-				}
-				contStagedCredits := helps.StageAntigravityV1InternalCreditsDoc(contDoc, built.stagedExperienceForV1InternalDoc(contDoc))
-				helps.FinalizePayloadDoc(ctx, contDoc)
-				if !helps.HasAntigravityWireContinuationTokenDoc(contDoc) {
-					err = statusErr{code: http.StatusBadRequest, msg: "antigravity continuation aborted: continuationToken removed by payload configuration"}
+				contPayload, errCont := buildContinuationV1InternalPayload(ctx, built, leg1BaseDoc, nextToken, selection.ID)
+				if errCont != nil {
+					err = errCont
 					helps.RecordAPIResponseError(ctx, e.cfg, err)
 					reporter.PublishFailure(ctx, err)
 					return cliproxyexecutor.Response{}, err
 				}
-				legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, selection.ID)
-				contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
-				if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
-					err = errCredits
-					helps.RecordAPIResponseError(ctx, e.cfg, err)
-					reporter.PublishFailure(ctx, err)
-					return cliproxyexecutor.Response{}, err
-				}
-				currentLegPayload = helps.SerializeAntigravityPayload(contWireDoc, legIsAgent)
+				currentLegPayload = contPayload
 			}
 		}
 		maxRetries := helps.AntigravityMaxTPURetries
@@ -1531,18 +1523,25 @@ claudeLegLoop:
 			if replayAccumulator != nil {
 				replayAccumulator.ObserveSSELine(p)
 			}
-			if legSawContinuation {
+			if !isNativePassthrough && (legSawContinuation || legContinuationToken != "") {
 				p = helps.StripAntigravityIntermediateContinuationPayload(p)
 			}
 			rawPayloads = append(rawPayloads, p)
 		}
 		accumulatedUsage = helps.AccumulateAntigravityUsageMetadata(accumulatedUsage, legUsageRaw)
+		if isNativePassthrough && legContinuationToken != "" {
+			contTok = legContinuationToken
+		}
 		if legSawContinuation {
 			if legContinuationToken == "" {
 				err = statusErr{code: http.StatusBadGateway, msg: "upstream returned CONTINUATION finishReason without continuationToken"}
 				helps.RecordAPIResponseError(ctx, e.cfg, err)
 				reporter.PublishFailure(ctx, err)
 				return cliproxyexecutor.Response{}, err
+			}
+			if isNativePassthrough {
+				sawCont = true
+				break claudeLegLoop
 			}
 			if leg < helps.AntigravityMaxContinuationLegs {
 				nextToken = legContinuationToken
@@ -1594,6 +1593,10 @@ claudeLegLoop:
 		reporter.PublishFailureWithDetail(ctx, antiDetail, err)
 		return cliproxyexecutor.Response{}, err
 	}
+	if isNativePassthrough && contTok != "" {
+		callerScope := cliproxysession.AntigravityContinuationCallerScope(helps.APIKeyFromContext(ctx), opts.Metadata, req.Metadata)
+		cliproxysession.RememberAntigravityContinuationAuth(callerScope, contTok, antigravityAuthID(auth))
+	}
 	resp = cliproxyexecutor.Response{Payload: aggregatedPayload}
 
 	resp.Payload = e.resolveWebSearchGroundingURLs(ctx, auth, baseURL, prepared.token, from, originalPayload, translated, resp.Payload)
@@ -1612,10 +1615,18 @@ claudeLegLoop:
 		return cliproxyexecutor.Response{}, err
 	}
 	if replayAccumulator != nil {
-		if ctx.Err() == nil && !sseJSON.HasPending() {
-			replayAccumulator.MarkCleanEOF()
+		if isNativePassthrough && sawCont {
+			if contTok != "" && !replayAccumulator.terminal {
+				storeAntigravityPendingContinuationReplay(sigOwnershipScope, contTok, replayAccumulator)
+			}
+		} else {
+			if ctx.Err() == nil && !sseJSON.HasPending() {
+				replayAccumulator.MarkCleanEOF()
+			}
+			if replayAccumulator.Commit(ctx) {
+				clearAntigravityPendingContinuationReplays(sigOwnershipScope, replayAccumulator, incomingContToken, contTok)
+			}
 		}
-		replayAccumulator.Commit(ctx)
 	}
 	if useCredits {
 		clearAntigravityCreditsFailureState(auth)
@@ -1676,6 +1687,7 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 		responsePartsIndex        int
 		traceID                   string
 		finishReason              string
+		continuationToken         string
 		modelVersion              string
 		responseID                string
 		role                      string
@@ -1799,11 +1811,24 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 					responseNodeRaw = responseNode.Raw
 					responsePartsRaw = ""
 					responsePartsIndex = -1
+					var frameContToken, frameSnakeContToken string
 					cand0.ForEach(func(ck, cv ojson.Result) bool {
 						switch ck.String() {
 						case "finishReason", "finish_reason":
 							if cv.String() != "" {
 								finishReason = cv.String()
+							}
+						case "continuationToken":
+							if frameContToken == "" {
+								if trimmedTok := strings.TrimSpace(cv.String()); trimmedTok != "" {
+									frameContToken = trimmedTok
+								}
+							}
+						case "continuation_token":
+							if frameSnakeContToken == "" {
+								if trimmedTok := strings.TrimSpace(cv.String()); trimmedTok != "" {
+									frameSnakeContToken = trimmedTok
+								}
 							}
 						case "index":
 							if cv.Type == ojson.Number {
@@ -1854,6 +1879,11 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 						}
 						return true
 					})
+					if frameContToken != "" {
+						continuationToken = frameContToken
+					} else if frameSnakeContToken != "" {
+						continuationToken = frameSnakeContToken
+					}
 				}
 			}
 			return true
@@ -1984,13 +2014,16 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 	}
 	for _, alias := range []string{
 		"model_version", "response_id", "prompt_feedback", "usage_metadata",
-		"candidates.0.finish_reason", "candidates.0.avg_logprobs", "candidates.0.safety_ratings",
+		"candidates.0.finish_reason", "candidates.0.continuation_token", "candidates.0.avg_logprobs", "candidates.0.safety_ratings",
 		"candidates.0.grounding_metadata", "candidates.0.citation_metadata", "candidates.0.logprobs_result",
 	} {
 		_ = templateDoc.Delete(alias)
 	}
 	if finishReason != "" {
 		_ = templateDoc.Set("candidates.0.finishReason", finishReason)
+	}
+	if continuationToken != "" {
+		_ = templateDoc.Set("candidates.0.continuationToken", continuationToken)
 	}
 	if groundingMetadataRaw != "" && (groundingMetadataNonEmpty || !templateDoc.Get("candidates.0.groundingMetadata").Exists()) {
 		_ = templateDoc.SetRawBytes("candidates.0.groundingMetadata", []byte(groundingMetadataRaw))

@@ -147,6 +147,7 @@ func pluginModelInfoToRegistryModelInfo(model pluginapi.ModelInfo) *registry.Mod
 		NativeCapabilities:         pluginNativeCapabilitiesToRegistry(model.NativeCapabilities),
 		Thinking:                   pluginThinkingSupportToRegistryThinkingSupport(model.Thinking),
 		IsCompat:                   model.IsCompat,
+		SupportsDecisions:          model.SupportsDecisions,
 		UserDefined:                model.UserDefined,
 
 		SupportedEndpoints:          cloneStringSlice(model.SupportedEndpoints),
@@ -193,6 +194,7 @@ func registryModelInfoToPluginModelInfo(model *registry.ModelInfo) pluginapi.Mod
 		NativeCapabilities:         registryNativeCapabilitiesToPlugin(model.NativeCapabilities),
 		Thinking:                   registryThinkingSupportToPluginThinkingSupport(model.Thinking),
 		IsCompat:                   model.IsCompat,
+		SupportsDecisions:          model.SupportsDecisions,
 		UserDefined:                model.UserDefined,
 
 		SupportedEndpoints:          cloneStringSlice(model.SupportedEndpoints),

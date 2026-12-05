@@ -437,7 +437,7 @@ func (m *Manager) runCodexPostAttemptContinuity(ctx context.Context, session *co
 }
 
 func isPreAdmissionContinuityError(err error) bool {
-	if err == nil || IsTerminalAuthError(err) || isRequestInvalidError(err) || isRequestStopError(err) || isRequestTerminatedError(err) || isCredentialTerminatedError(err) {
+	if err == nil || IsTerminalAuthError(err) || isRequestInvalidError(err) || isRequestStopError(err) || isRequestTerminatedError(err) || isCredentialTerminatedError(err) || IsExplicitSchedulerRejection(err) {
 		return false
 	}
 	if isSchedulerRejectError(err) {
