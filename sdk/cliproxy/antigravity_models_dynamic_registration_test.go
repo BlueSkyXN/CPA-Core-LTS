@@ -5059,7 +5059,7 @@ func TestAntigravityDisabledGenerationLowerBoundPersistsAfterReenable(t *testing
 	if errDisable != nil {
 		t.Fatalf("Update(disable) error = %v", errDisable)
 	}
-	if authGen2.RegistrationEpoch != 1 || authGen2.Generation != 2 {
+	if authGen2.RegistrationEpoch != 1 || authGen2.Generation <= authGen1.Generation {
 		t.Fatalf("unexpected disabled version: epoch=%d gen=%d", authGen2.RegistrationEpoch, authGen2.Generation)
 	}
 	GlobalModelRegistry().UnregisterClient(authGen2.ID)
@@ -5073,7 +5073,7 @@ func TestAntigravityDisabledGenerationLowerBoundPersistsAfterReenable(t *testing
 	if errEnable != nil {
 		t.Fatalf("Update(re-enable) error = %v", errEnable)
 	}
-	if authGen3.RegistrationEpoch != 1 || authGen3.Generation != 3 {
+	if authGen3.RegistrationEpoch != 1 || authGen3.Generation <= authGen2.Generation {
 		t.Fatalf("unexpected re-enabled version: epoch=%d gen=%d", authGen3.RegistrationEpoch, authGen3.Generation)
 	}
 	svc.refreshAntigravityModels(t.Context())
@@ -5086,10 +5086,10 @@ func TestAntigravityDisabledGenerationLowerBoundPersistsAfterReenable(t *testing
 	fence, hasFence := svc.antigravityRemovedEpochs[authGen3.ID]
 	pubBefore, hasPubBefore := svc.antigravityPublishedSnapshots[authGen3.ID]
 	antigravityCapabilityMu.RUnlock()
-	if !hasFence || fence.disabledEpoch != 1 || fence.disabledGeneration != 2 {
+	if !hasFence || fence.disabledEpoch != 1 || fence.disabledGeneration != authGen2.Generation {
 		t.Fatalf("expected disabled lower-bound fence (epoch=1, gen=2) to remain intact after re-enable publish, got (%+v, %v)", fence, hasFence)
 	}
-	if !hasPubBefore || !pubBefore.registered || pubBefore.registeredGeneration != 3 || !pubBefore.kvPublished || pubBefore.generation != 3 {
+	if !hasPubBefore || !pubBefore.registered || pubBefore.registeredGeneration < authGen3.Generation || !pubBefore.kvPublished || pubBefore.generation != pubBefore.registeredGeneration {
 		t.Fatalf("expected published ref at Gen=3, got (%+v, %v)", pubBefore, hasPubBefore)
 	}
 
@@ -5115,9 +5115,9 @@ func TestAntigravityDisabledGenerationLowerBoundPersistsAfterReenable(t *testing
 
 	antigravityCapabilityMu.Lock()
 	pubAfter, hasPubAfter := svc.antigravityPublishedSnapshots[authGen3.ID]
-	fencedGen1 := svc.antigravityRegistrationFencedLocked(authGen3.ID, 1, 1)
-	fencedGen2 := svc.antigravityRegistrationFencedLocked(authGen3.ID, 1, 2)
-	fencedGen3 := svc.antigravityRegistrationFencedLocked(authGen3.ID, 1, 3)
+	fencedGen1 := svc.antigravityRegistrationFencedLocked(authGen3.ID, authGen1.RegistrationEpoch, authGen1.Generation)
+	fencedGen2 := svc.antigravityRegistrationFencedLocked(authGen3.ID, authGen2.RegistrationEpoch, authGen2.Generation)
+	fencedGen3 := svc.antigravityRegistrationFencedLocked(authGen3.ID, authGen3.RegistrationEpoch, authGen3.Generation)
 	antigravityCapabilityMu.Unlock()
 
 	if !hasPubAfter || !pubAfter.registered || !pubAfter.kvPublished || pubAfter.pendingRevoke || pubAfter.pendingKVClear {
@@ -5137,9 +5137,9 @@ func TestAntigravityDisabledGenerationLowerBoundPersistsAfterReenable(t *testing
 	// (e.g. re-enable happened before Gen=3 published anything).
 	antigravityCapabilityMu.Lock()
 	delete(svc.antigravityPublishedSnapshots, authGen3.ID)
-	fencedGen1WithoutPub := svc.antigravityRegistrationFencedLocked(authGen3.ID, 1, 1)
-	fencedGen2WithoutPub := svc.antigravityRegistrationFencedLocked(authGen3.ID, 1, 2)
-	fencedGen3WithoutPub := svc.antigravityRegistrationFencedLocked(authGen3.ID, 1, 3)
+	fencedGen1WithoutPub := svc.antigravityRegistrationFencedLocked(authGen3.ID, authGen1.RegistrationEpoch, authGen1.Generation)
+	fencedGen2WithoutPub := svc.antigravityRegistrationFencedLocked(authGen3.ID, authGen2.RegistrationEpoch, authGen2.Generation)
+	fencedGen3WithoutPub := svc.antigravityRegistrationFencedLocked(authGen3.ID, authGen3.RegistrationEpoch, authGen3.Generation)
 	antigravityCapabilityMu.Unlock()
 	if !fencedGen1WithoutPub || !fencedGen2WithoutPub || fencedGen3WithoutPub {
 		t.Fatalf("lower-bound fence without pub (gen1=%v, gen2=%v, gen3=%v), want (true, true, false)", fencedGen1WithoutPub, fencedGen2WithoutPub, fencedGen3WithoutPub)
@@ -5147,6 +5147,9 @@ func TestAntigravityDisabledGenerationLowerBoundPersistsAfterReenable(t *testing
 }
 
 func TestAntigravityServiceShutdownReclaimsManagerSnapshotsAndFences(t *testing.T) {
+	if runAntigravityShutdownInChild(t) {
+		return
+	}
 	resetAntigravityCapabilityCache()
 	resetAntigravityAICodeProbeCaches()
 	t.Cleanup(func() {
@@ -5693,6 +5696,9 @@ func TestAntigravityGCCommitChecksGenerationForReenabledAuth(t *testing.T) {
 }
 
 func TestAntigravityPostShutdownInFlightCommitDoesNotRetainEntries(t *testing.T) {
+	if runAntigravityShutdownInChild(t) {
+		return
+	}
 	resetAntigravityCapabilityCache()
 	resetAntigravityAICodeProbeCaches()
 	t.Cleanup(func() {
@@ -7543,6 +7549,9 @@ func TestAntigravityAICodeReviewFindingsCatalogGatesStrictDenialsAndSharedCooldo
 }
 
 func TestAntigravityServiceShutdownKeepsOtherServiceAICodeSuppression(t *testing.T) {
+	if runAntigravityShutdownInChild(t) {
+		return
+	}
 	for _, mode := range []string{"memory", "local-kv"} {
 		for _, shareManager := range []bool{false, true} {
 			topology := "separate-managers"

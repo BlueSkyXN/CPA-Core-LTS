@@ -102,10 +102,8 @@ func ObservePluginExecutorStreamTTFT(protocol string, reporter *UsageReporter, p
 	if reporter == nil || len(payload) == 0 {
 		return
 	}
+	reporter.MarkFirstResponseByte()
 	reporter.RecordFirstPacket()
-	if reporter.IsTTFTSet() && reporter.responseModelFinal.Load() {
-		return
-	}
 
 	var observeFn func(*UsageReporter, []byte)
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
@@ -120,8 +118,9 @@ func ObservePluginExecutorStreamTTFT(protocol string, reporter *UsageReporter, p
 	}
 
 	observePluginExecutorStreamEvents(payload, func(eventPayload []byte) bool {
+		reporter.ObserveTimingPayload(protocol, eventPayload)
 		observeFn(reporter, eventPayload)
-		return reporter.IsTTFTSet() && reporter.responseModelFinal.Load()
+		return false
 	})
 }
 

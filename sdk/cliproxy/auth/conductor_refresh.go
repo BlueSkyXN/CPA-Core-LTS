@@ -2593,7 +2593,8 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 	// Permanent refresh failures (e.g. a Codex refresh token reported invalidated) take the
 	// invalid-grant path: growing backoff instead of a fixed retry interval.
 	invalidGrant := isInvalidGrantError(err) || isPermanentRefreshFailure(err)
-	if strings.EqualFold(strings.TrimSpace(base.Provider), "antigravity") {
+	antigravity := strings.EqualFold(strings.TrimSpace(base.Provider), "antigravity")
+	if antigravity {
 		unauthorized = statusCodeFromError(err) == http.StatusUnauthorized
 		invalidGrant = invalidGrant && isTerminalRefreshError(base, err)
 	}
@@ -2678,7 +2679,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 		// LTS codex-permanent-refresh-failure: permanent and invalid-grant
 		// failures keep retrying with growing backoff while the access token
 		// stays usable, so they must not record terminal token rejection here.
-		if terminalRefresh && !invalidGrant {
+		if terminalRefresh && (antigravity || !invalidGrant) {
 			current.RefreshError = sanitizedRefreshErr
 			current.RequiresSignIn = true
 			current.RenewalVerified = false
@@ -2808,7 +2809,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 				current.StatusMessage = "token expired"
 				shouldReschedule = true
 			}
-		} else if terminalRefresh && !invalidGrant {
+		} else if terminalRefresh && (antigravity || !invalidGrant) {
 			// Access token remains valid, but refresh grant was terminally rejected.
 			// Preserve working inference and defer refresh check until access_token expiry
 			// when no other healthy refresh partition remains.

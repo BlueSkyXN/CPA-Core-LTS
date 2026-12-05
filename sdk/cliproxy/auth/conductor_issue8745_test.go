@@ -566,8 +566,9 @@ func TestIssue8745_LaterRoundPrepareReplayPreservesPriorUpstreamError(t *testing
 				t.Fatalf("prepareCalls = %v, want single round-0 prepare on %q", prepareCalls, firstID)
 			}
 			results := hook.Results()
-			if len(results) != 1 || results[0].AuthID != firstID {
-				t.Fatalf("hook results = %+v, want single round-0 failure on %q", results, firstID)
+			// LTS fences result hooks when a replacement grant takes ownership of the same ID during execution.
+			if len(results) != 0 {
+				t.Fatalf("retired grant emitted hook results: %+v", results)
 			}
 		})
 	}

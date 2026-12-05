@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/diagnostics"
 	"hash/fnv"
 	"maps"
 	"math"
@@ -21,14 +20,14 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
-	log "github.com/sirupsen/logrus"
-
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/diagnostics"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	log "github.com/sirupsen/logrus"
 )
 
 // RoundRobinSelector provides a simple provider scoped round-robin selection strategy.
@@ -1812,7 +1811,7 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 	// weighted reservation still commits on a successful selection.
 	defer func() { reservation.finish(selected != nil && errPick == nil) }()
 	entry := selectorLogEntry(ctx)
-	if isCountTokensOperationMetadata(opts.Metadata) {
+	if isCountTokensOperationMetadata(opts.Metadata) && (canonicalSchedulingProvider(provider) == "antigravity" || slices.ContainsFunc(auths, func(a *Auth) bool { return a != nil && canonicalSchedulingProvider(a.Provider) == "antigravity" })) {
 		now := time.Now()
 		availabilityCandidates := auths
 		if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {

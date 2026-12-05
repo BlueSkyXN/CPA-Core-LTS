@@ -96,8 +96,9 @@ func TestStoresSaveAppendsJSONSuffixWhenFileNameEmpty(t *testing.T) {
 		}
 		var uploadedKey string
 		objStore := &ObjectTokenStore{
-			authDir: authDir,
-			cfg:     ObjectStoreConfig{Bucket: "bucket"},
+			authRoot: mustCaptureSecureAuthRootIdentity(t, authDir),
+			authDir:  authDir,
+			cfg:      ObjectStoreConfig{Bucket: "bucket"},
 			putObjectFn: func(_ context.Context, key string, _ []byte, _ string) error {
 				uploadedKey = key
 				return nil
@@ -302,8 +303,9 @@ func TestStoresLegacyExtensionlessMigrationCoexistingDeleteAndAbsoluteID(t *test
 			"auths/" + bareID: `{"type":"xiaoyiwork","access_token":"old"}`,
 		}
 		objStore := &ObjectTokenStore{
-			authDir: authDir,
-			cfg:     ObjectStoreConfig{Bucket: "bucket"},
+			authRoot: mustCaptureSecureAuthRootIdentity(t, authDir),
+			authDir:  authDir,
+			cfg:      ObjectStoreConfig{Bucket: "bucket"},
 			putObjectFn: func(_ context.Context, key string, data []byte, _ string) error {
 				objects[key] = string(data)
 				return nil

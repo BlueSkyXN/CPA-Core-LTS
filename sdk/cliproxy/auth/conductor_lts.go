@@ -703,6 +703,12 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 			return result, nil
 		}
 		upstreamAttempted := hasUpstreamExecutionAttempt(errStream)
+		if m.HomeEnabled() && !upstreamAttempted && committedAntigravityCredentialID(ctx) != "" && !errors.Is(errStream, context.Canceled) && !errors.Is(errStream, context.DeadlineExceeded) {
+			if prior := preferredExecutionAttemptError(lastErr, preferredUpstreamErr); prior != nil {
+				lastErr = prior
+				break
+			}
+		}
 		if isAntigravityCredentialReplayError(errStream) && (lastErr != nil || preferredUpstreamErr != nil) {
 			preferred := unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
 			var bootstrap *streamBootstrapError

@@ -847,6 +847,32 @@ func finalizeSingleToolCall(param *ConvertOpenAIResponseToAnthropicParams, openA
 	param.OpenToolCallIndex = -1
 }
 
+// FlushPendingToolArguments returns the received argument prefix before a terminal upstream error.
+func (p *ConvertOpenAIResponseToAnthropicParams) FlushPendingToolArguments() [][]byte {
+	if p == nil {
+		return nil
+	}
+	var indices []int
+	for i, acc := range p.ToolCallsAccumulator {
+		if _, open := p.ToolCallBlockIndexes[i]; open && acc != nil && acc.StartEmitted && acc.Arguments.Len() > 0 {
+			indices = append(indices, i)
+		}
+	}
+	sort.Ints(indices)
+	var events [][]byte
+	for _, i := range indices {
+		acc := p.ToolCallsAccumulator[i]
+		doc := ojson.NewDocString("{}")
+		_ = doc.Set("type", "content_block_delta")
+		_ = doc.Set("index", p.ToolCallBlockIndexes[i])
+		_ = doc.Set("delta.type", "input_json_delta")
+		_ = doc.Set("delta.partial_json", acc.Arguments.String())
+		events = append(events, translatorcommon.AppendSSEEventBytes(nil, "content_block_delta", doc.Bytes(), 2))
+		acc.Arguments.Reset()
+	}
+	return events
+}
+
 func emitBufferedInterleavedContent(param *ConvertOpenAIResponseToAnthropicParams, results *[][]byte) {
 	if param == nil || len(param.InterleavedContentChunks) == 0 {
 		return

@@ -206,6 +206,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		reporter.ApplyPluginExecutorAttribution(executorPluginID, nil)
 		reporter.SetTranslatedReasoningEffort(req.Payload, entryProtocol)
 		execCtx = helps.WithUsageReporter(execCtx, reporter)
+		reporter.EnableSemanticTiming(responseProtocol)
 		reporter.StartResponseTTFT()
 	}
 	var (
@@ -453,6 +454,9 @@ func (h *BaseAPIHandler) executeStreamWithAuthManager(ctx context.Context, handl
 }
 
 func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context, entryProtocol, exitProtocol, modelName string, rawJSON []byte, alt string, allowImageModel bool, execOptions modelExecutionOptions) (<-chan []byte, http.Header, <-chan *interfaces.ErrorMessage) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := h.AuthManager.CheckResourceModelAccess(ctx, modelName); err != nil {
 		return nil, nil, resourceAccessStreamError(err)
 	}

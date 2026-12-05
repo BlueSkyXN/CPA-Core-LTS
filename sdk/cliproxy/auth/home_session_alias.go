@@ -2,6 +2,7 @@ package auth
 
 import (
 	"container/list"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -662,12 +663,24 @@ func (m *Manager) homeDispatchSessionIDs(opts cliproxyexecutor.Options) (string,
 	return res.sessionID, res.parentSessionID
 }
 
+func homeExplicitSessionIDs(opts cliproxyexecutor.Options) (string, string, []string) {
+	if opts.SourceFormat.String() == "antigravity" {
+		meta := maps.Clone(opts.Metadata)
+		delete(meta, cliproxyexecutor.ExecutionSessionMetadataKey)
+		delete(meta, codexCanonicalSessionMetadataKey)
+		if primary, fallback, aliases := extractExplicitSessionIDsWithAliases(opts.Headers, opts.OriginalRequest, meta); strings.HasPrefix(primary, "session:") {
+			return primary, fallback, aliases
+		}
+	}
+	return extractExplicitSessionIDsWithAliases(opts.Headers, opts.OriginalRequest, opts.Metadata)
+}
+
 func (m *Manager) resolveHomeDispatchSession(opts cliproxyexecutor.Options) homeDispatchSessionResult {
 	if isCountTokensOperationMetadata(opts.Metadata) {
 		return homeDispatchSessionResult{}
 	}
 	isKeepalive := cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest)
-	primary, fallback, explicitAliases := extractExplicitSessionIDsWithAliases(opts.Headers, opts.OriginalRequest, opts.Metadata)
+	primary, fallback, explicitAliases := homeExplicitSessionIDs(opts)
 	hasAuthoritativeInput := primary != ""
 	if primary == "" {
 		if canonicalID, ok := opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey].(string); ok && strings.TrimSpace(canonicalID) != "" {
@@ -1175,7 +1188,7 @@ func (m *Manager) recordHomeSessionBinding(result Result) {
 	if isAntigravityKeepaliveResult(result) || isCountTokensResult(result) {
 		return
 	}
-	primary, fallback, explicitAliases := extractExplicitSessionIDsWithAliases(result.Options.Headers, result.Options.OriginalRequest, result.Options.Metadata)
+	primary, fallback, explicitAliases := homeExplicitSessionIDs(result.Options)
 	canonicalHint := sessionMetadataString(result.Options.Metadata, homeDispatchedCanonicalSessionIDMetadataKey)
 	if canonicalHint == "" {
 		canonicalHint = sessionMetadataString(result.Options.Metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey)

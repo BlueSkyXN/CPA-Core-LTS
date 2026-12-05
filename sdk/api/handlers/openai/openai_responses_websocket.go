@@ -451,8 +451,14 @@ func (w *responsesWebsocketWriter) lockForTerminalWrite() bool {
 	if w.pinging.Load() {
 		return false
 	}
-	w.writeMu.Lock()
-	return true
+	timer := time.NewTimer(wsTerminalWriterWait)
+	defer timer.Stop()
+	select {
+	case w.writeMu <- struct{}{}:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 func (w *responsesWebsocketWriter) closeWithCloseFrame(closeCode int, closeReason string) (bool, error) {

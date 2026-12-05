@@ -1843,8 +1843,8 @@ func TestResponsesWebsocketDisconnectReconcilesRetryAfterUsingResolvedModelRoute
 		t.Fatal("timed out waiting for upstream disconnect subscription")
 	}
 
-	// Client sends virtual model "auto" which routes to routedModel on codex.
-	req := `{"type":"response.create","model":"auto","input":[{"type":"message","id":"msg-1","role":"user","content":"hello routed"}]}`
+	// Client sends the router alias which routes to routedModel on codex.
+	req := `{"type":"response.create","model":"issue8789-route","input":[{"type":"message","id":"msg-1","role":"user","content":"hello routed"}]}`
 	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req)); errWrite != nil {
 		t.Fatalf("write request: %v", errWrite)
 	}

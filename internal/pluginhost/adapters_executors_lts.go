@@ -914,6 +914,13 @@ func (a *executorAdapter) translateExecutorStreamChunksWithUsage(ctx context.Con
 							}
 						}
 					}
+					if pending, ok := param.(interface{ FlushPendingToolArguments() [][]byte }); ok {
+						for _, frame := range pending.FlushPendingToolArguments() {
+							if !sendExecutorPluginStreamChunk(ctx, out, pluginapi.ExecutorStreamChunk{Payload: frame}) {
+								return
+							}
+						}
+					}
 					_ = sendExecutorPluginStreamChunk(ctx, out, chunk)
 					return
 				}

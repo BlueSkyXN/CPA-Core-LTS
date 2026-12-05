@@ -39,7 +39,7 @@ func TestStripVertexOpenAIResponsesToolCallIDs(t *testing.T) {
 func TestStripVertexOpenAIResponsesToolCallIDsKeepsOtherSourceFormats(t *testing.T) {
 	payload := []byte(`{"contents":[{"parts":[{"functionCall":{"id":"call-1","name":"lookup"}}]}]}`)
 
-	out := StripVertexOpenAIResponsesToolCallIDs(payload, "openai")
+	out := StripVertexOpenAIResponsesToolCallIDs(payload, "gemini")
 
 	if string(out) != string(payload) {
 		t.Fatalf("payload changed for non-openai-response source: %s", out)

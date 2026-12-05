@@ -590,13 +590,10 @@ func appendStandaloneResponsesToolOutputAsUser(output ojson.Result, setContentDo
 
 func setFunctionCallOutputContentDoc(toolMessageDoc *ojson.Doc, output ojson.Result, mode chatToolMediaMode) ([][]byte, error) {
 	if output.Type == ojson.String {
-		if items, ok := parseStringifiedChatToolImageParts(output.String()); ok {
-			contentItems := make([][]byte, 0, len(items))
-			for _, item := range items {
-				contentItems = append(contentItems, chatToolOutputContentPart(item, mode))
-			}
+		if _, ok := parseStringifiedChatToolImageParts(output.String()); ok {
+			contentItems, relayItems := relayChatToolOutputImages(ojson.Parse(output.String()), mode)
 			translatorcommon.SetRawArrayItemsDoc(toolMessageDoc, "content", contentItems)
-			return nil, nil
+			return relayItems, nil
 		}
 		_ = toolMessageDoc.Set("content", output.String())
 		return nil, nil

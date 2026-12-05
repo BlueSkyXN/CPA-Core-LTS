@@ -1297,6 +1297,11 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
 	}
 	internallogging.SetResponseHeaders(ctx, cloneHeader(pluginResp.Headers))
+	if reporter != nil && !isClaudePluginOpenAI(prepared) {
+		delivery := &pluginStreamDelivery{done: make(chan struct{}), stop: usage.SupportStreamDelivery(ctx)}
+		ctx = context.WithValue(ctx, pluginStreamDeliveryKey{}, delivery)
+		streamCtx = context.WithValue(streamCtx, pluginStreamDeliveryKey{}, delivery)
+	}
 	streamResult := a.settleAndTranslateExecutorStream(ctx, streamCtx, cancelStream, pluginReq, prepared, reporter, pluginResp, cancelStreamToPlugin)
 	streamHandedOff = true
 	return streamResult, pluginResp.Attribution, nil
@@ -1638,7 +1643,17 @@ func (a *executorAdapter) mapExecutorStreamChunks(ctx context.Context, in <-chan
 		return out
 	}
 	go func() {
-		defer close(out)
+		delivery, _ := ctx.Value(pluginStreamDeliveryKey{}).(*pluginStreamDelivery)
+		var terminalBuf []byte
+		defer func() {
+			if delivery != nil && !delivery.terminal {
+				delivery.stop()
+			}
+			close(out)
+			if delivery != nil {
+				close(delivery.done)
+			}
+		}()
 		for {
 			var mapped coreexecutor.StreamChunk
 			select {
@@ -1653,10 +1668,20 @@ func (a *executorAdapter) mapExecutorStreamChunks(ctx context.Context, in <-chan
 					Err:     a.homeLocalExecutorError(ctx, chunk.Err),
 				}
 			}
+			isTerminal := false
+			if delivery != nil {
+				if mapped.Err != nil {
+					delivery.stop()
+				}
+				isTerminal = mapped.Err == nil && !delivery.terminal && helps.ObservePluginExecutorTerminalChunk(mapped.Payload, &terminalBuf)
+			}
 			select {
 			case <-ctx.Done():
 				return
 			case out <- mapped:
+				if isTerminal {
+					delivery.terminal = true
+				}
 			}
 		}
 	}()
