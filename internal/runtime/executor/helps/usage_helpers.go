@@ -200,6 +200,18 @@ func (r *UsageReporter) SetAttemptModel(model string) {
 	}
 }
 
+// MarkAdditionalHomeUsage marks this phase as part of an already counted execution.
+func (r *UsageReporter) MarkAdditionalHomeUsage() {
+	if r.homeSelection != nil {
+		r.homeSelection.Additional = true
+	}
+}
+
+// MarkUpstreamComplete captures the phase latency before a buffered response is processed.
+func (r *UsageReporter) MarkUpstreamComplete() {
+	r.StopLatencyMeasurement()
+}
+
 // SetStream records whether the request was executed in streaming mode.
 func (r *UsageReporter) SetStream(stream bool) {
 	if r == nil {
@@ -4618,12 +4630,15 @@ func ParseAntigravityStreamUsage(line []byte) (usage.Detail, bool) {
 		return usage.Detail{}, false
 	}
 	hasCamel := bytes.Contains(payload, geminiUsageMetaMarker)
-	hasSnake := !hasCamel && bytes.Contains(payload, geminiUsageMetaSnakeMarker)
+	hasSnake := bytes.Contains(payload, geminiUsageMetaSnakeMarker)
 	if (!hasCamel && !hasSnake) || !ojson.ValidBytes(payload) {
 		return usage.Detail{}, false
 	}
 	root := util.ParseGJSONBytesNoCopy(payload)
 	node := root.Get("response.usageMetadata")
+	if !node.Exists() && hasSnake {
+		node = root.Get("response.usage_metadata")
+	}
 	if !node.Exists() && hasCamel {
 		node = root.Get("usageMetadata")
 	}
@@ -4760,7 +4775,7 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 		return true
 	})
 
-	if finishReason != "" || (!topUsage.Exists() && !respUsage.Exists()) {
+	if (finishReason != "" && !IsNonTerminalAntigravityFinishReason(finishReason)) || (!topUsage.Exists() && !respUsage.Exists()) {
 		return rawJSON, false
 	}
 
@@ -4824,7 +4839,7 @@ func isStopChunkWithoutUsage(jsonBytes []byte) bool {
 		finishReason = ojson.GetBytesNoCopy(jsonBytes, "response.candidates.0.finishReason")
 	}
 	trimmed := strings.TrimSpace(finishReason.String())
-	if !finishReason.Exists() || trimmed == "" {
+	if !finishReason.Exists() || trimmed == "" || IsNonTerminalAntigravityFinishReason(trimmed) {
 		return false
 	}
 	return !hasUsageMetadata(jsonBytes)

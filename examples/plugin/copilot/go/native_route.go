@@ -207,7 +207,7 @@ func (exec *nativeExecution) prepareRoutedReplay(req pluginapi.ExecutorRequest, 
 	opts := routeOptions(req)
 	switch plan.format {
 	case sdktranslator.FormatClaude:
-		capture.messages, _ = exec.turns.PrepareMessagesReplay(doc, ojson.ParseBytes(req.OriginalRequest), exec.replayAccount, opts)
+		capture.messages, _ = exec.turns.PrepareMessagesReplay(doc, ojson.ParseBytes(req.OriginalRequest), exec.replayAccount, opts, false)
 	case sdktranslator.FormatOpenAIResponse:
 		exec.turns.RestoreResponsesReplay(doc, exec.replayAccount, opts, ojson.Result{})
 		capture.responses = exec.turns.NewResponsesCapture(exec.replayAccount, opts, ojson.ParseBytes(doc.Bytes()))
@@ -219,7 +219,7 @@ func (exec *nativeExecution) prepareRoutedReplay(req pluginapi.ExecutorRequest, 
 // 与 Chat 路径一致。
 func routedHeaders(cfg pluginConfig, token string, plan copilotRoutePlan, req pluginapi.ExecutorRequest, body []byte, exec *nativeExecution) (http.Header, helps.CopilotTurn, error) {
 	wire := ojson.ParseBytes(body)
-	input := helps.ParseCopilotTurnInput(req.OriginalRequest, normalizePluginFormat(req.SourceFormat))
+	input := helps.ParseCopilotTurnInput(req.OriginalRequest, normalizePluginFormat(req.SourceFormat), helps.CopilotFixedModel)
 	turn := exec.turns.Resolve(exec.replayAccount, input, routeOptions(req), plan.format, wire)
 	headers := copilotIdentityHeaders(cfg)
 	helps.SetCopilotInferenceHeaders(headers, plan.route(), wire, "user", turn)

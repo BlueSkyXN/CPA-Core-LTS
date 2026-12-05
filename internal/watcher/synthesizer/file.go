@@ -157,7 +157,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 					}
 				}
 			}
-			perAccountModelAliases := extractOAuthModelAliasesFromMetadata(metadata)
+			perAccountModelAliases := ExtractOAuthModelAliasesFromMetadata(metadata)
 			perAccountModelPolicy, policyValid := coreauth.ParseAccountModelPolicyMetadata(metadata)
 			if !policyValid {
 				return nil, true, fmt.Errorf("invalid model_policy in %s: must be an object of allowlist/denylist with enabled flag and string model arrays", defaultFileName)
@@ -233,7 +233,12 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 						setter.SetMetadata(auth.Metadata)
 					}
 				}
-				coreauth.SetOAuthModelAliasesAttribute(auth, perAccountModelAliases)
+				if pluginAliases := coreauth.OAuthModelAliasesFromAttributes(auth.Attributes); len(pluginAliases) > 0 {
+					coreauth.SetPluginOAuthModelAliasesAttribute(auth, pluginAliases)
+				}
+				if len(perAccountModelAliases) > 0 {
+					coreauth.SetOAuthModelAliasesAttribute(auth, perAccountModelAliases)
+				}
 				applyVertexOpenAPISettingsAttribute(auth, metadata)
 				ApplyAuthExcludedModelsMeta(auth, perAccountExcluded, "oauth")
 				coreauth.SetModelPolicyAttribute(auth, perAccountModelPolicy)
@@ -274,7 +279,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 		status = coreauth.StatusDisabled
 	}
 
-	perAccountModelAliases := extractOAuthModelAliasesFromMetadata(metadata)
+	perAccountModelAliases := ExtractOAuthModelAliasesFromMetadata(metadata)
 	perAccountModelPolicy, policyValid := coreauth.ParseAccountModelPolicyMetadata(metadata)
 	if !policyValid {
 		return nil, false, fmt.Errorf("invalid model_policy in %s: must be an object of allowlist/denylist with enabled flag and string model arrays", filepath.Base(fullPath))
@@ -437,10 +442,10 @@ func compactPluginAuths(auths []*coreauth.Auth) []*coreauth.Auth {
 	return out
 }
 
-// extractOAuthModelAliasesFromMetadata reads per-account model aliases from OAuth JSON metadata.
+// ExtractOAuthModelAliasesFromMetadata reads per-account model aliases from OAuth JSON metadata.
 // "model_aliases" is canonical; "model-aliases" remains a legacy alias.
 // Entries under "models" that specify both "name" and "alias" are also accepted.
-func extractOAuthModelAliasesFromMetadata(metadata map[string]any) []config.OAuthModelAlias {
+func ExtractOAuthModelAliasesFromMetadata(metadata map[string]any) []config.OAuthModelAlias {
 	if metadata == nil {
 		return nil
 	}

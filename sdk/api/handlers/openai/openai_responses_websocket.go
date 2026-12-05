@@ -571,6 +571,7 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Co
 	}
 	if c != nil && updateRequestContext {
 		c.Set("userApiKey", result.Principal)
+		c.Set(handlers.WebsocketCallerScopeKey, cliproxysession.CallerScope(result.Principal))
 		c.Set("accessProvider", result.Provider)
 		if len(result.Metadata) > 0 {
 			c.Set("accessMetadata", result.Metadata)
@@ -604,6 +605,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	defer cancelSocket(nil)
 	c.Request = c.Request.WithContext(socketCtx)
 	upgradeRequest := c.Request.Clone(socketCtx)
+	upgradeScope := ""
+	if principal, ok := c.Get("userApiKey"); ok && principal != nil {
+		upgradeScope = cliproxysession.CallerScope(fmt.Sprint(principal))
+	}
 	// Start Ping at upgrade, before opening an upstream stream can block.
 	var keepAliveMu sync.Mutex
 	var keepAliveIntervals chan time.Duration
@@ -868,6 +873,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		if requestModelName == "" {
 			requestModelName = strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(lastRequest, "model").String()))
 		}
+		// Home may have written the last dispatch's usage identity into userApiKey.
+		c.Set(handlers.WebsocketCallerScopeKey, upgradeScope)
 		_, errAuth := h.authenticateResponsesWebsocketTurn(c, upgradeRequest, payload, requestModelName, true)
 		if errAuth == nil {
 			if errAccess := h.AuthManager.CheckResourceModelAccess(c.Request.Context(), requestModelName); errAccess != nil {

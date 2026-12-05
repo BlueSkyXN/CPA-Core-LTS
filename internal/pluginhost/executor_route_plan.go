@@ -86,7 +86,8 @@ func (a *executorAdapter) resolveCopilotRoute(auth *coreauth.Auth, req coreexecu
 			if route, ok := copilot.PluginRoute(model, info); ok {
 				return copilotPluginRoute{route: route}
 			}
-			route, _ := copilot.HomeRoute(model, info)
+			catalog := auth.ActiveCopilotCatalog(now)
+			route, _ := catalog.HomeRoute(model, info)
 			return copilotPluginRoute{route: route}
 		}
 	}

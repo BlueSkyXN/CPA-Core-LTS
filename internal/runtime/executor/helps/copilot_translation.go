@@ -8,6 +8,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	codexclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/codex/claude"
+	codexgemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/codex/gemini"
 	codexchat "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/codex/openai/chat-completions"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -25,6 +26,7 @@ var copilotResponses = func() *translator.Registry {
 	}{
 		{translator.FormatOpenAI, codexchat.ConvertOpenAIRequestToResponses, codexchat.ConvertCodexResponseToOpenAI, codexchat.ConvertCodexResponseToOpenAINonStream},
 		{translator.FormatClaude, codexclaude.ConvertClaudeRequestToResponses, codexclaude.ConvertCodexResponseToClaude, codexclaude.ConvertCodexResponseToClaudeNonStream},
+		{translator.FormatGemini, convertCopilotGeminiRequestToResponses, codexgemini.ConvertCodexResponseToGemini, codexgemini.ConvertCodexResponseToGeminiNonStream},
 	} {
 		r.Register(pair.source, translator.FormatOpenAIResponse, pair.request, translator.ResponseTransform{Stream: copilotResponsesStream(pair.stream), NonStream: func(ctx context.Context, model string, original, request, response []byte, state *any) []byte {
 			return pair.flat(ctx, model, original, request, common.WrapResponsesTerminalEvent(response), state)

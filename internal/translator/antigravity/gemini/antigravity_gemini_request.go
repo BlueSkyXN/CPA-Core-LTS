@@ -40,6 +40,9 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	}
 	functionNameMap := util.SanitizedFunctionNameMap(inputRawJSON)
 	reqDoc := ojson.NewDoc(inputRawJSON)
+	if errMedia := ValidateAntigravityGeminiMedia(reqDoc.Get("@this")); errMedia != nil {
+		return nil, errMedia
+	}
 	if reqDoc.Get("model").Exists() {
 		_ = reqDoc.Delete("model")
 	}
@@ -900,13 +903,9 @@ func normalizeAntigravityInlineDataPart(part ojson.Result) ([]byte, bool) {
 	if data == "" {
 		return nil, false
 	}
-	mimeType := inline.Get("mimeType").String()
-	if mimeType == "" {
-		mimeType = inline.Get("mime_type").String()
-	}
-	if mimeType == "" {
-		// Cloud Code Assist ignores inlineData without mimeType.
-		mimeType = "image/png"
+	mimeType := antigravityMediaMIMEType(inline)
+	if ValidateAntigravityMediaMIMEType(mimeType) != nil {
+		return nil, false
 	}
 	out := []byte(`{"inlineData":{"mimeType":"","data":""}}`)
 	out, _ = ojson.SetBytes(out, "inlineData.mimeType", mimeType)

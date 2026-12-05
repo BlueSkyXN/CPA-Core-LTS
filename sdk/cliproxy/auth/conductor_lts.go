@@ -333,10 +333,16 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return cliproxyexecutor.Response{}, errThread
 	}
+	ctx, opts, errCont := m.withAntigravityContinuationAuth(ctx, normalized, req, opts)
+	if errCont != nil {
+		return cliproxyexecutor.Response{}, errCont
+	}
+
 	if m.HomeEnabled() && !m.hasLegacyHomeRuntimeAuthForRequest(ctx, opts) {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, false)
 		if pinnedThread && errHome != nil && !isRequestStopError(errHome) {
@@ -586,7 +592,7 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 		lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
-		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallback(m, lastErr, normalized) {
+		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, attemptProviderFromError(lastErr), lastErr, normalized) {
 			if resp, ok, errCredits := m.tryAntigravityCreditsExecute(ctx, req, opts); errCredits != nil {
 				return cliproxyexecutor.Response{}, errCredits
 			} else if ok {
@@ -615,9 +621,14 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 	if len(normalized) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return nil, errThread
+	}
+	ctx, opts, errCont := m.withAntigravityContinuationAuth(ctx, normalized, req, opts)
+	if errCont != nil {
+		return nil, errCont
 	}
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
@@ -900,7 +911,7 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 		}
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
-		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallback(m, lastErr, normalized) {
+		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, attemptProviderFromError(lastErr), lastErr, normalized) {
 			if result, ok, errCredits := m.tryAntigravityCreditsExecuteStream(ctx, req, opts); errCredits != nil {
 				return nil, errCredits
 			} else if ok {
