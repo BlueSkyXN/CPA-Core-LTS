@@ -158,6 +158,8 @@ func TestNativeDirectPreservesRequestAndUsageWithoutRunner(t *testing.T) {
 				case "/copilot_internal/v2/token":
 					tokens.Add(1)
 					copilotTokenFixture(w)
+				case "/meta":
+					w.WriteHeader(http.StatusNotFound)
 				case "/models":
 					serveCopilotModels(w)
 				case "/chat/completions":
@@ -312,6 +314,8 @@ func TestNativeCatalogPolicyPrefixExclusionAndCache(t *testing.T) {
 		switch request.URL.Path {
 		case "/copilot_internal/v2/token":
 			copilotTokenFixture(w)
+		case "/meta":
+			w.WriteHeader(http.StatusNotFound)
 		case "/models":
 			catalogs.Add(1)
 			if request.Header.Get("Authorization") != "Bearer cc-fixture" {
@@ -399,6 +403,8 @@ func TestNativeExecutionRefreshesTokenOnceOn401(t *testing.T) {
 						return
 					}
 					fmt.Fprint(w, `{"token":"cc-fresh","refresh_in":1800}`)
+				case "/meta":
+					w.WriteHeader(http.StatusNotFound)
 				case "/models":
 					serveCopilotModels(w)
 				case "/chat/completions":
@@ -443,6 +449,8 @@ func TestNativeCatalogRefreshesTokenOn401(t *testing.T) {
 				return
 			}
 			fmt.Fprint(w, `{"token":"cc-fresh","refresh_in":1800}`)
+		case "/meta":
+			w.WriteHeader(http.StatusNotFound)
 		case "/models":
 			if models.Add(1) == 1 {
 				w.WriteHeader(http.StatusUnauthorized)
@@ -471,6 +479,8 @@ func TestNativeFailedStreamPreservesReportedUsage(t *testing.T) {
 				switch request.URL.Path {
 				case "/copilot_internal/v2/token":
 					copilotTokenFixture(w)
+				case "/meta":
+					w.WriteHeader(http.StatusNotFound)
 				case "/models":
 					serveCopilotModels(w)
 				case "/chat/completions":
@@ -515,6 +525,8 @@ func TestNativeRejectsUnknownModelAndBadFrames(t *testing.T) {
 				switch request.URL.Path {
 				case "/copilot_internal/v2/token":
 					copilotTokenFixture(w)
+				case "/meta":
+					w.WriteHeader(http.StatusNotFound)
 				case "/models":
 					serveCopilotModels(w)
 				case "/chat/completions":
@@ -550,6 +562,8 @@ func TestNativeRejectsModelsWithoutChatEndpointBeforeInference(t *testing.T) {
 		switch req.URL.Path {
 		case "/copilot_internal/v2/token":
 			copilotTokenFixture(w)
+		case "/meta":
+			w.WriteHeader(http.StatusNotFound)
 		case "/models":
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, copilotRoutedModelsPayload())
@@ -603,6 +617,8 @@ func TestNativeCancelOwnershipQuiesceAndContinuation(t *testing.T) {
 		switch request.URL.Path {
 		case "/copilot_internal/v2/token":
 			copilotTokenFixture(w)
+		case "/meta":
+			w.WriteHeader(http.StatusNotFound)
 		case "/models":
 			serveCopilotModels(w)
 		case "/chat/completions":
@@ -701,6 +717,8 @@ func TestNativeEmbeddingsExecutesThroughCatalog(t *testing.T) {
 		switch request.URL.Path {
 		case "/copilot_internal/v2/token":
 			copilotTokenFixture(w)
+		case "/meta":
+			w.WriteHeader(http.StatusNotFound)
 		case "/models":
 			serveCopilotModels(w)
 		case "/embeddings":

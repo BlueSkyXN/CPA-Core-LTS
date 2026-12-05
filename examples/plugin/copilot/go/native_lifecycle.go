@@ -1,18 +1,22 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 // nativeExecution 只记录在途状态；对话历史仍由客户端逐次提供。
 type nativeExecution struct {
+	engine        *runtimeexecutor.CopilotExecutor
+	cancelContext context.CancelFunc
 	turns         *helps.CopilotTurnLinks
 	replayAccount string
 	identity      executionIdentity
@@ -48,7 +52,15 @@ func (r *pluginRuntime) registerNative(req rpcExecutorRequest, auth copilotAuth)
 		key: key, authID: req.AuthID, authIndex: req.AuthIndex, callerScope: req.CallerScope,
 		workspaceIdentity: req.WorkspaceIdentity, executionSessionID: effectiveExecutionSessionID(req.ExecutorRequest),
 	}}
-	exec.replayAccount = sessionDigest([]string{req.AuthID, req.AuthIndex, req.CallerScope, req.WorkspaceIdentity, auth.tokenSource()})
+	if _, useEngine := engineModel(req); useEngine {
+		if r.engine == nil {
+			r.engine = runtimeexecutor.NewCopilotPluginExecutor()
+		}
+		exec.engine = r.engine
+		exec.replayAccount = r.engineOwnerLocked(exec.identity)
+	} else {
+		exec.replayAccount = sessionDigest([]string{req.AuthID, req.AuthIndex, req.CallerScope, req.WorkspaceIdentity, auth.tokenSource()})
+	}
 	r.nativeActive[req.RequestID] = exec
 	return exec, nil
 }
@@ -70,6 +82,9 @@ func (e *nativeExecution) closeUpstream(caller hostCaller, cancel bool) {
 	e.mu.Lock()
 	if cancel {
 		e.canceled = true
+		if e.cancelContext != nil {
+			e.cancelContext()
+		}
 	}
 	id := e.upstream
 	e.upstream = ""
@@ -111,6 +126,11 @@ func (r *pluginRuntime) closeNative(req pluginapi.CloseExecutionSessionRequest) 
 	}
 	r.mu.Lock()
 	var active []*nativeExecution
+	for key, session := range r.engineSessions {
+		if closeMatches(&session.identity, req) {
+			delete(r.engineSessions, key)
+		}
+	}
 	for _, e := range r.nativeActive {
 		if closeMatches(&e.identity, req) {
 			e.replayClosed = true

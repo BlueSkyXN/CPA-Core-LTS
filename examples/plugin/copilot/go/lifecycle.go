@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coresession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -33,7 +34,9 @@ type pluginRuntime struct {
 	interruptedTools []interruptedToolBatch
 	generation       uint64
 	// copilotTurns 把路由协议的会话链接与私有回放按账号+调用方+会话归属。
-	copilotTurns *helps.CopilotTurnLinks
+	copilotTurns   *helps.CopilotTurnLinks
+	engine         *runtimeexecutor.CopilotExecutor
+	engineSessions map[string]*engineSession
 }
 
 // executionIdentity 唯一归属一次原生执行的所有权维度，用于 cancel/close 匹配。
@@ -57,6 +60,7 @@ func newPluginRuntime(caller hostCaller) *pluginRuntime {
 		nativeCatalogs:  make(map[string]nativeCatalogEntry),
 		nativeReasoning: make(map[string]nativeReasoningReplay),
 		copilotTurns:    helps.NewCopilotTurnLinks(),
+		engineSessions:  make(map[string]*engineSession),
 	}
 }
 
@@ -76,6 +80,8 @@ func (r *pluginRuntime) configure(raw []byte) error {
 	cfg.generation = r.generation
 	r.config = cfg
 	r.copilotTurns = helps.NewCopilotTurnLinks()
+	r.engine = nil
+	r.engineSessions = make(map[string]*engineSession)
 	r.summaryCache = make(map[string]copilotSummaryCacheEntry)
 	r.tokenCache = make(map[string]copilotTokenCacheEntry)
 	r.nativeCatalogs = make(map[string]nativeCatalogEntry)

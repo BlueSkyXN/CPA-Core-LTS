@@ -131,6 +131,8 @@ func TestNativeStaleAdmissionCannotRepopulateCatalog(t *testing.T) {
 		switch req.URL.Path {
 		case "/copilot_internal/v2/token":
 			copilotTokenFixture(w)
+		case "/meta":
+			w.WriteHeader(http.StatusNotFound)
 		case "/models":
 			serveCopilotModels(w)
 		default:

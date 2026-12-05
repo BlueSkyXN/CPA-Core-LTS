@@ -961,7 +961,20 @@ func (r *UsageReporter) publishAttemptRecord(ctx context.Context, record usage.R
 	r.warnModelSubstitution(ctx)
 }
 
+type executionUsageSinkKey struct{}
+
+// WithExecutionUsageSink directs records produced inside a dynamic provider to its host-owned request.
+func WithExecutionUsageSink(ctx context.Context, sink func(usage.Record)) context.Context {
+	return context.WithValue(ctx, executionUsageSinkKey{}, sink)
+}
+
 func (r *UsageReporter) publishRecord(ctx context.Context, record usage.Record) {
+	if ctx != nil {
+		if sink, ok := ctx.Value(executionUsageSinkKey{}).(func(usage.Record)); ok && sink != nil {
+			sink(record)
+			return
+		}
+	}
 	record.ResponseHeaders = internallogging.GetResponseHeaders(ctx)
 	if record.Size.Measured() {
 		internallogging.SetUpstreamRequestSize(ctx, internallogging.UpstreamRequestSize{

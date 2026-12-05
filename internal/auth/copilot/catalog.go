@@ -252,7 +252,9 @@ func PluginRoute(modelID string, info *registry.ModelInfo) (Route, bool) {
 		return Route{}, false
 	}
 	endpoints := info.SupportedEndpoints
-	if slices.Contains(endpoints, Chat) {
+	if info.SupportsDecisions && slices.Contains(endpoints, Decisions) {
+		endpoints = []string{Decisions}
+	} else if slices.Contains(endpoints, Chat) {
 		endpoints = []string{Chat}
 	}
 	selected := *info

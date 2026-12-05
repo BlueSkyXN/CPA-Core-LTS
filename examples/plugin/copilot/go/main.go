@@ -309,6 +309,8 @@ func pluginRegistration() registration {
 				{Method: http.MethodPost, PathSuffix: "/login/device/code"},
 				{Method: http.MethodPost, PathSuffix: "/login/oauth/access_token"},
 				{Method: http.MethodGet, PathSuffix: "/copilot_internal/v2/token"},
+				{Method: http.MethodPost, PathSuffix: "/auto"},
+				{Method: http.MethodPost, PathSuffix: "/model/fusion"},
 			},
 		},
 		Capabilities: registrationCapabilities{
@@ -316,8 +318,8 @@ func pluginRegistration() registration {
 			ExecutionCanceller: true, ProviderReadiness: true, ExecutionSessionCloser: true,
 			ExecutorModelScope:   pluginapi.ExecutorModelScopeOAuth,
 			ExecutorInputFormats: []string{"chat-completions", "embeddings"}, ExecutorOutputFormats: []string{"chat-completions", "embeddings"},
-			// 仅在宿主给出路由计划时接受这两种协议；不参与格式协商，旧宿主仍只发 Chat。
-			ExecutorRouteProtocols: []string{"claude", "openai-response"},
+			// 仅在宿主给出路由计划时接受以下协议；不参与格式协商，旧宿主仍只发 Chat。
+			ExecutorRouteProtocols: []string{"claude", "openai-response", "openai-decisions"},
 			ManagementAPI:          true,
 			QuotaProvider:          true,
 		},

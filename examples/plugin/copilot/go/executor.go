@@ -21,6 +21,9 @@ func (r *pluginRuntime) execute(raw []byte) (pluginapi.ExecutorResponse, error) 
 		return r.executeEmbeddings(req)
 	}
 	// 宿主规划的 Messages/Responses 协议走路由通道；Chat 保持原生直连路径。
+	if model, ok := engineModel(req); ok {
+		return r.executeEngine(req, model)
+	}
 	switch normalizePluginFormat(req.Format) {
 	case sdktranslator.FormatClaude, sdktranslator.FormatOpenAIResponse:
 		return r.executeRouted(req)
@@ -35,6 +38,9 @@ func (r *pluginRuntime) executeStream(raw []byte) (rpcStreamResponse, error) {
 	}
 	if !req.Stream || strings.TrimSpace(req.StreamID) == "" {
 		return rpcStreamResponse{}, newPluginCallError("invalid_stream", "Copilot stream requires stream=true and a stream ID", http.StatusBadRequest, false)
+	}
+	if model, ok := engineModel(req); ok {
+		return r.streamEngine(req, model)
 	}
 	switch normalizePluginFormat(req.Format) {
 	case sdktranslator.FormatClaude, sdktranslator.FormatOpenAIResponse:

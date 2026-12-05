@@ -877,6 +877,7 @@ func (s *Service) copilotPluginRouteModels(auth *coreauth.Auth, models []*ModelI
 		}
 		clone := *model
 		clone.ID = strings.TrimSpace(clone.ID)
+		clone.PluginOwnsExecution = true
 		if strings.TrimSpace(clone.SourceModelID) == "" {
 			clone.SourceModelID = clone.ID
 		}

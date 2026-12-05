@@ -1,6 +1,6 @@
 # Qoder / CodeBuddy / Copilot / Coding Plan 原生插件
 
-三家保持原有 Provider 身份 `qoder`、`codebuddy`、`copilot`，通过 CPA 的账号选择、模型注册、协议转换和 usage 链路执行。CodeBuddy 已经是原生 Go HTTP Provider；Qoder 从插件 0.3.0 起只支持 PAT 认证和原生 Go HTTP，不再包含 runner、Node、Qoder CLI/SDK 或 `sdk_cli` 兼容路径。中国区默认使用 COSY 签名推理；显式配置的 OpenAI 兼容 `direct_endpoint` 保留原有 Bearer 请求格式。Copilot（0.2.1）支持 GitHub OAuth device 登录与自备 `github_token` 两种认证，同为纯 Go 原生动态库。
+三家保持原有 Provider 身份 `qoder`、`codebuddy`、`copilot`，通过 CPA 的账号选择、模型注册、协议转换和 usage 链路执行。CodeBuddy 已经是原生 Go HTTP Provider；Qoder 从插件 0.3.0 起只支持 PAT 认证和原生 Go HTTP，不再包含 runner、Node、Qoder CLI/SDK 或 `sdk_cli` 兼容路径。中国区默认使用 COSY 签名推理；显式配置的 OpenAI 兼容 `direct_endpoint` 保留原有 Bearer 请求格式。Copilot（0.3.0）支持 GitHub OAuth device 登录与自备 `github_token` 两种认证，同为纯 Go 原生动态库。
 
 ## 配置与兼容
 
@@ -37,13 +37,15 @@ SSE 必须读到 `[DONE]`；finish 后的 usage 仍会被读取。`usage` / `raw
 
 ## Copilot（GitHub Copilot provider）
 
-Copilot 插件（`cpa-provider-copilot`，0.2.1）以 Provider 身份 `copilot` 接入，纯 Go 原生动态库，无 Node、GitHub CLI 或 runner。认证两种模式：`oauth` 走 GitHub OAuth device flow（发起后经插件 Management 路由 `GET /v0/management/plugins/copilot/login-info` 查询 user_code 与状态，`device_code` 不外发到日志或响应）；`github_token` 直接使用用户自备的 GitHub PAT。两种模式的 auth 文件 `type` 均为 `copilot`。
+Copilot 插件（`cpa-provider-copilot`，0.3.0）以 Provider 身份 `copilot` 接入，纯 Go 原生动态库，无 Node、GitHub CLI 或 runner。认证两种模式：`oauth` 走 GitHub OAuth device flow（发起后经插件 Management 路由 `GET /v0/management/plugins/copilot/login-info` 查询 user_code 与状态，`device_code` 不外发到日志或响应）；`github_token` 直接使用用户自备的 GitHub PAT。两种模式的 auth 文件 `type` 均为 `copilot`。
 
-凭据安全：`POST /login/oauth/access_token`（长期 `ghu_` token）、`POST /login/device/code`（device_code）与 `GET /copilot_internal/v2/token`（短时 Copilot JWT）三个凭据交换端点在 Core HTTP 请求日志中做双向 body 脱敏，路径后缀匹配以兼容 GHES；`/copilot_internal/user` 与 chat/inference 端点不脱敏。脱敏范围 = 宿主内置规则 + 各插件注册时通过 `Metadata.SensitiveEndpoints` 自声明的端点（方法 + 大小写不敏感路径后缀）取并集；网络字节不变。
+Core 在请求日志中隐藏以下端点的请求和响应正文。GitHub 登录使用 `POST /login/oauth/access_token` 和 `POST /login/device/code`，短时票据交换使用 `GET /copilot_internal/v2/token`，Fusion 路由票据通过 `POST /auto` 和 `POST /model/fusion` 传递。路径按后缀匹配，适用于 GHES。日志中的 `Copilot-Session-Token` 请求头也会脱敏。
 
 端点覆盖：`github_api_endpoint` 显式覆盖 GitHub API base（token 交换、user、quota）；GHES 用 `enterprise_domain` 同时改写 `github.com`、`api.github.com` 与 Copilot API base。默认面向 github.com 云端。
 
 插件按账号读取模型目录。模型保留原有名称和别名。除 embeddings 外，模型须声明 `supported_endpoints` 才会注册。Core 选定账号后优先使用该模型开放的 `/chat/completions`，仅开放 `/v1/messages` 或 `/responses` 时走对应协议。首次输出前换账号会重新选路。`/v1/embeddings` 继续直达插件，usage 记录实际执行账号，配额由插件查询 `copilot_internal/user`。目录声明的 `policy` 须为 `enabled`，管理员配置的排除前缀继续生效。
+
+从 0.3.0 起，插件同时读取账号的 `/models` 和 `/meta`。账号开通的 Fusion 档位分别发布为 `copilot/fusion-standard`、`copilot/fusion-high`、`copilot/fusion-max`。Standard 经 `/auto` 选模，High 和 Max 经 `/model/fusion` 获取执行计划。多阶段用量合并到本次请求，归属实际执行账号。账号目录声明支持 Decisions 的模型可通过 `POST /v1/decisions` 发起非流式请求。Grok 4.6 和 4.7 在 Responses 路径支持工具转换。
 
 `previous_response_id` 需要原账号、原会话和 Responses 端点。切换账号、协议或丢失续接记录时，请移除该字段并重发完整历史。Copilot 插件从 0.2.0 起使用 schema 11。升级前请备份现用的插件动态库。回退到 `v1-lts-0.2.10` 时，恢复与旧 Core 配套的 Copilot 0.1.4 动态库，继续使用原账号文件。如果一并更新了 Qoder 0.3.1 或 CodeBuddy 0.2.2，也须恢复升级前的对应动态库。这两个插件在新旧包中的版本号相同，新构建的注册 schema 为 11，旧宿主支持到 10。
 

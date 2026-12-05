@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
 func TestCopilotCatalogDoesNotDriveSharedCredentialRefresh(t *testing.T) {
@@ -22,6 +23,20 @@ func TestCopilotCatalogDoesNotDriveSharedCredentialRefresh(t *testing.T) {
 		}
 		if !m.shouldRefresh(a, want) {
 			t.Fatal("token refresh was not scheduled")
+		}
+	}
+}
+
+func TestCopilotDecisionsSelectionRequiresCurrentRouteOwner(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	a := &Auth{ID: t.Name(), Provider: copilot.Provider, Status: StatusActive}
+	t.Cleanup(func() { reg.UnregisterClient(a.ID) })
+	route := &registry.ModelInfo{ID: "judge", SourceModelID: "judge", SupportsDecisions: true, PluginCatalog: true}
+	for _, owns := range []bool{false, true} {
+		route.PluginOwnsExecution = owns
+		reg.RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{route})
+		if got := a.allowsModelProtocol(route.ID, true); got != owns {
+			t.Fatalf("Decisions eligibility=%t with plugin execution=%t and no live SDK credential", got, owns)
 		}
 	}
 }

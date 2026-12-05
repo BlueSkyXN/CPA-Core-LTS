@@ -70,6 +70,7 @@ func testCopilotPluginAccountRoutes(t *testing.T, library string) {
 	const dynamic = "new-account-model"
 	const claude = "claude-opus-5.5"
 	catalogs := map[string]map[string][]string{
+		"plugin-features":   {"gpt-4.1": {"/chat/completions"}, "writer": {"/chat/completions"}, "reviewer": {"/chat/completions"}, "editor": {"/chat/completions"}, "grok-4.6": {"/responses"}, "grok-4.7": {"/responses"}, "ticket-judge": {"/v1/decisions", "/chat/completions"}},
 		"sse-messages":      {shared: {"/v1/messages"}},
 		"sse-responses":     {shared: {"/responses"}},
 		"done-items":        {shared: {"/responses"}},
@@ -90,6 +91,9 @@ func testCopilotPluginAccountRoutes(t *testing.T, library string) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		account := strings.TrimPrefix(strings.TrimPrefix(r.Header.Get("Authorization"), "token "), "Bearer ")
 		w.Header().Set("Content-Type", "application/json")
+		if account == "plugin-features" && serveCopilotPluginFeature(w, r) {
+			return
+		}
 		switch r.URL.Path {
 		case "/copilot_internal/v2/token":
 			_ = json.NewEncoder(w).Encode(map[string]any{"token": account, "refresh_in": 1800, "expires_at": 4102444800})
@@ -240,6 +244,11 @@ data: {"type":"error","error":{"message":"fixture-private-detail"}}
 		api.Responses(ctx)
 		return out
 	}
+	t.Run("Fusion Decisions and Grok over dynamic plugin", func(t *testing.T) {
+		api := client(t, "plugin-features")
+		exerciseCopilotPluginFeatures(t, api, sink)
+	})
+
 	for _, tc := range []struct {
 		account, model, path string
 		stream               bool

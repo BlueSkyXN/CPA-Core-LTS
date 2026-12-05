@@ -60,6 +60,8 @@ type ModelInfo struct {
 	ConfiguredAlias bool `json:"-" yaml:"-"`
 	// PluginCatalog records account-scoped plugin discovery even when a native executor handles inference.
 	PluginCatalog bool `json:"-" yaml:"-"`
+	// PluginOwnsExecution marks routes whose protocol support is decided by the executing plugin.
+	PluginOwnsExecution bool `json:"-" yaml:"-"`
 	// These plugin-advertised capabilities belong to a single credential's route.
 	SupportedEndpoints          []string `json:"-" yaml:"-"`
 	MaxNonStreamingOutputTokens int      `json:"-" yaml:"-"`
@@ -1587,12 +1589,13 @@ func (r *ModelRegistry) ClientModelRoute(clientID string, modelIDs ...string) (m
 
 // ClientModelRouteInfo describes the source, alias and protocol capabilities of a registered route.
 type ClientModelRouteInfo struct {
-	ID                string
-	SourceModelID     string
-	MetadataModelID   string
-	OAuthAlias        string
-	OAuthAliasSource  string
-	SupportsDecisions bool
+	ID                  string
+	SourceModelID       string
+	MetadataModelID     string
+	OAuthAlias          string
+	OAuthAliasSource    string
+	SupportsDecisions   bool
+	PluginOwnsExecution bool
 }
 
 // LookupClientModelRoute returns the first matching route registered by this client.
@@ -1606,12 +1609,13 @@ func (r *ModelRegistry) LookupClientModelRoute(clientID string, modelIDs ...stri
 		return ClientModelRouteInfo{}
 	}
 	return ClientModelRouteInfo{
-		ID:                info.ID,
-		SourceModelID:     info.SourceModelID,
-		MetadataModelID:   info.MetadataModelID,
-		OAuthAlias:        info.OAuthAlias,
-		OAuthAliasSource:  info.OAuthAliasSource,
-		SupportsDecisions: info.SupportsDecisions,
+		ID:                  info.ID,
+		SourceModelID:       info.SourceModelID,
+		MetadataModelID:     info.MetadataModelID,
+		OAuthAlias:          info.OAuthAlias,
+		OAuthAliasSource:    info.OAuthAliasSource,
+		SupportsDecisions:   info.SupportsDecisions,
+		PluginOwnsExecution: info.PluginOwnsExecution,
 	}
 }
 

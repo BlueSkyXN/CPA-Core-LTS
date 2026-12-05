@@ -211,6 +211,9 @@ func (a *Auth) allowsModelProtocol(model string, decisions bool) bool {
 	reg := registry.GetGlobalRegistry()
 	if isCopilotAuth(a) {
 		route := publishedModelRouteForAuth(reg, a, model)
+		if route.PluginOwnsExecution {
+			return route.SupportsDecisions == decisions
+		}
 		return a.ActiveCopilotCatalog(time.Now()).AllowsModelProtocol(route, decisions)
 	}
 	return !decisions || publishedModelRouteForAuth(reg, a, model).SupportsDecisions

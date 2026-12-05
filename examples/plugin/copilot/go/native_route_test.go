@@ -32,6 +32,8 @@ func (u *routedUpstream) handler(w http.ResponseWriter, req *http.Request) {
 	case "/copilot_internal/v2/token":
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"token":"cc-%s","refresh_in":1800,"expires_at":4102444800}`, strings.TrimPrefix(req.Header.Get("Authorization"), "token ghp-"))
+	case "/meta":
+		w.WriteHeader(http.StatusNotFound)
 	case "/models":
 		w.Header().Set("Content-Type", "application/json")
 		switch strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ") {

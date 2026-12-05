@@ -235,7 +235,11 @@ func TestCopilotAutoGlobalSelection(t *testing.T) {
 		writeCopilotAutoInference(w, call)
 	})
 	account := h.addAccount("enabled")
-	out := h.request("/v1/chat/completions", account, "caller", "session", "", []byte(`{"model":"auto","messages":[{"role":"user","content":"hello"}]}`))
+	bare := h.request("/v1/chat/completions", account, "caller", "session", "", []byte(`{"model":"auto","messages":[{"role":"user","content":"hello"}]}`))
+	if bare.Code == http.StatusOK || selections.Load() != 0 {
+		t.Fatal("unconfigured standalone auto routed to Copilot")
+	}
+	out := h.request("/v1/chat/completions", account, "caller", "session", "", []byte(`{"model":"copilot/fusion-standard","messages":[{"role":"user","content":"hello"}]}`))
 	if out.Code != http.StatusOK || selections.Load() != 1 || inferences.Load() != 1 {
 		t.Fatalf("Auto-only account: HTTP %d, selections=%d inferences=%d", out.Code, selections.Load(), inferences.Load())
 	}

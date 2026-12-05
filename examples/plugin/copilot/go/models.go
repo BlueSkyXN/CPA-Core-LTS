@@ -65,6 +65,10 @@ func copilotInferenceEndpoints(model copilotCatalogModel) []string {
 		switch normalized := strings.TrimSpace(endpoint); normalized {
 		case "/chat/completions", "/v1/chat/completions":
 			endpoints = append(endpoints, "/chat/completions")
+		case "/v1/decisions":
+			if model.Capabilities == nil || model.Capabilities.Type == "" || model.Capabilities.Type == "chat" || model.Capabilities.Type == "decisions" {
+				endpoints = append(endpoints, "/v1/decisions")
+			}
 		case "/responses", "/v1/responses":
 			endpoints = append(endpoints, "/responses")
 		case "/v1/messages", "/messages":
@@ -76,6 +80,9 @@ func copilotInferenceEndpoints(model copilotCatalogModel) []string {
 
 func copilotGenerationMethods(model copilotCatalogModel) []string {
 	// 入口由宿主转换；Chat、Messages、Responses 三种推理端点都由宿主路由到插件。
+	if slices.Contains(copilotInferenceEndpoints(model), "/v1/decisions") {
+		return []string{"decisions"}
+	}
 	var chat, embeddings bool
 	if len(copilotInferenceEndpoints(model)) > 0 {
 		chat = true
@@ -157,7 +164,8 @@ func copilotModelInfo(model copilotCatalogModel) pluginapi.ModelInfo {
 		displayName = model.ID
 	}
 	return pluginapi.ModelInfo{
-		ID: model.ID, Object: "model", OwnedBy: pluginIdentifier, Type: "agent",
+		SupportsDecisions: slices.Contains(copilotInferenceEndpoints(model), "/v1/decisions"),
+		ID:                model.ID, Object: "model", OwnedBy: pluginIdentifier, Type: "agent",
 		DisplayName: displayName, Name: model.ID, Version: strings.TrimSpace(model.Version),
 		Description:        strings.TrimSpace(model.Description),
 		SupportedEndpoints: copilotInferenceEndpoints(model), MaxNonStreamingOutputTokens: nonStreamingLimit,

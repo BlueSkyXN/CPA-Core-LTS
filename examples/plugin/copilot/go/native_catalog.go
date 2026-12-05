@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -18,6 +20,7 @@ const (
 
 type nativeCatalogEntry struct {
 	models  []pluginapi.ModelInfo
+	account *copilot.Catalog
 	expires time.Time
 }
 
@@ -112,7 +115,24 @@ func (r *pluginRuntime) fetchNativeCatalog(auth copilotAuth, callbackID string, 
 			}
 			return nativeCatalogEntry{}, copilotUpstreamError(response.StatusCode, response.Body)
 		}
-		return parseNativeCatalog(response.Body, cfg.ExcludedModelPrefixes)
+		entry, parseErr := parseNativeCatalog(response.Body, cfg.ExcludedModelPrefixes)
+		if entry.account == nil {
+			return entry, parseErr
+		}
+		client := &http.Client{Transport: engineTransport{caller: r.caller, callback: callbackID, cfg: cfg}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		meta, metaErr := copilot.FetchAutoMetadata(context.Background(), client, sharedCopilotOrigin, state.Token, auth.GitHubToken)
+		if metaErr == nil {
+			entry.account = entry.account.WithAuto(meta)
+			for _, tier := range copilot.FusionModels {
+				if entry.account.HasTier(tier.Tier) && !modelExcludedByPrefix(tier.Model, cfg.ExcludedModelPrefixes) && !modelExcludedByPrefix(strings.TrimPrefix(tier.Model, copilot.ModelPrefix), cfg.ExcludedModelPrefixes) {
+					entry.models = append(entry.models, pluginapi.ModelInfo{ID: tier.Model, DisplayName: tier.Name, OwnedBy: "copilot", SupportedEndpoints: []string{copilot.Chat, copilot.Responses}, SupportedGenerationMethods: []string{"chat"}})
+				}
+			}
+		}
+		if len(entry.models) > 0 {
+			return entry, nil
+		}
+		return entry, parseErr
 	}
 	return nativeCatalogEntry{}, newPluginCallError("models_schema_invalid", "Copilot catalog contains no valid enabled models", http.StatusBadGateway, true)
 }
@@ -129,13 +149,14 @@ func parseNativeCatalog(raw []byte, excludedPrefixes []string) (nativeCatalogEnt
 	var object struct {
 		Data []json.RawMessage `json:"data"`
 	}
-	if json.Unmarshal(raw, &object) != nil {
+	if json.Unmarshal(raw, &object) != nil || object.Data == nil {
 		return entry, copilotCatalogError()
 	}
 	if len(object.Data) > maxNativeCatalogItems {
 		return entry, copilotCatalogError()
 	}
 	seen := make(map[string]struct{}, len(object.Data))
+	physical := make([]copilot.Model, 0, len(object.Data))
 	for _, rawModel := range object.Data {
 		var model copilotCatalogModel
 		if json.Unmarshal(rawModel, &model) != nil {
@@ -158,9 +179,19 @@ func parseNativeCatalog(raw []byte, excludedPrefixes []string) (nativeCatalogEnt
 		if _, exists := seen[id]; exists {
 			continue
 		}
+		if copilot.ModelTier(copilot.ModelPrefix+strings.TrimPrefix(id, copilot.ModelPrefix)) != "" || strings.TrimPrefix(id, copilot.ModelPrefix) == "auto" {
+			continue
+		}
+		var entryModel copilot.Model
+		if err := json.Unmarshal(rawModel, &entryModel); err != nil {
+			return entry, copilotCatalogError()
+		}
+		entryModel.Endpoints = copilotInferenceEndpoints(model)
+		physical = append(physical, entryModel)
 		seen[id] = struct{}{}
 		entry.models = append(entry.models, copilotModelInfo(model))
 	}
+	entry.account = copilot.NewCatalog(physical, time.Now())
 	if len(entry.models) == 0 {
 		return entry, copilotCatalogError()
 	}

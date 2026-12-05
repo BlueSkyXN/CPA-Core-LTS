@@ -10,11 +10,12 @@ import (
 )
 
 type hostHTTPRequest struct {
-	HostCallbackID string      `json:"host_callback_id,omitempty"`
-	Method         string      `json:"method"`
-	URL            string      `json:"url"`
-	Headers        http.Header `json:"headers,omitempty"`
-	Body           []byte      `json:"body,omitempty"`
+	HostCallbackID   string      `json:"host_callback_id,omitempty"`
+	DisableRedirects bool        `json:"disable_redirects,omitempty"`
+	Method           string      `json:"method"`
+	URL              string      `json:"url"`
+	Headers          http.Header `json:"headers,omitempty"`
+	Body             []byte      `json:"body,omitempty"`
 }
 
 type hostHTTPStreamResponse struct {

@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -39,6 +40,7 @@ func TestCopilotDecisionsHTTP(t *testing.T) {
 	cfg.Payload.Replace = []config.PayloadReplaceRule{{Models: rules, Target: config.PayloadReplaceTarget{Paths: []string{"questions.0.instructions"}}, Replacements: []config.PayloadReplacement{{"x": "xx"}}}}
 	m := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
 	m.SetConfig(cfg)
+	m.RegisterExecutor(executor.NewCopilotExecutor(cfg))
 	m.SetOAuthModelAlias(cfg.OAuthModelAlias)
 	s := &Service{cfg: cfg, coreManager: m}
 	hosts := map[string]string{"A": "api.individual.githubcopilot.com", "B": "api.business.githubcopilot.com", "C": "api.enterprise.githubcopilot.com"}

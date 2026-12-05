@@ -27,15 +27,28 @@ import (
 const copilotRouteKey = "copilot_attempt_route"
 
 type CopilotExecutor struct {
-	cfg   *config.Config
-	turns *helps.CopilotTurnLinks
-	auto  *helps.CopilotAutoRouter
-	now   func() time.Time
+	cfg              *config.Config
+	turns            *helps.CopilotTurnLinks
+	auto             *helps.CopilotAutoRouter
+	now              func() time.Time
+	accountDecisions bool
 }
 
 func NewCopilotExecutor(cfg *config.Config) *CopilotExecutor {
 	turns := helps.NewCopilotTurnLinks()
 	return &CopilotExecutor{cfg: cfg, turns: turns, auto: helps.NewCopilotAutoRouter(turns), now: time.Now}
+}
+
+// NewCopilotPluginExecutor also accepts Decisions models discovered by the account plugin.
+func NewCopilotPluginExecutor() *CopilotExecutor {
+	e := NewCopilotExecutor(&config.Config{})
+	e.accountDecisions = true
+	return e
+}
+
+// OwnsResponse checks a plugin's native Responses continuation before forwarding its opaque ID.
+func (e *CopilotExecutor) OwnsResponse(authID string, opts cliproxyexecutor.Options, id string) bool {
+	return e.turns.OwnsResponse(authID, opts, id)
 }
 
 // WithClock changes the clock used to check Auto inference-token expiry.
@@ -165,7 +178,10 @@ func (e *CopilotExecutor) resolveRoute(auth *cliproxyauth.Auth, req cliproxyexec
 		return copilotAttemptRoute{catalog: catalog, route: route, expiresAt: catalog.ExpiresAt()}
 	}
 	catalog := auth.ActiveCopilotCatalog(now)
-	route, _ := catalog.Route(model)
+	route, ok := catalog.Route(model)
+	if !ok && e.accountDecisions && catalog.AdvertisesDecisions(model) {
+		route, _ = catalog.HomeRoute(model, nil)
+	}
 	return copilotAttemptRoute{catalog: catalog, route: route, expiresAt: catalog.ExpiresAt()}
 }
 
@@ -325,7 +341,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		if len(original) == 0 {
 			original = req.Payload
 		}
-		helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, original, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers, copilot.ModelPrefix+baseModel)
+		helps.ApplyPayloadConfigWithRequestDocSourceModels(e.cfg, baseModel, to.String(), from.String(), "", doc, original, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers, nil, []string{copilot.ModelPrefix + baseModel})
 		if mode := doc.Get("stream"); mode.Exists() && mode.Type != ojson.False {
 			return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Decisions does not support streaming"}
 		}
