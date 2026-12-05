@@ -72,6 +72,8 @@ plugins:
       endpoint: http://127.0.0.1:9/v2/chat/completions
       catalog_endpoint: http://127.0.0.1:9/v3/config
       billing_endpoint: http://127.0.0.1:9/v2/billing/meter/get-user-resource
+    cpa-provider-ollama-cloud:
+      enabled: true
     cpa-provider-copilot:
       enabled: true
       permissions: {{auth-read: true}}
@@ -121,7 +123,7 @@ plugins:
                         for item in response.get("plugins", [])
                     ]})
                     active = {p["id"] for p in response["plugins"] if p.get("registered") and p.get("effective_enabled")}
-                    if {"cpa-provider-codebuddy", "cpa-provider-copilot", "cpa-provider-qoder", "zcode-coding-plan"} <= active:
+                    if {"cpa-provider-codebuddy", "cpa-provider-copilot", "cpa-provider-ollama-cloud", "cpa-provider-qoder", "zcode-coding-plan"} <= active:
                         return
                 except (OSError, urllib.error.URLError, KeyError) as error:
                     last = type(error).__name__ + ":" + str(getattr(error, "code", ""))
@@ -154,12 +156,15 @@ plugins:
             assert bundle["runner"] is None and bundle["node_major"] is None
             qoder_version = tuple(int(part) for part in bundle["plugins"]["qoder"].split(".")[:2])
             assert qoder_version >= (0, 3), "qoder plugin must be native PAT-only 0.3.0+"
-            assert set(bundle["plugins"]) == {"codebuddy", "copilot", "qoder", "zcode-coding-plan"}
+            assert set(bundle["plugins"]) == {"codebuddy", "copilot", "ollama-cloud", "qoder", "zcode-coding-plan"}
             assert bundle["transport"] == "mixed"
             assert bundle["plugin_transports"]["zcode-coding-plan"] == "direct_anthropic"
             providers = {p["id"]: p for p in request(base, "/plugins")["plugins"]}
             qoder_meta = providers["cpa-provider-qoder"].get("metadata") or {}
             assert str(qoder_meta.get("version", "")) == bundle["plugins"]["qoder"], "qoder metadata version must match bundle"
+            ollama = providers["cpa-provider-ollama-cloud"]
+            assert ollama["metadata"]["version"] == bundle["plugins"]["ollama-cloud"]
+            assert ollama["supports_auth"] and ollama["supports_quota"] and not ollama["supports_oauth"]
             coding_plan = providers["zcode-coding-plan"]
             assert coding_plan["metadata"]["version"] == bundle["plugins"]["zcode-coding-plan"]
             assert coding_plan["supports_auth"] and coding_plan["supports_readiness"]
@@ -206,7 +211,7 @@ plugins:
             base = start()
             wait_plugins(base)
             check_files(base)
-            print("PASS: four native plugins, inline single-file Coding Plan account, readiness and recreation persistence (egress blocked, no inference)")
+            print("PASS: five native plugins, inline single-file Coding Plan account, readiness and recreation persistence (egress blocked, no inference)")
         except Exception:
             for command in (["docker", "inspect", "--format", "{{json .State}}", name], ["docker", "logs", "--tail", "50", name]):
                 result = subprocess.run(command, capture_output=True, text=True)

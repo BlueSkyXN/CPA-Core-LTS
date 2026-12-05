@@ -33,6 +33,8 @@ plugins:
       # host_logging_disabled: true
       # 默认模型为 glm-5.3、glm-5.3-flash 和 glm-5.4。使用 models 替换目录，使用 model_limits 覆盖指定模型的限制。
       # 设置 upstream: zai 可切换到国际区端点。
+    cpa-provider-ollama-cloud:
+      enabled: true
     cpa-provider-qoder:
       enabled: true
       permissions:
