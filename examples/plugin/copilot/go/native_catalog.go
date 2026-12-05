@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strconv"
@@ -58,7 +59,8 @@ func (r *pluginRuntime) nativeCatalog(auth copilotAuth, callbackID string, cfg p
 	r.mu.Lock()
 	epoch := cfg.generation
 	key := sessionDigest([]string{copilotTokenCacheKey(auth, cfg.GitHubAPIEndpoint), cfg.CopilotAPIEndpoint, strconv.FormatUint(epoch, 10)})
-	if cached, ok := r.nativeCatalogs[key]; ok && time.Now().Before(cached.expires) {
+	cached := r.nativeCatalogs[key]
+	if time.Now().Before(cached.expires) && cached.account.Active(time.Now()) == cached.account {
 		r.mu.Unlock()
 		return cloneCatalog(cached), nil
 	}
@@ -70,7 +72,7 @@ func (r *pluginRuntime) nativeCatalog(auth copilotAuth, callbackID string, cfg p
 	flight := &catalogFlight{done: make(chan struct{})}
 	r.catalogFlights[key] = flight
 	r.mu.Unlock()
-	entry, err := r.fetchNativeCatalog(auth, callbackID, cfg)
+	entry, err := r.fetchNativeCatalog(auth, callbackID, cfg, cached.account.Active(time.Now()))
 	r.mu.Lock()
 	if err == nil && epoch == r.generation {
 		entry.expires = time.Now().Add(cfg.ModelCacheTTL)
@@ -88,7 +90,7 @@ func cloneCatalog(entry nativeCatalogEntry) nativeCatalogEntry {
 	return entry
 }
 
-func (r *pluginRuntime) fetchNativeCatalog(auth copilotAuth, callbackID string, cfg pluginConfig) (nativeCatalogEntry, error) {
+func (r *pluginRuntime) fetchNativeCatalog(auth copilotAuth, callbackID string, cfg pluginConfig, previous *copilot.Catalog) (nativeCatalogEntry, error) {
 	if callbackID == "" || r.caller == nil {
 		return nativeCatalogEntry{}, newPluginCallError("catalog_unavailable", "Copilot catalog requires a host callback context", http.StatusServiceUnavailable, true)
 	}
@@ -121,12 +123,17 @@ func (r *pluginRuntime) fetchNativeCatalog(auth copilotAuth, callbackID string, 
 		}
 		client := &http.Client{Transport: engineTransport{caller: r.caller, callback: callbackID, cfg: cfg}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		meta, metaErr := copilot.FetchAutoMetadata(context.Background(), client, sharedCopilotOrigin, state.Token, auth.GitHubToken)
-		if metaErr == nil {
+		var status copilot.HTTPError
+		switch {
+		case metaErr == nil:
 			entry.account = entry.account.WithAuto(meta)
-			for _, tier := range copilot.FusionModels {
-				if entry.account.HasTier(tier.Tier) && !modelExcludedByPrefix(tier.Model, cfg.ExcludedModelPrefixes) && !modelExcludedByPrefix(strings.TrimPrefix(tier.Model, copilot.ModelPrefix), cfg.ExcludedModelPrefixes) {
-					entry.models = append(entry.models, pluginapi.ModelInfo{ID: tier.Model, DisplayName: tier.Name, OwnedBy: "copilot", SupportedEndpoints: []string{copilot.Chat, copilot.Responses}, SupportedGenerationMethods: []string{"chat"}})
-				}
+		case errors.As(metaErr, &status) && (status.Code == 401 || status.Code == 403 || status.Code == 404):
+		default:
+			entry.account = entry.account.WithPreviousAuto(previous)
+		}
+		for _, tier := range copilot.FusionModels {
+			if entry.account.HasTier(tier.Tier) && !modelExcludedByPrefix(tier.Model, cfg.ExcludedModelPrefixes) && !modelExcludedByPrefix(strings.TrimPrefix(tier.Model, copilot.ModelPrefix), cfg.ExcludedModelPrefixes) {
+				entry.models = append(entry.models, pluginapi.ModelInfo{ID: tier.Model, DisplayName: tier.Name, OwnedBy: "copilot", SupportedEndpoints: []string{copilot.Chat, copilot.Responses}, SupportedGenerationMethods: []string{"chat"}})
 			}
 		}
 		if len(entry.models) > 0 {

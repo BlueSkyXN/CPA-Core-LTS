@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"io"
 	"maps"
 	"net/http"
@@ -27,11 +28,13 @@ import (
 const copilotRouteKey = "copilot_attempt_route"
 
 type CopilotExecutor struct {
-	cfg              *config.Config
-	turns            *helps.CopilotTurnLinks
-	auto             *helps.CopilotAutoRouter
-	now              func() time.Time
-	accountDecisions bool
+	cfg             *config.Config
+	turns           *helps.CopilotTurnLinks
+	auto            *helps.CopilotAutoRouter
+	now             func() time.Time
+	pluginDirectory bool
+	phasePolicy     CopilotPhasePolicy
+	pluginSession   *string
 }
 
 func NewCopilotExecutor(cfg *config.Config) *CopilotExecutor {
@@ -39,16 +42,28 @@ func NewCopilotExecutor(cfg *config.Config) *CopilotExecutor {
 	return &CopilotExecutor{cfg: cfg, turns: turns, auto: helps.NewCopilotAutoRouter(turns), now: time.Now}
 }
 
-// NewCopilotPluginExecutor also accepts Decisions models discovered by the account plugin.
+// NewCopilotPluginExecutor resolves models from the selected plugin account directory.
 func NewCopilotPluginExecutor() *CopilotExecutor {
 	e := NewCopilotExecutor(&config.Config{})
-	e.accountDecisions = true
+	e.pluginDirectory = true
 	return e
 }
 
 // OwnsResponse checks a plugin's native Responses continuation before forwarding its opaque ID.
 func (e *CopilotExecutor) OwnsResponse(authID string, opts cliproxyexecutor.Options, id string) bool {
 	return e.turns.OwnsResponse(authID, opts, id)
+}
+
+// WithPluginRequest binds one call to its host policy and caller namespace while retaining replay state.
+func (e CopilotExecutor) WithPluginRequest(policy CopilotPhasePolicy, session string) *CopilotExecutor {
+	e.phasePolicy = policy
+	e.pluginSession = &session
+	return &e
+}
+
+// PluginContinuationOwner resolves opaque references against previous deliveries.
+func (e *CopilotExecutor) PluginContinuationOwner(caller, session string, refs *pluginapi.CopilotContinuationRequest) string {
+	return e.auto.ReferencedOwner(caller, session, refs)
 }
 
 // WithClock changes the clock used to check Auto inference-token expiry.
@@ -111,12 +126,15 @@ func (e *CopilotExecutor) planRoute(ctx context.Context, auth *cliproxyauth.Auth
 		ctx = context.Background()
 	}
 	sessionID := cliproxyauth.ExplicitRequestSessionID(opts.Headers, req.Payload, opts.Metadata)
+	if e.pluginSession != nil {
+		sessionID = *e.pluginSession
+	}
 	preview, _ := opts.Metadata[copilotRouteKey].(copilotAttemptRoute)
 	var resolved copilotAttemptRoute
 	err := e.auto.Plan(ctx, auth.ID, credential, sessionID, catalog, req, opts, countOnly, preview.auto, prepare != nil, e.now, func(input copilot.AutoRequest, lookup *copilot.PlanLookup) (copilot.AutoSelection, error) {
 		client := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-		finalize := func(doc *ojson.Doc) {
-			helps.ApplyPayloadConfigWithRequestDoc(e.cfg, thinking.ParseSuffix(req.Model).ModelName, copilot.Provider, opts.SourceFormat.String(), "", doc, nil, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
+		finalize := func(doc *ojson.Doc) error {
+			return e.applyPhase(thinking.ParseSuffix(req.Model).ModelName, copilot.Provider, doc, nil, helps.PayloadRequestedModel(opts, req.Model), opts, nil)
 		}
 		var selection copilot.AutoSelection
 		var errSelect error
@@ -179,7 +197,7 @@ func (e *CopilotExecutor) resolveRoute(auth *cliproxyauth.Auth, req cliproxyexec
 	}
 	catalog := auth.ActiveCopilotCatalog(now)
 	route, ok := catalog.Route(model)
-	if !ok && e.accountDecisions && catalog.AdvertisesDecisions(model) {
+	if !ok && e.pluginDirectory && catalog.AllowsPublicModel(model) {
 		route, _ = catalog.HomeRoute(model, nil)
 	}
 	return copilotAttemptRoute{catalog: catalog, route: route, expiresAt: catalog.ExpiresAt()}
@@ -341,7 +359,9 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		if len(original) == 0 {
 			original = req.Payload
 		}
-		helps.ApplyPayloadConfigWithRequestDocSourceModels(e.cfg, baseModel, to.String(), from.String(), "", doc, original, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers, nil, []string{copilot.ModelPrefix + baseModel})
+		if err := e.applyPhase(baseModel, to.String(), doc, original, helps.PayloadRequestedModel(opts, req.Model), opts, []string{copilot.ModelPrefix + baseModel}); err != nil {
+			return copilotPreparedRequest{}, err
+		}
 		if mode := doc.Get("stream"); mode.Exists() && mode.Type != ojson.False {
 			return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Decisions does not support streaming"}
 		}
@@ -437,7 +457,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	}
 	draft := step.Role == "draft"
 	canReplay := draft || to == sdktranslator.FormatOpenAI && from != to || to == sdktranslator.FormatOpenAIResponse && from == sdktranslator.FormatOpenAI
-	modelMayChange := (canReplay || route.GrokResponses) && helps.CopilotPayloadMayWrite(e.cfg, baseModel, requestedModel, from.String(), to.String(), opts.Headers, sourceModelIDs, "model")
+	modelMayChange := (canReplay || route.GrokResponses) && e.phaseMayWrite(baseModel, requestedModel, to.String(), opts, sourceModelIDs, "model")
 	canReplay = canReplay && !modelMayChange
 	var restored bool
 	var grok *helps.CopilotGrokResponses
@@ -465,7 +485,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		}
 		if canReplay && from != sdktranslator.FormatClaude {
 			_, restored = e.turns.RestoreResponsesReplay(doc, replayAuth, replayOpts, ojson.Result{})
-		} else if from == sdktranslator.FormatClaude && !helps.CopilotPayloadMayWrite(e.cfg, baseModel, requestedModel, from.String(), to.String(), opts.Headers, sourceModelIDs, "model", "input", "instructions", "conversation", "previous_response_id") {
+		} else if from == sdktranslator.FormatClaude && !e.phaseMayWrite(baseModel, requestedModel, to.String(), opts, sourceModelIDs, "model", "input", "instructions", "conversation", "previous_response_id") {
 			// No later payload rule can retarget this history. Bind the capture
 			// to both the client transcript and the restored upstream input.
 			responsesCapture, restored = e.turns.RestoreResponsesReplay(doc, replayAuth, replayOpts, source)
@@ -476,7 +496,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 	}
 	var messagesCapture *helps.CopilotMessagesCapture
 	if to == sdktranslator.FormatClaude {
-		if (from == sdktranslator.FormatOpenAI || draft) && !helps.CopilotPayloadMayWrite(e.cfg, baseModel, requestedModel, from.String(), to.String(), opts.Headers, sourceModelIDs, "model", "messages", "system") {
+		if (from == sdktranslator.FormatOpenAI || draft) && !e.phaseMayWrite(baseModel, requestedModel, to.String(), opts, sourceModelIDs, "model", "messages", "system") {
 			// Derive the prefix before rolling cache breakpoints. No matching payload rule can rewrite this history.
 			var chat ojson.Result
 			if from == sdktranslator.FormatOpenAI {
@@ -514,7 +534,9 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		_ = doc.Delete("top_p")
 		_ = doc.Delete("top_k")
 	}
-	helps.ApplyPayloadConfigWithRequestDocSourceModels(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, nil, sourceModelIDs)
+	if err := e.applyPhase(baseModel, to.String(), doc, originalTo, requestedModel, opts, sourceModelIDs); err != nil {
+		return copilotPreparedRequest{}, err
+	}
 	if grok != nil && grok.MissingRequiredTool(doc) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Grok tool_choice requires a tool that is unavailable on this route"}
 	}

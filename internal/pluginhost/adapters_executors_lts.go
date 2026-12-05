@@ -474,6 +474,11 @@ func (a *executorAdapter) AdmitExecution(ctx context.Context, auth *coreauth.Aut
 		ctx = context.Background()
 	}
 	pluginReq := buildExecutorRequest(a.host, a.provider, auth, req, opts)
+	if a.copilotHome(ctx, auth) {
+		pluginReq.Copilot = a.copilotDispatch(auth, req)
+		pluginReq.StorageJSON = nil
+		pluginReq.AuthMetadata = map[string]any{"access_token": auth.Metadata["access_token"]}
+	}
 	if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
 		return ctx, errReady
 	}
@@ -521,6 +526,7 @@ func (a *executorAdapter) ensureReady(ctx context.Context, req pluginapi.Executo
 	defer cancel()
 	probeReq := pluginapi.ReadinessRequest{
 		Purpose:           pluginapi.ReadinessPurposeAdmission,
+		Copilot:           req.Copilot,
 		Provider:          a.provider,
 		Model:             req.Model,
 		AuthID:            req.AuthID,

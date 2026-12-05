@@ -52,6 +52,9 @@ func (c *Catalog) SnapshotForDispatch(authID, base, model string, now time.Time)
 				snapshot.Fusion.Tiers = append(snapshot.Fusion.Tiers, fusion.Tier)
 			}
 		}
+		if aliases := c.FusionAliases(tier); len(aliases) > 0 {
+			snapshot.Fusion.Aliases = map[string][]string{tier: aliases}
+		}
 		snapshot.Models = make([]Model, 0, len(c.order))
 		for _, id := range c.order {
 			snapshot.Models = append(snapshot.Models, c.models[id].clone())

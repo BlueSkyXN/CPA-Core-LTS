@@ -249,8 +249,22 @@ func (r *pluginRuntime) dispatch(method string, raw []byte) ([]byte, error) {
 			return nil, errStream
 		}
 		return okEnvelope(resp)
+	case pluginabi.MethodCopilotContinuation:
+		var req pluginapi.CopilotContinuationRequest
+		if err := decodeRequest(raw, &req); err != nil {
+			return nil, err
+		}
+		return okEnvelope(r.continuationOwner(req))
 	case pluginabi.MethodExecutorCountTokens:
-		return nil, newPluginCallError("unsupported_operation", "Copilot does not expose an independent exact token counter", http.StatusNotImplemented, false)
+		var req rpcExecutorRequest
+		if err := decodeRequest(raw, &req); err != nil {
+			return nil, err
+		}
+		resp, err := r.countTokens(req)
+		if err != nil {
+			return nil, err
+		}
+		return okEnvelope(resp)
 	case pluginabi.MethodExecutorHTTPRequest:
 		return nil, newPluginCallError("unsupported_operation", "Copilot plugin does not expose arbitrary HTTP forwarding", http.StatusNotImplemented, false)
 	case pluginabi.MethodExecutorCancel:
@@ -316,6 +330,7 @@ func pluginRegistration() registration {
 		Capabilities: registrationCapabilities{
 			ModelProvider: true, AuthProvider: true, Executor: true,
 			ExecutionCanceller: true, ProviderReadiness: true, ExecutionSessionCloser: true,
+			CopilotExecutionV1: true, ExecutorAuthProviders: []string{pluginIdentifier},
 			ExecutorModelScope:   pluginapi.ExecutorModelScopeOAuth,
 			ExecutorInputFormats: []string{"chat-completions", "embeddings"}, ExecutorOutputFormats: []string{"chat-completions", "embeddings"},
 			// 仅在宿主给出路由计划时接受以下协议；不参与格式协商，旧宿主仍只发 Chat。

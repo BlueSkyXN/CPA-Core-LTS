@@ -305,6 +305,7 @@ func newExecutorAdapterRegistration(h *Host, record capabilityRecord, provider s
 			canceller:         record.plugin.Capabilities.ExecutionCanceller,
 			sessionCloser:     record.plugin.Capabilities.ExecutionSessionCloser,
 			readiness:         record.plugin.Capabilities.ProviderReadiness,
+			copilotV1:         record.plugin.Capabilities.CopilotExecutionV1,
 			inputFormats:      normalizeExecutorFormats(record.plugin.Capabilities.ExecutorInputFormats),
 			outputFormats:     normalizeExecutorFormats(record.plugin.Capabilities.ExecutorOutputFormats),
 			routeProtocols:    normalizeExecutorFormats(record.plugin.Capabilities.ExecutorRouteProtocols),
@@ -591,6 +592,7 @@ type executorAdapter struct {
 	path             string
 	version          string
 	provider         string
+	copilotV1        pluginapi.CopilotContinuationResolver
 	homeAuthProvider string
 	homePlugin       *loadedPlugin
 	executor         pluginapi.ProviderExecutor
@@ -625,6 +627,8 @@ func (a *executorAdapter) UsageExecutorType() string {
 }
 
 type preparedExecutorCall struct {
+	copilotEngine               bool
+	copilotCount                bool
 	req                         coreexecutor.Request
 	opts                        coreexecutor.Options
 	inputRequested              sdktranslator.Format
@@ -674,6 +678,16 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 	}
 
 	grant, local := homeplugins.ExecutorGrant(ctx)
+	if !local && a.useCopilotEngine(ctx, auth, req.Model, outputFormat, countTokens) {
+		// The shared engine must see client evidence before translation and apply each phase's rules once.
+		if countTokens {
+			outputFormat = requestedFormat
+		}
+		req.Format = outputFormat
+		opts.SourceFormat = inputRequested
+		opts.ResponseFormat = outputFormat
+		return preparedExecutorCall{req: req, opts: opts, inputRequested: inputRequested, requestedFormat: requestedFormat, inputFormat: inputRequested, outputFormat: outputFormat, copilotEngine: true, copilotCount: countTokens}, nil
+	}
 	baseModel := strings.TrimSpace(req.Model)
 	if local {
 		baseModel = grant.Model
@@ -1128,6 +1142,7 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		return coreexecutor.Response{}, nil, errPrepare
 	}
 	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	ctx = a.bindCopilotExecution(ctx, auth, prepared, &pluginReq)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
 			return coreexecutor.Response{}, nil, errReady
@@ -1232,6 +1247,7 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		return nil, nil, errPrepare
 	}
 	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	ctx = a.bindCopilotExecution(ctx, auth, prepared, &pluginReq)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
 			return nil, nil, errReady
@@ -1423,6 +1439,7 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 		return coreexecutor.Response{}, errPrepare
 	}
 	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	ctx = a.bindCopilotExecution(ctx, auth, prepared, &pluginReq)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
 			return coreexecutor.Response{}, errReady

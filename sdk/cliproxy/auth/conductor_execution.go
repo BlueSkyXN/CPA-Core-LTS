@@ -455,14 +455,23 @@ func (m *Manager) withContinuationAuth(ctx context.Context, providers []string, 
 		router, ok := exec.(interface {
 			ContinuationAuth(cliproxyexecutor.Request, cliproxyexecutor.Options) string
 		})
-		if !ok {
+		contextual, hasContext := exec.(interface {
+			ContinuationAuthContext(context.Context, cliproxyexecutor.Request, cliproxyexecutor.Options) string
+		})
+		if !ok && !hasContext {
 			continue
 		}
 		lookupOpts := opts
 		if homeMode && provider == copilot.Provider {
 			setHomeCopilotCallerScope(ctx, &lookupOpts)
 		}
-		if owner := router.ContinuationAuth(req, lookupOpts); owner != "" {
+		var owner string
+		if hasContext {
+			owner = contextual.ContinuationAuthContext(ctx, req, lookupOpts)
+		} else {
+			owner = router.ContinuationAuth(req, lookupOpts)
+		}
+		if owner != "" {
 			opts.Metadata = cloneRequestMetadata(opts.Metadata)
 			opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = owner
 			return opts

@@ -120,5 +120,6 @@ LTS 起点为 `v1-lts-0.2.12`（`5d2f9769c99551a92e8665675aae982e427a1c93`）。
 
 - Core 构建、全仓 Go 测试、禁用测试结果缓存的全仓执行、结构化 registry 对照原 LTS 基线、contract guard、Usage/Management 及 Responses 完整包验证。
 - Copilot 子模块执行普通测试、race 与 vet。当前宿主加载当前动态库，以及用历史发布源码构建的 0.1.4 和 0.2.1 动态库。新能力使用回环 HTTP fixture，覆盖三个 Fusion 档位、Decisions、自定义工具、流式用量、拒绝续接及凭据刷新。
-- 对插件宿主、auth conductor 和 Flow engine 执行 race 测试。配套 Panel `v1-lts-0.2.10` 执行 `validate:lts`，浏览器连接以隔离配置启动的真实 Core，检查 Flow 保存与回读、插件页及 usage 的账号归属。
+- 对插件宿主、auth conductor 和 Flow engine 执行 race 测试。已发布的 Panel `v1-lts-0.2.10` 和本次配套 Panel 分别执行 `validate:lts`，浏览器连接以隔离配置启动的真实 Core，检查 Flow 保存与回读、插件页及 usage 的账号归属。
+- 本次配套 Panel 增加会话绑定清理、Claude 缓存时长，以及 Gemini / Interactions 分组和凭据的 Vertex 签名设置。动态插件测试通过真实宿主和回环上游覆盖账号与别名续接、阶段规则、停止换号及部分用量、冷计数、Home 短时票据和过期目录。目录测试覆盖临时失败、明确撤权和过期。
 - GitHub Copilot 真实账号推理、跨节点 Home、HF Space 与生产环境未做运行态验收。

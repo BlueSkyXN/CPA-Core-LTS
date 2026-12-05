@@ -3,6 +3,7 @@ package helps
 import (
 	"bytes"
 	"context"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"maps"
 	"net/http"
 	"slices"
@@ -563,12 +564,22 @@ func (r *CopilotAutoRouter) ObserveDelivery(p *CopilotAutoPlan, turn CopilotTurn
 }
 
 func (r *CopilotAutoRouter) ContinuationOwner(model, sessionID string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	refs := CopilotContinuationRefs(req, opts)
+	if refs == nil {
+		return ""
+	}
+	refs.Model = model
+	return r.ReferencedOwner(metadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey), sessionID, refs)
+}
+
+// CopilotContinuationRefs projects turn evidence without disclosing messages or request headers.
+func CopilotContinuationRefs(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) *pluginapi.CopilotContinuationRequest {
 	payload := req.Payload
 	if opts.SourceFormat == translator.FormatGemini {
 		var err error
 		payload, err = normalizeCopilotGeminiCallIDs(payload)
 		if err != nil {
-			return ""
+			return nil
 		}
 	}
 	input := ParseCopilotTurnInput(payload, opts.SourceFormat, copilotAutoSelection)
@@ -581,9 +592,18 @@ func (r *CopilotAutoRouter) ContinuationOwner(model, sessionID string, req clipr
 		}
 	}
 	if input.Initiator != "agent" && input.previous == "" && len(references) == 0 {
+		return nil
+	}
+	return &pluginapi.CopilotContinuationRequest{History: input.history.String(), ToolIDs: input.toolResultIDs, PreviousResponse: input.previous, ItemIDs: references}
+
+}
+
+func (r *CopilotAutoRouter) ReferencedOwner(caller, sessionID string, refs *pluginapi.CopilotContinuationRequest) string {
+	history, err := uuid.Parse(refs.History)
+	if err != nil {
 		return ""
 	}
-	caller := metadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
+	model := refs.Model
 	model = strings.ToLower(strings.TrimSpace(model))
 	base := thinking.ParseSuffix(model).ModelName
 	keys := []string{copilot.ModelTier(base)}
@@ -597,13 +617,13 @@ func (r *CopilotAutoRouter) ContinuationOwner(model, sessionID string, req clipr
 	for _, key := range keys {
 		scope := copilotOwnerScope(caller, sessionID, key)
 		owner := ""
-		if p := r.parentPlan(scope, input.history, input.toolResultIDs, input.previous); p != nil {
+		if p := r.parentPlan(scope, history, refs.ToolIDs, refs.PreviousResponse); p != nil {
 			owner = p.owner
 		}
 		// Resolve only opaque ownership here. History expansion remains private
 		// to the selected credential and validates every reference again.
 		valid := true
-		for _, id := range references {
+		for _, id := range refs.ItemIDs {
 			link, ok := r.turns.links.Get(uuid.NewSHA1(scope, []byte("item:"+id)))
 			if id == "" || !ok || link.ambiguous.Load() {
 				valid = false

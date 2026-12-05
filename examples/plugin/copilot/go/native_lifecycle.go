@@ -36,10 +36,18 @@ type nativeExecution struct {
 }
 
 func (r *pluginRuntime) registerNative(req rpcExecutorRequest, auth copilotAuth) (*nativeExecution, error) {
+	_, engine := engineModel(req)
+	return r.registerExecution(req, auth, engine)
+}
+
+func (r *pluginRuntime) registerExecution(req rpcExecutorRequest, auth copilotAuth, engine bool) (*nativeExecution, error) {
 	if strings.TrimSpace(req.RequestID) == "" || strings.TrimSpace(req.HostCallbackID) == "" || r.caller == nil {
 		return nil, newPluginCallError("invalid_request", "Copilot execution requires request_id and a host callback context", http.StatusBadRequest, false)
 	}
 	key := executionSessionKey(req.ExecutorRequest, auth)
+	if engine && req.Copilot != nil && (req.CallerScope != "" || req.Copilot.SessionID != "") {
+		key = sessionDigest([]string{req.AuthID, req.AuthIndex, req.CallerScope, req.WorkspaceIdentity, req.Copilot.SessionID, auth.tokenSource()})
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.accepting {
@@ -52,7 +60,7 @@ func (r *pluginRuntime) registerNative(req rpcExecutorRequest, auth copilotAuth)
 		key: key, authID: req.AuthID, authIndex: req.AuthIndex, callerScope: req.CallerScope,
 		workspaceIdentity: req.WorkspaceIdentity, executionSessionID: effectiveExecutionSessionID(req.ExecutorRequest),
 	}}
-	if _, useEngine := engineModel(req); useEngine {
+	if engine {
 		if r.engine == nil {
 			r.engine = runtimeexecutor.NewCopilotPluginExecutor()
 		}
@@ -182,7 +190,13 @@ func (r *pluginRuntime) nativeReadiness(req pluginapi.ReadinessRequest, cfg plug
 	}
 	authState := pluginapi.ReadinessStateUnknown
 	authMessage := "selected credential was not supplied"
-	if len(req.StorageJSON) > 0 {
+	if req.Copilot != nil && req.Copilot.Home {
+		if _, _, err := homeCatalog(req.Copilot, req.AuthID, req.Model, req.AuthMetadata); err != nil {
+			authState, authMessage = pluginapi.ReadinessStateNotReady, "Home Copilot grant is unavailable"
+		} else {
+			authState, authMessage = pluginapi.ReadinessStateReady, "Home Copilot grant is available"
+		}
+	} else if len(req.StorageJSON) > 0 {
 		if _, err := parseStoredAuth(req.StorageJSON); err != nil {
 			authState, authMessage = pluginapi.ReadinessStateNotReady, "selected Copilot credential is invalid"
 		} else {

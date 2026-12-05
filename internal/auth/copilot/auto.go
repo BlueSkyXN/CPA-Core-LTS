@@ -209,7 +209,7 @@ func (e AutoSelectionError) Error() string       { return "copilot: Fusion routi
 func (e AutoSelectionError) StatusCode() int     { return e.Status }
 func (e AutoSelectionError) IsRequestStop() bool { return true }
 
-func SelectAuto(ctx context.Context, client *http.Client, base, token string, catalog *Catalog, input AutoRequest, now func() time.Time, finalize func(*ojson.Doc), lookup *PlanLookup) (AutoSelection, error) {
+func SelectAuto(ctx context.Context, client *http.Client, base, token string, catalog *Catalog, input AutoRequest, now func() time.Time, finalize func(*ojson.Doc) error, lookup *PlanLookup) (AutoSelection, error) {
 	if token == "" || !TrustedAPI(base) {
 		return AutoSelection{}, AutoSelectionError{http.StatusUnauthorized, "requires a usable Copilot credential"}
 	}
@@ -218,7 +218,9 @@ func SelectAuto(ctx context.Context, client *http.Client, base, token string, ca
 		return AutoSelection{}, AutoSelectionError{http.StatusBadRequest, "could not encode request"}
 	}
 	doc := ojson.NewDoc(payload)
-	finalize(doc)
+	if err := finalize(doc); err != nil {
+		return AutoSelection{}, err
+	}
 	if doc.Get("tier").String() != Balance || doc.Get("fusion").Type != ojson.True {
 		return AutoSelection{}, AutoSelectionError{http.StatusBadRequest, "payload rules cannot change the Fusion tier"}
 	}

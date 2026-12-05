@@ -11,7 +11,7 @@ import (
 const (
 	pluginIdentifier     = "copilot"
 	pluginName           = "cpa-provider-copilot"
-	pluginVersion        = "0.3.0"
+	pluginVersion        = "0.3.1"
 	maxSSEFrameBytes     = 1024 * 1024
 	maxExecutorBodyBytes = 4 * 1024 * 1024
 )
@@ -103,6 +103,8 @@ type registrationCapabilities struct {
 	ExecutorModelScope     pluginapi.ExecutorModelScope `json:"executor_model_scope"`
 	ExecutorInputFormats   []string                     `json:"executor_input_formats"`
 	ExecutorOutputFormats  []string                     `json:"executor_output_formats"`
+	CopilotExecutionV1     bool                         `json:"copilot_execution_v1,omitempty"`
+	ExecutorAuthProviders  []string                     `json:"executor_auth_providers,omitempty"`
 	ExecutorRouteProtocols []string                     `json:"executor_route_protocols,omitempty"`
 	ManagementAPI          bool                         `json:"management_api"`
 	QuotaProvider          bool                         `json:"quota_provider"`

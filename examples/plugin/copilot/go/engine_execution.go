@@ -12,12 +12,14 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	x "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -59,7 +61,7 @@ func engineModel(req rpcExecutorRequest) (string, bool) {
 		return copilot.ModelPrefix + model, true
 	}
 	wire := normalizePluginFormat(req.Format)
-	return model, wire == translator.FormatOpenAIDecisions || wire == translator.FormatOpenAIResponse && (model == "grok-4.6" || model == "grok-4.7")
+	return model, req.Copilot != nil || wire == translator.FormatOpenAIDecisions || wire == translator.FormatOpenAIResponse && (model == "grok-4.6" || model == "grok-4.7")
 }
 
 type copilotEngineCall struct {
@@ -74,11 +76,24 @@ type copilotEngineCall struct {
 }
 
 func (r *pluginRuntime) prepareEngine(req rpcExecutorRequest, model string) (*copilotEngineCall, error) {
-	stored, err := parseStoredAuth(req.StorageJSON)
+	var stored copilotAuth
+	var err error
+	var account *copilot.Catalog
+	var token string
+	home := req.Copilot != nil && req.Copilot.Home
+	if home {
+		account, token, err = homeCatalog(req.Copilot, req.AuthID, model, req.AuthMetadata)
+		if err != nil {
+			return nil, err
+		}
+		stored = copilotAuth{GitHubToken: sessionDigest([]string{req.Copilot.BaseURL, token})}
+	} else {
+		stored, err = parseStoredAuth(req.StorageJSON)
+	}
 	if err != nil {
 		return nil, newPluginCallError("invalid_auth", "Copilot credential is invalid", 401, false)
 	}
-	exec, err := r.registerNative(req, stored)
+	exec, err := r.registerExecution(req, stored, true)
 	if err != nil {
 		return nil, err
 	}
@@ -97,54 +112,62 @@ func (r *pluginRuntime) prepareEngine(req rpcExecutorRequest, model string) (*co
 		}
 	}()
 	cfg := exec.config
-	catalog, err := r.nativeCatalog(stored, req.HostCallbackID, cfg)
-	if err != nil {
-		return nil, err
-	}
 	wire := normalizePluginFormat(req.Format)
 	fusion := copilot.ModelTier(model) != ""
-	if fusion {
-		if !catalog.account.HasTier(copilot.ModelTier(model)) || !catalogAllowsEndpoint(catalog, model, copilot.Chat) {
-			return nil, newPluginCallError("unsupported_model", "Fusion tier is unavailable on the selected account", 404, false)
-		}
+	transport := engineTransport{caller: r.caller, callback: req.HostCallbackID, cfg: cfg, exec: exec}
+	if home {
+		transport.cfg.CopilotAPIEndpoint = req.Copilot.BaseURL
 	} else {
-		expected := copilot.Responses
-		if wire == translator.FormatOpenAIDecisions {
-			expected = copilot.Decisions
+		catalog, err := r.nativeCatalog(stored, req.HostCallbackID, cfg)
+		if err != nil {
+			return nil, err
 		}
-		if !catalogAllowsEndpoint(catalog, model, expected) {
-			return nil, newPluginCallError("unsupported_model", "Copilot model is unavailable for the requested protocol", 404, false)
+		account = catalog.account.Active(time.Now())
+		allowed := account.AllowsPublicModel(model)
+		if fusion {
+			allowed = account.HasTier(copilot.ModelTier(model)) && catalogAllowsEndpoint(catalog, model, copilot.Chat)
+		} else if wire == translator.FormatOpenAIDecisions {
+			allowed = catalogAllowsEndpoint(catalog, model, copilot.Decisions)
+		} else if wire == translator.FormatOpenAIResponse && (model == "grok-4.6" || model == "grok-4.7") {
+			allowed = catalogAllowsEndpoint(catalog, model, copilot.Responses)
 		}
-	}
-	token, err := r.cachedCopilotToken(stored, req.HostCallbackID, cfg, "")
-	if err != nil {
-		return nil, err
-	}
-	transport := engineTransport{caller: r.caller, callback: req.HostCallbackID, cfg: cfg, exec: exec,
-		accountToken: func(rejected string) (copilotTokenState, error) {
+		if !allowed {
+			return nil, newPluginCallError("unsupported_model", "Copilot model is unavailable for the selected account and protocol", 404, false)
+		}
+		state, err := r.cachedCopilotToken(stored, req.HostCallbackID, cfg, "")
+		if err != nil {
+			return nil, err
+		}
+		token = state.Token
+		transport.accountToken = func(rejected string) (copilotTokenState, error) {
 			return r.cachedCopilotToken(stored, req.HostCallbackID, cfg, rejected)
-		},
+		}
 	}
 	ctx = context.WithValue(ctx, "cliproxy.roundtripper", http.RoundTripper(transport))
 	meter := x.NewUsageAccumulator(usage.Detail{})
 	ctx = helps.WithExecutionUsageSink(ctx, func(record usage.Record) { meter.Add(record.Detail) })
-	auth := &coreauth.Auth{ID: exec.replayAccount, Index: req.AuthIndex, Provider: copilot.Provider, Status: coreauth.StatusActive, CopilotCatalog: catalog.account, Metadata: map[string]any{"access_token": token.Token, "base_url": sharedCopilotOrigin}}
+	auth := &coreauth.Auth{ID: exec.replayAccount, Index: req.AuthIndex, Provider: copilot.Provider, Status: coreauth.StatusActive, CopilotCatalog: account, Metadata: map[string]any{"access_token": token, "base_url": sharedCopilotOrigin}}
 	opts := x.Options{SourceFormat: wire, ResponseFormat: wire, OriginalRequest: req.Payload, Stream: req.Stream, Alt: req.Alt, Headers: req.Headers.Clone(), Metadata: maps.Clone(req.Metadata)}
-	// Keep the same opaque namespace across account selection without sharing a turn between callers or workspaces.
-	if opts.Metadata == nil {
-		opts.Metadata = make(map[string]any)
+	session := exec.identity.executionSessionID
+	var policy runtimeexecutor.CopilotPhasePolicy
+	if req.Copilot != nil {
+		session = req.Copilot.SessionID
+		opts.SourceFormat = normalizePluginFormat(req.SourceFormat)
+		if len(req.OriginalRequest) > 0 {
+			opts.OriginalRequest = req.OriginalRequest
+		}
+		if req.Copilot.PhasePolicy {
+			policy = r.phaseCallback(req.HostCallbackID)
+		}
 	}
-	if session := exec.identity.executionSessionID; session != "" {
-		scope := sessionDigest([]string{req.CallerScope, req.WorkspaceIdentity, session})
-		opts.Metadata[x.CallerScopeMetadataKey] = scope
-		opts.Metadata[x.ExecutionSessionMetadataKey] = scope
-	}
+	bindEngineNamespace(&opts, req, session)
+	exec.engine = exec.engine.WithPluginRequest(policy, session)
 	executionModel := model
 	if suffix, ok := strings.CutPrefix(req.Model, thinking.ParseSuffix(req.Model).ModelName); ok {
 		executionModel += suffix
 	}
 	request := x.Request{Model: executionModel, Payload: req.Payload}
-	if !fusion && wire == translator.FormatOpenAIResponse {
+	if !fusion && opts.SourceFormat == translator.FormatOpenAIResponse {
 		previous := ojson.GetBytesNoCopy(req.Payload, "previous_response_id").String()
 		if previous != "" && !exec.engine.OwnsResponse(auth.ID, opts, previous) {
 			return nil, newPluginCallError("invalid_request", copilotCannotResolvePrevious, http.StatusBadRequest, false)
@@ -179,6 +202,11 @@ func engineFailure(err error, detail usage.Detail) *pluginCallError {
 			}
 		}
 		callErr = mapped.(*pluginCallError)
+	}
+	if coreauth.IsRequestStopError(err) {
+		stopped := *callErr
+		stopped.code, stopped.retryable = pluginabi.ErrorCodeRequestStop, false
+		callErr = &stopped
 	}
 	return withPartialUsage(callErr, engineAgentUsage(detail)).(*pluginCallError)
 }

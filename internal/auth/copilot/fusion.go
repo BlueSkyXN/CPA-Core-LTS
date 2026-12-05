@@ -79,7 +79,7 @@ func (c *Catalog) fusionRoute(id string) (Route, bool) {
 
 // SelectFusion resolves one user turn. A bad plan cannot grant access to a
 // model outside this credential's catalog, including on local fallback.
-func SelectFusion(ctx context.Context, client *http.Client, base, token string, catalog *Catalog, input AutoRequest, now func() time.Time, finalize func(*ojson.Doc), lookup *PlanLookup) (AutoSelection, error) {
+func SelectFusion(ctx context.Context, client *http.Client, base, token string, catalog *Catalog, input AutoRequest, now func() time.Time, finalize func(*ojson.Doc) error, lookup *PlanLookup) (AutoSelection, error) {
 	mode := input.Tier
 	if !catalog.HasTier(mode) {
 		return AutoSelection{}, HTTPError{http.StatusNotFound}
@@ -90,7 +90,9 @@ func SelectFusion(ctx context.Context, client *http.Client, base, token string, 
 	doc := ojson.NewDocString(`{"plan_version":"2"}`)
 	_ = doc.Set("prompt", input.Prompt)
 	_ = doc.Set("fusion_mode", mode)
-	finalize(doc)
+	if err := finalize(doc); err != nil {
+		return AutoSelection{}, err
+	}
 	if doc.Get("fusion_mode").String() != mode || doc.Get("plan_version").Raw != `"2"` {
 		return AutoSelection{}, AutoSelectionError{http.StatusBadRequest, "payload rules cannot change the requested mode or plan version"}
 	}

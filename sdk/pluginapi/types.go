@@ -156,6 +156,8 @@ type Capabilities struct {
 	// and a planned protocol is forced as both the request and the response format.
 	// Empty leaves host-side route planning off.
 	ExecutorRouteProtocols []string
+	// CopilotExecutionV1 negotiates account-scoped continuations, Home credentials and per-phase host policy.
+	CopilotExecutionV1 CopilotContinuationResolver
 	// RequestTranslator converts canonical requests into provider-specific payloads.
 	RequestTranslator RequestTranslator
 	// RequestNormalizer converts provider-specific requests into canonical payloads.
@@ -1170,18 +1172,19 @@ type ReadinessCheck struct {
 // executor call. That context is credential-bearing and must stay inside the
 // provider capability; it must not be copied into diagnostics or logs.
 type ReadinessRequest struct {
-	Purpose            ReadinessPurpose  `json:"Purpose,omitempty"`
-	Provider           string            `json:"Provider,omitempty"`
-	Model              string            `json:"Model,omitempty"`
-	AuthID             string            `json:"AuthID,omitempty"`
-	AuthIndex          string            `json:"AuthIndex,omitempty"`
-	AuthProvider       string            `json:"AuthProvider,omitempty"`
-	StorageJSON        []byte            `json:"StorageJSON,omitempty"`
-	AuthMetadata       map[string]any    `json:"AuthMetadata,omitempty"`
-	AuthAttributes     map[string]string `json:"AuthAttributes,omitempty"`
-	ExecutionSessionID string            `json:"ExecutionSessionID,omitempty"`
-	CallerScope        string            `json:"CallerScope,omitempty"`
-	WorkspaceIdentity  string            `json:"WorkspaceIdentity,omitempty"`
+	Copilot            *CopilotExecutionContext `json:"Copilot,omitempty"`
+	Purpose            ReadinessPurpose         `json:"Purpose,omitempty"`
+	Provider           string                   `json:"Provider,omitempty"`
+	Model              string                   `json:"Model,omitempty"`
+	AuthID             string                   `json:"AuthID,omitempty"`
+	AuthIndex          string                   `json:"AuthIndex,omitempty"`
+	AuthProvider       string                   `json:"AuthProvider,omitempty"`
+	StorageJSON        []byte                   `json:"StorageJSON,omitempty"`
+	AuthMetadata       map[string]any           `json:"AuthMetadata,omitempty"`
+	AuthAttributes     map[string]string        `json:"AuthAttributes,omitempty"`
+	ExecutionSessionID string                   `json:"ExecutionSessionID,omitempty"`
+	CallerScope        string                   `json:"CallerScope,omitempty"`
+	WorkspaceIdentity  string                   `json:"WorkspaceIdentity,omitempty"`
 }
 
 // ReadinessResponse reports provider execution readiness and negotiated capabilities.
@@ -1594,6 +1597,8 @@ type ExecutorHTTPResponse struct {
 
 // ExecutorRequest describes a model execution or token counting call.
 type ExecutorRequest struct {
+	// Copilot is populated by the host only for executors that negotiated CopilotExecutionV1.
+	Copilot *CopilotExecutionContext `json:"Copilot,omitempty"`
 	// RequestID identifies one execution and remains stable across auth retries.
 	RequestID string `json:"RequestID,omitempty"`
 	// ExecutionSessionID identifies a Core-owned long-lived execution session, when present.
