@@ -358,6 +358,7 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 
 	var lastErr error
 	var preferredUpstreamErr error
+	attemptedAuths := make(map[string]struct{})
 	var selectionCooldownDeadline time.Time
 	// Upstream: a scheduler plugin may reject an entire retry round; keep
 	// earlier rounds' errors and skip post-processing fallbacks in that case.
@@ -387,6 +388,9 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 		roundAttempted := make(map[string]struct{})
 		attemptOpts = withAttemptedAuthTracker(attemptOpts, roundAttempted)
 		resp, errExec := m.executeMixedOnce(ctx, normalized, req, attemptOpts, maxRetryCredentials, retryRound, defaultRequestRetry)
+		for id := range roundAttempted {
+			attemptedAuths[id] = struct{}{}
+		}
 		if len(roundAttempted) > 0 {
 			continuitySession.priorAttemptSeen = true
 		}
@@ -398,6 +402,9 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 			return resp, nil
 		}
 		upstreamAttempted := hasUpstreamExecutionAttempt(errExec)
+		if isAntigravityCredentialReplayError(errExec) && (lastErr != nil || preferredUpstreamErr != nil) {
+			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
+		}
 		if isRequestTerminatedError(errExec) || isRequestStopError(errExec) {
 			return cliproxyexecutor.Response{}, errExec
 		}
@@ -602,7 +609,7 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 				return resp, nil
 			}
 		}
-		lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
+		lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
 		if pinnedThread {
 			lastErr = claudeThreadReplayError(lastErr)
 		}
@@ -641,6 +648,7 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 
 	var lastErr error
 	var preferredUpstreamErr error
+	attemptedAuths := make(map[string]struct{})
 	var selectionCooldownDeadline time.Time
 	// Upstream: a scheduler plugin may reject an entire retry round; keep
 	// earlier rounds' errors and skip post-processing fallbacks in that case.
@@ -680,7 +688,10 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 		attemptOpts = withAttemptedAuthTracker(attemptOpts, roundAttempted)
 		continuitySession.setLastStreamContext(normalized, req.Model, opts)
 		continuitySession.setLastStreamProvider("")
-		result, errStream := m.executeStreamMixedOnce(ctx, normalized, req, attemptOpts, maxRetryCredentials, &homeRetryLimit, retryRound, defaultRequestRetry)
+		result, errStream := m.executeStreamMixedOnce(withRouteProviders(ctx, normalized), normalized, req, attemptOpts, maxRetryCredentials, &homeRetryLimit, retryRound, defaultRequestRetry)
+		for id := range roundAttempted {
+			attemptedAuths[id] = struct{}{}
+		}
 		if len(roundAttempted) > 0 {
 			continuitySession.priorAttemptSeen = true
 		}
@@ -692,6 +703,14 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 			return result, nil
 		}
 		upstreamAttempted := hasUpstreamExecutionAttempt(errStream)
+		if isAntigravityCredentialReplayError(errStream) && (lastErr != nil || preferredUpstreamErr != nil) {
+			preferred := unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
+			var bootstrap *streamBootstrapError
+			if errors.As(preferred, &bootstrap) && bootstrap != nil {
+				return streamErrorResult(bootstrap.Headers(), preferred), nil
+			}
+			return nil, preferred
+		}
 		if isRequestTerminatedError(errStream) || isRequestStopError(errStream) {
 			return nil, errStream
 		}
@@ -912,7 +931,7 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 				return nil, errCtx
 			}
 		}
-		if preferredUpstreamErr != nil && !isDirectStreamTerminalError(lastErr) && (!m.HomeEnabled() || isHomeRetryRoundExhausted(lastErr)) {
+		if preferredUpstreamErr != nil && !isDirectStreamTerminalError(lastErr) && (!m.HomeEnabled() || isHomeRetryRoundExhausted(lastErr) || (!hasUpstreamExecutionAttempt(lastErr) && committedAntigravityCredentialID(ctx) != "")) {
 			lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		}
 		lastErr = unwrapExecutionBoundaryError(lastErr)
@@ -926,7 +945,7 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 			}
 		}
 		if !m.HomeEnabled() {
-			lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
+			lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
 		}
 		if pinnedThread {
 			lastErr = claudeThreadReplayError(lastErr)

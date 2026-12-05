@@ -43,6 +43,7 @@ var compatibility = func() map[string]Compatibility {
 }()
 
 type Compatibility struct {
+	GrokResponses      bool     `json:"grok_responses"`
 	SystemPrompt       string   `json:"system_prompt"`
 	Endpoint           string   `json:"endpoint"`
 	AdaptiveMode       string   `json:"adaptive_mode"`
@@ -294,6 +295,7 @@ func (m Model) publicModel() bool {
 }
 
 type Route struct {
+	GrokResponses      bool
 	SystemPrompt       string
 	Endpoint           string
 	Format             translator.Format
@@ -416,6 +418,7 @@ func (m Model) route(info *registry.ModelInfo, cold bool) (Route, bool) {
 	}
 	route.Info = info
 	route.SystemPrompt = profile.SystemPrompt
+	route.GrokResponses = profile.GrokResponses
 	route.DefaultVerbosity = profile.DefaultVerbosity
 	route.DefaultToolChoice = profile.DefaultToolChoice
 	route.DisableSnippy = profile.DisableSnippy

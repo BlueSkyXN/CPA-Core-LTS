@@ -297,6 +297,9 @@ func unwrapExecutionBoundaryErrorChanged(err error) (error, bool) {
 		case requestStopError:
 			err = wrapped.error
 			changed = true
+		case antigravityCredentialReplayErr:
+			err = wrapped.error
+			changed = true
 		case schedulerRejectError:
 			err = wrapped.error
 			changed = true
@@ -557,6 +560,7 @@ func (m *Manager) executeCountRequestUncontrolled(ctx context.Context, providers
 	var lastErr error
 	var preferredUpstreamErr error
 	var selectionCooldownDeadline time.Time
+	attemptedAuths := make(map[string]struct{})
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
 	retryWithoutPenaltyCounts := make(map[string]int)
 	retryWithoutPenaltyUsage := cliproxyexecutor.NewUsageAccumulator(coreusage.Detail{})
@@ -566,10 +570,16 @@ func (m *Manager) executeCountRequestUncontrolled(ctx context.Context, providers
 		roundAttempted := make(map[string]struct{})
 		attemptOpts = withAttemptedAuthTracker(attemptOpts, roundAttempted)
 		resp, errExec := m.executeCountMixedOnce(ctx, normalized, req, attemptOpts, maxRetryCredentials, retryRound, defaultRequestRetry)
+		for authID := range roundAttempted {
+			attemptedAuths[authID] = struct{}{}
+		}
 		if errExec == nil {
 			return resp, nil
 		}
 		if isTerminalRequestStopError(errExec) {
+			if isAntigravityCredentialReplayError(errExec) && (lastErr != nil || preferredUpstreamErr != nil) {
+				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
+			}
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 		}
 		if isCredentialTerminatedError(errExec) {
@@ -622,7 +632,7 @@ func (m *Manager) executeCountRequestUncontrolled(ctx context.Context, providers
 		lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
-		lastErr = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline)
+		lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
 		return cliproxyexecutor.Response{}, lastErr
 	}
 	return cliproxyexecutor.Response{}, &Error{Code: "auth_not_found", Message: "no auth available"}
@@ -843,6 +853,19 @@ func (s *requestAuthIDSet) ordinaryFailoverAllowed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.allowOrdinaryFailover
+}
+
+func committedAntigravityCredentialID(ctx context.Context) string {
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	if attempts == nil {
+		return ""
+	}
+	attempts.mu.Lock()
+	defer attempts.mu.Unlock()
+	if attempts.allowOrdinaryFailover || attempts.credential == nil || canonicalSchedulingProvider(attempts.provider) != "antigravity" {
+		return ""
+	}
+	return strings.TrimSpace(attempts.credential.ID)
 }
 
 func (s *requestAuthIDSet) addCreditsEligible(authID string) {
@@ -1327,6 +1350,17 @@ func unwrapBootstrapSyncError(err error) error {
 }
 
 func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	if committedID := committedAntigravityCredentialID(ctx); committedID != "" {
+		if pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata); pinned != "" && pinned != committedID {
+			return nil, nil, "", antigravityCredentialReplayError()
+		} else if pinned == "" {
+			if pickOpts.Metadata == nil {
+				pickOpts.Metadata = make(map[string]any, 1)
+			}
+			pickOpts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = committedID
+			defer delete(pickOpts.Metadata, cliproxyexecutor.PinnedAuthMetadataKey)
+		}
+	}
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
 	if errPick == nil || isSchedulerRejectError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
 		return auth, executor, provider, errPick
@@ -1478,6 +1512,12 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			errPrepare = markAttemptProvider(errPrepare, provider)
 			if errCtx := execCtx.Err(); errCtx != nil {
 				return cliproxyexecutor.Response{}, errCtx
+			}
+			if isAntigravityCredentialReplayError(errPrepare) {
+				if lastErr != nil || upstreamErr != nil {
+					return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
+				}
+				return cliproxyexecutor.Response{}, errPrepare
 			}
 			if errCancel := claudeOAuthRequestCancellation(execCtx, auth, errPrepare); errCancel != nil {
 				return cliproxyexecutor.Response{}, errCancel
@@ -1894,6 +1934,12 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			errPrepare = markUpstreamExecutionAttemptFromContext(execCtx, errPrepare)
 			if errCtx := execCtx.Err(); errCtx != nil {
 				return cliproxyexecutor.Response{}, errCtx
+			}
+			if isAntigravityCredentialReplayError(errPrepare) {
+				if lastErr != nil || upstreamErr != nil {
+					return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
+				}
+				return cliproxyexecutor.Response{}, errPrepare
 			}
 			if errCancel := claudeOAuthRequestCancellation(execCtx, auth, errPrepare); errCancel != nil {
 				return cliproxyexecutor.Response{}, errCancel
@@ -2499,6 +2545,23 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 					selection.End("attempt_canceled")
 				}
 				return nil, errCtx
+			}
+			if isAntigravityCredentialReplayError(errPrepare) {
+				if selection != nil {
+					releaseAttempt()
+					selection.End("request_stopped")
+				}
+				if lastErr != nil || upstreamErr != nil {
+					preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
+					if homeMode {
+						if isCredentialTerminatedError(preferredErr) {
+							return nil, preferredErr
+						}
+						return nil, markHomeRetryRoundExhausted(preferredErr, roundTiming.RetryAfter(), false)
+					}
+					return nil, preferredErr
+				}
+				return nil, errPrepare
 			}
 			if selection != nil {
 				excludeAuth := shouldExcludeHomeAuthAfterStreamError(execCtx, auth, errPrepare)
@@ -4823,6 +4886,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 
 		var sawCompleted bool
 		var sawIncomplete bool
+		var completionTracker streamCompletionTracker
 		var chunkErr error
 		if streamRes != nil && streamRes.Chunks != nil {
 		streamDrain:
@@ -4843,7 +4907,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 						sawIncomplete = true
 					}
 					if len(chunk.Payload) > 0 {
-						comp, incomp := streamPayloadCompletionFlags(chunk.Payload)
+						comp, incomp := completionTracker.Observe(chunk.Payload)
 						if comp {
 							sawCompleted = true
 						}
@@ -4851,6 +4915,14 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 							sawIncomplete = true
 						}
 					}
+				}
+			}
+			if comp, incomp := completionTracker.Flush(); comp || incomp {
+				if comp {
+					sawCompleted = true
+				}
+				if incomp {
+					sawIncomplete = true
 				}
 			}
 		}
