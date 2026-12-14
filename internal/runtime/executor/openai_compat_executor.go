@@ -274,6 +274,9 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
 	if responseFormat == sdktranslator.FormatOpenAIResponse {
 		out = helps.EnsureResponsesUsageDetails(out)
+		if to == sdktranslator.FormatOpenAI {
+			out = newOAIBrowserCompleteStream(opts.Headers, responseFormat, originalPayload).adaptOutput(out, "output")
+		}
 	}
 	resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
 	return resp, nil
@@ -634,6 +637,19 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		var streamAborted bool
 		var upstreamEvent string
 		var frameData [][]byte
+		responsesControl := newOAIBrowserCompleteStream(opts.Headers, responseFormat, originalPayload)
+		sendPayload := func(payload []byte) bool {
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Payload: payload}:
+				if openAICompatChunkIsTerminal(responseFormat, payload) {
+					terminalDelivered = true
+				}
+				return true
+			case <-ctx.Done():
+				streamAborted = true
+				return false
+			}
+		}
 		defer func() {
 			if errCtx := ctx.Err(); (streamAborted || errCtx != nil) && !seenDone && !terminalDelivered && !streamFailed {
 				if errCtx == nil {
@@ -655,6 +671,10 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			helps.RecordAPIResponseError(ctx, e.cfg, loggedErr)
 			if !streamUsage.PublishFailure(ctx, reporter, loggedErr) {
 				reporter.PublishFailure(ctx, loggedErr)
+			}
+			if !responsesControl.Flush(sendPayload) {
+				streamFailed = true
+				return
 			}
 			select {
 			case out <- cliproxyexecutor.StreamChunk{Err: streamErr}:
@@ -715,13 +735,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, streamLine, &param, claudeInputTokens)
 			helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}, &streamUsage)
 			for i := range chunks {
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:
-					if openAICompatChunkIsTerminal(responseFormat, chunks[i]) {
-						terminalDelivered = true
-					}
-				case <-ctx.Done():
-					streamAborted = true
+				if !responsesControl.Process(chunks[i], sendPayload) {
 					return true
 				}
 			}
@@ -768,18 +782,16 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		if errScan == nil && !seenDone && !streamFailed && !streamAborted && len(frameData) > 0 {
 			_ = processFrame()
 		}
+		if !streamFailed && !streamAborted && !responsesControl.Flush(sendPayload) {
+			return
+		}
 		if !streamFailed && !streamAborted && helps.EndApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}, &streamUsage) {
 			return
 		}
 		if !streamFailed && !streamAborted && !seenDone && errScan == nil && responseFormat == sdktranslator.FormatOpenAIResponse && ctx.Err() == nil && helps.CanFinalizeResponseStream(param) {
 			finalChunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, []byte("data: [DONE]"), &param, claudeInputTokens)
 			for _, finalChunk := range finalChunks {
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: finalChunk}:
-				case <-ctx.Done():
-					streamAborted = true
-				}
-				if streamAborted {
+				if !responsesControl.Process(finalChunk, sendPayload) {
 					break
 				}
 			}
