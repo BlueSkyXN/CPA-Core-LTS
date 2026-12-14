@@ -58,9 +58,11 @@ func (h *Handler) ExportUsageStatistics(c *gin.Context) {
 	var snapshot usage.StatisticsSnapshot
 	var evicted uint64
 	if h != nil && h.usageStats != nil {
-		snapshot, evicted = h.usageStats.ExportSnapshot()
+		snapshot, evicted = h.usageStats.ExportSnapshotReadOnly()
 	}
-	c.JSON(http.StatusOK, usageExportPayload{
+	c.Header("Content-Type", "application/json; charset=utf-8")
+	c.Status(http.StatusOK)
+	_ = writeUsageExportJSON(c.Writer, usageExportPayload{
 		EvictedDetails: evicted,
 		Version:        usage.CanonicalExportVersion,
 		ExportedAt:     time.Now().UTC(),
@@ -74,51 +76,22 @@ func (h *Handler) ImportUsageStatistics(c *gin.Context) {
 		writeUsageImportError(c, usageCodeShapeInvalid, "usage statistics unavailable")
 		return
 	}
-
-	data, err := c.GetRawData()
-	if err != nil {
+	if c.Request == nil || c.Request.Body == nil {
 		writeUsageImportError(c, usageCodeShapeInvalid, "failed to read request body")
 		return
 	}
 
-	version, err := usageImportVersion(data)
+	payload, err := decodeAndValidateUsageImportStream(c.Request.Body)
 	if err != nil {
-		writeUsageImportError(c, usageCodeShapeInvalid, "invalid json")
-		return
-	}
-	if version != 1 && version != 2 && version != usage.CanonicalExportVersion {
-		writeUsageImportError(c, usageCodeVersionUnsupported, "unsupported version")
-		return
-	}
-	if err := validateUsageImportRawShape(data, version); err != nil {
-		switch {
-		case errors.Is(err, errUsageV1TimingSemanticsAmbiguous):
-			writeUsageImportError(c, usageCodeV1TimingAmbiguous, err.Error())
-		case errors.Is(err, errUsageV2TimingSemanticsAmbiguous):
-			writeUsageImportError(c, usageCodeV2TimingAmbiguous, err.Error())
-		case errors.Is(err, usage.ErrInvalidCanonicalTokenStats):
-			writeUsageImportTokenContractError(c, version)
-		case errors.Is(err, errUsageV3TimingContractInvalid):
-			writeUsageImportError(c, usageCodeV3TimingInvalid, err.Error())
-		default:
-			writeUsageImportError(c, usageCodeShapeInvalid, "invalid usage shape")
-		}
-		return
-	}
-
-	var payload usageImportPayload
-	if err := json.Unmarshal(data, &payload); err != nil {
-		if errors.Is(err, usage.ErrInvalidLegacyTokenStats) || errors.Is(err, usage.ErrInvalidCanonicalTokenStats) {
-			writeUsageImportTokenContractError(c, version)
+		var streamErr *usageImportStreamError
+		if errors.As(err, &streamErr) {
+			writeUsageImportError(c, streamErr.code, streamErr.message)
 			return
 		}
 		writeUsageImportError(c, usageCodeShapeInvalid, "invalid json")
 		return
 	}
-	if payload.Usage.APIs == nil {
-		writeUsageImportError(c, usageCodeShapeInvalid, "invalid usage.apis")
-		return
-	}
+	version := payload.Version
 
 	migratedFromVersion := 0
 	payload.Version = version
