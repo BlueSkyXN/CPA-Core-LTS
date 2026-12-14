@@ -254,7 +254,11 @@ func (r *pluginRuntime) dispatch(method string, raw []byte) ([]byte, error) {
 		if err := decodeRequest(raw, &req); err != nil {
 			return nil, err
 		}
-		return okEnvelope(r.continuationOwner(req))
+		resp, errCont := r.continuationOwner(req)
+		if errCont != nil {
+			return nil, errCont
+		}
+		return okEnvelope(resp)
 	case pluginabi.MethodExecutorCountTokens:
 		var req rpcExecutorRequest
 		if err := decodeRequest(raw, &req); err != nil {

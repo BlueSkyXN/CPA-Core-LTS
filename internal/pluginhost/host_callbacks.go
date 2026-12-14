@@ -182,6 +182,8 @@ func (h *Host) callFromPlugin(ctx context.Context, method string, request []byte
 		return h.callHostModelStreamClose(ctx, request)
 	case pluginabi.MethodHostCopilotPhase:
 		return h.callCopilotPhase(ctx, request)
+	case pluginabi.MethodHostCopilotKV:
+		return h.callCopilotKV(ctx, request)
 	case pluginabi.MethodHostHTTPDo:
 		return h.callHostHTTPDo(ctx, request)
 	case pluginabi.MethodHostHTTPDoStream:

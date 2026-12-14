@@ -12,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -30,6 +31,17 @@ func (a *executorAdapter) copilotHome(ctx context.Context, auth *coreauth.Auth) 
 	return a.hasCopilotEngine() && auth != nil && auth.Provider == copilot.Provider && (a.homeAuthProvider == copilot.Provider || usage.HomeSelectionFromContext(ctx) != nil)
 }
 
+func (a *executorAdapter) copilotHomeLookup(ctx context.Context) bool {
+	if !a.hasCopilotEngine() {
+		return false
+	}
+	if a.homeAuthProvider == copilot.Provider || usage.HomeSelectionFromContext(ctx) != nil {
+		return true
+	}
+	cfg := a.host.currentRuntimeConfig()
+	return cfg != nil && cfg.Home.Enabled
+}
+
 func (a *executorAdapter) useCopilotEngine(ctx context.Context, auth *coreauth.Auth, name string, wire translator.Format, count bool) bool {
 	if !a.hasCopilotEngine() || auth == nil {
 		return false
@@ -45,19 +57,20 @@ func copilotSession(headers http.Header, payload []byte, metadata map[string]any
 	return executorExecutionSessionID(metadata)
 }
 
-func (a *executorAdapter) ContinuationAuthContext(ctx context.Context, req x.Request, opts x.Options) (id string) {
+func (a *executorAdapter) ContinuationAuth(ctx context.Context, req x.Request, opts x.Options) (id string, err error) {
 	if !a.hasCopilotEngine() || a.host.isPluginFused(a.pluginID) || !a.host.pluginIdentityCurrent(a.pluginID, a.path, a.version) {
-		return ""
+		return "", nil
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			a.fuseCurrentPlugin("Executor.CopilotContinuationOwner", recovered)
 			id = ""
+			err = nil
 		}
 	}()
 	refs := helps.CopilotContinuationRefs(req, opts)
 	if refs == nil {
-		return ""
+		return "", nil
 	}
 	meta := mergeExecutorMetadata(req.Metadata, opts.Metadata)
 	refs.Model = req.Model
@@ -65,19 +78,31 @@ func (a *executorAdapter) ContinuationAuthContext(ctx context.Context, req x.Req
 	refs.WorkspaceIdentity = executorMetadataID(meta, x.WorkspaceIdentityMetadataKey)
 	refs.SessionID = copilotSession(opts.Headers, req.Payload, meta)
 	if refs.CallerScope == "" && refs.SessionID == "" {
-		return ""
+		return "", nil
 	}
-	owner, err := a.copilotV1.CopilotContinuationOwner(ctx, *refs)
-	if err != nil {
-		return ""
+	if a.copilotHomeLookup(ctx) {
+		refs.Home = true
+		ctx = context.WithValue(ctx, copilotHomeKVKey{}, true)
 	}
-	return owner.AuthID
+	owner, errOwner := a.copilotV1.CopilotContinuationOwner(ctx, *refs)
+	if errOwner != nil {
+		if refs.Home {
+			return "", errOwner
+		}
+		return "", nil
+	}
+	return owner.AuthID, nil
 }
 
 func (a *executorAdapter) copilotDispatch(auth *coreauth.Auth, req x.Request) *pluginapi.CopilotExecutionContext {
 	base, _ := auth.Metadata["base_url"].(string)
 	base = strings.TrimRight(base, "/")
-	state := &pluginapi.CopilotExecutionContext{Home: true, BaseURL: base}
+	state := &pluginapi.CopilotExecutionContext{
+		Home:              true,
+		BaseURL:           base,
+		RegistrationEpoch: auth.RegistrationEpoch,
+		CredentialVersion: auth.CredentialVersion,
+	}
 	now := time.Now()
 	token, _ := auth.Metadata["access_token"].(string)
 	if !copilot.TrustedAPI(base) || !auth.HasValidAccessToken(now) || token == auth.RejectedAccessToken {
@@ -105,6 +130,7 @@ func (a *executorAdapter) copilotDispatch(auth *coreauth.Auth, req x.Request) *p
 }
 
 type copilotPhaseKey struct{}
+type copilotHomeKVKey struct{}
 type copilotPhaseBinding struct {
 	cfg                               *config.Config
 	auth                              *coreauth.Auth
@@ -123,6 +149,7 @@ func (a *executorAdapter) bindCopilotExecution(ctx context.Context, auth *coreau
 		state = a.copilotDispatch(auth, call.req)
 		req.StorageJSON = nil
 		req.AuthMetadata = map[string]any{"access_token": auth.Metadata["access_token"]}
+		ctx = context.WithValue(ctx, copilotHomeKVKey{}, true)
 	}
 	state.SessionID = copilotSession(req.Headers, req.Payload, req.Metadata)
 	req.Copilot = state
@@ -208,4 +235,88 @@ func (h *Host) callCopilotPhase(ctx context.Context, raw []byte) ([]byte, error)
 		}
 	}
 	return marshalRPCResult(result)
+}
+
+const (
+	copilotHomeKVPrefix    = "copilot:fusion:v1:"
+	copilotHomeKVMaxKeyLen = 256
+	copilotHomeKVMaxBytes  = 36 << 20
+	copilotHomeKVMaxTTL    = 24 * time.Hour
+)
+
+func validCopilotHomeKVKey(key string) bool {
+	if len(key) <= len(copilotHomeKVPrefix) || len(key) > copilotHomeKVMaxKeyLen || !strings.HasPrefix(key, copilotHomeKVPrefix) {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] <= 0x20 || key[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *Host) callCopilotKV(ctx context.Context, raw []byte) ([]byte, error) {
+	var req pluginapi.CopilotKVRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, errors.New("invalid Copilot KV request")
+	}
+	target, _, ok, err := h.resolveOwnedCallbackContext(ctx, req.HostCallbackID)
+	if err != nil || !ok {
+		return nil, errors.New("Copilot KV context is unavailable")
+	}
+	if allowed, _ := target.Value(copilotHomeKVKey{}).(bool); !allowed {
+		return nil, errors.New("Copilot Home KV access is not enabled for this request")
+	}
+	if target.Err() != nil {
+		return nil, target.Err()
+	}
+	if !validCopilotHomeKVKey(req.Key) {
+		return nil, errors.New("invalid Copilot Home KV key")
+	}
+	if len(req.Value) > copilotHomeKVMaxBytes || len(req.Expected) > copilotHomeKVMaxBytes {
+		return nil, errors.New("Copilot Home KV value exceeds limit")
+	}
+	var ttl time.Duration
+	switch req.Op {
+	case pluginapi.CopilotKVOpGet:
+	case pluginapi.CopilotKVOpSet:
+		ttl = time.Duration(req.PXMs) * time.Millisecond
+		if req.PXMs <= 0 || ttl <= 0 || ttl > copilotHomeKVMaxTTL {
+			return nil, errors.New("invalid Copilot Home KV TTL")
+		}
+	case pluginapi.CopilotKVOpCAS:
+		ttl = time.Duration(req.TTLMs) * time.Millisecond
+		if req.TTLMs <= 0 || ttl <= 0 || ttl > copilotHomeKVMaxTTL {
+			return nil, errors.New("invalid Copilot Home KV CAS TTL")
+		}
+	default:
+		return nil, errors.New("unsupported Copilot Home KV operation")
+	}
+	client, active, errHome := kvstore.CurrentHomeKVClient()
+	if !active || client == nil || errHome != nil {
+		return marshalRPCResult(pluginapi.CopilotKVResponse{Active: active, Unavailable: true})
+	}
+	switch req.Op {
+	case pluginapi.CopilotKVOpGet:
+		value, found, errGet := client.KVGet(target, req.Key)
+		if errGet != nil {
+			return marshalRPCResult(pluginapi.CopilotKVResponse{Active: true, Unavailable: true})
+		}
+		return marshalRPCResult(pluginapi.CopilotKVResponse{Active: true, Value: value, Found: found})
+	case pluginapi.CopilotKVOpSet:
+		written, errSet := client.KVSet(target, req.Key, req.Value, kvstore.KVSetOptions{NX: req.NX, PX: ttl})
+		if errSet != nil {
+			return marshalRPCResult(pluginapi.CopilotKVResponse{Active: true, Unavailable: true})
+		}
+		return marshalRPCResult(pluginapi.CopilotKVResponse{Active: true, OK: written})
+	case pluginapi.CopilotKVOpCAS:
+		swapped, errCAS := client.KVCompareAndSwap(target, req.Key, req.Expected, req.ExpectedExists, req.Value, ttl)
+		if errCAS != nil {
+			return marshalRPCResult(pluginapi.CopilotKVResponse{Active: true, Unavailable: true})
+		}
+		return marshalRPCResult(pluginapi.CopilotKVResponse{Active: true, OK: swapped})
+	default:
+		return nil, errors.New("unsupported Copilot Home KV operation")
+	}
 }

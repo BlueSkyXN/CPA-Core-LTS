@@ -62,9 +62,26 @@ func (e CopilotExecutor) WithPluginRequest(policy CopilotPhasePolicy, session st
 	return &e
 }
 
+// WithPluginHome toggles Home shared-continuation mode on a shallow copy while retaining replay state.
+func (e CopilotExecutor) WithPluginHome(home bool) *CopilotExecutor {
+	var cfg config.Config
+	if e.cfg != nil {
+		cfg = *e.cfg
+	}
+	cfg.Home.Enabled = home
+	e.cfg = &cfg
+	return &e
+}
+
 // PluginContinuationOwner resolves opaque references against previous deliveries.
 func (e *CopilotExecutor) PluginContinuationOwner(caller, session string, refs *pluginapi.CopilotContinuationRequest) string {
 	return e.auto.ReferencedOwner(caller, session, refs)
+}
+
+// PluginContinuationOwnerContext resolves opaque references against previous deliveries,
+// using the context-bound Home KV store when homeMode is true.
+func (e *CopilotExecutor) PluginContinuationOwnerContext(ctx context.Context, caller, session string, refs *pluginapi.CopilotContinuationRequest, homeMode bool) (string, error) {
+	return e.auto.ReferencedOwnerContext(ctx, caller, session, refs, homeMode, e.now)
 }
 
 // WithClock changes the clock used to check Auto inference-token expiry.

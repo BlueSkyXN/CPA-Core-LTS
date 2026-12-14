@@ -942,6 +942,11 @@ func (a *rpcPluginAdapter) Execute(ctx context.Context, req pluginapi.ExecutorRe
 }
 
 func (a *rpcPluginAdapter) CopilotContinuationOwner(ctx context.Context, req pluginapi.CopilotContinuationRequest) (pluginapi.CopilotContinuationResponse, error) {
+	if req.Home {
+		callbackID, closeCallback := a.openHostCallbackContext(ctx)
+		defer closeCallback()
+		req.HostCallbackID = callbackID
+	}
 	return callPlugin[pluginapi.CopilotContinuationResponse](ctx, a.client, pluginabi.MethodCopilotContinuation, req)
 }
 

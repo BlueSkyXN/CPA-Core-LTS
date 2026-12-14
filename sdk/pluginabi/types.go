@@ -135,6 +135,7 @@ const (
 	MethodExecutorReadiness     = "executor.readiness"
 	MethodCopilotContinuation   = "executor.copilot_continuation"
 	MethodHostCopilotPhase      = "host.copilot.phase"
+	MethodHostCopilotKV         = "host.copilot.kv"
 
 	MethodRequestTranslate       = "request.translate"
 	MethodRequestNormalize       = "request.normalize"

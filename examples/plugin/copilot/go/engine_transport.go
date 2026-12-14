@@ -15,6 +15,7 @@ type engineTransport struct {
 	callback     string
 	cfg          pluginConfig
 	exec         *nativeExecution
+	homeOrigin   string
 	accountToken func(rejected string) (copilotTokenState, error)
 }
 
@@ -30,6 +31,8 @@ func (t engineTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	var base string
 	switch {
 	case req.URL.Scheme == "https" && req.URL.Host == "api.githubcopilot.com":
+		base = t.cfg.CopilotAPIEndpoint
+	case t.homeOrigin != "" && req.URL.Scheme+"://"+req.URL.Host == t.homeOrigin:
 		base = t.cfg.CopilotAPIEndpoint
 	case t.exec == nil && req.Method == http.MethodGet && req.URL.Scheme == "https" && req.URL.Host == "api.github.com" && req.URL.Path == "/copilot_internal/user":
 		base = t.cfg.GitHubAPIEndpoint
