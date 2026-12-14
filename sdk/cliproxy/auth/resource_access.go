@@ -76,7 +76,7 @@ func (a resourceAccess) allowsModel(model string) bool {
 }
 
 func (a resourceAccess) allowsRoutedModel(credential *Auth, model string) bool {
-	return a.allowsModel(model) && a.allowsModel(rewriteModelForAuth(resourceModelWithCanonicalPrefix(credential, model), credential))
+	return a.allowsModel(model) && a.allowsModel(RewriteModelForAuth(resourceModelWithCanonicalPrefix(credential, model), credential))
 }
 
 func (a resourceAccess) allowsAuth(credential *Auth) bool {

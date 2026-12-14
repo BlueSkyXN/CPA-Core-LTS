@@ -15,7 +15,7 @@ import (
 )
 
 func init() {
-	coreusage.RegisterPlugin(&usageQueuePlugin{})
+	coreusage.DefaultManager().SetQueueSink(&usageQueuePlugin{})
 }
 
 type usageQueuePlugin struct{}
@@ -31,7 +31,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 	// Home scheduler completion feedback is needed even when local statistics are disabled.
 	// LTS keeps the usage-statistics-enabled gate on the statistics delivery path.
 	statsDeliveryAllowed := UsageStatisticsEnabled() && internalusage.StatisticsEnabled()
-	if !statsDeliveryAllowed && (selectionID == "" || record.HomeSelection == nil) {
+	if !Enabled() || (!record.Fail.StateOnly && !statsDeliveryAllowed && (selectionID == "" || record.HomeSelection == nil)) {
 		return
 	}
 
@@ -247,6 +247,10 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 	if err != nil {
 		return
 	}
+	if record.Fail.StateOnly {
+		EnqueueForHome(payload)
+		return
+	}
 	Enqueue(payload)
 }
 
@@ -322,7 +326,7 @@ type requestDetail struct {
 	Failed           bool                    `json:"failed"`
 	Generate         bool                    `json:"generate"`
 	Stream           bool                    `json:"stream"`
-	Fail             failDetail              `json:"fail"`
+	Fail             coreusage.Failure       `json:"fail"`
 	ResponseHeaders  http.Header             `json:"response_headers,omitempty"`
 	requestSize
 }
@@ -414,21 +418,13 @@ func sumNonNegativeQueuedTokens(tokens ...int64) (int64, bool) {
 	return total, true
 }
 
-type failDetail struct {
-	StatusCode int    `json:"status_code"`
-	Body       string `json:"body"`
-	Code       string `json:"code,omitempty"`
-}
-
-func resolveFail(ctx context.Context, record coreusage.Record, failed bool) failDetail {
-	fail := failDetail{
-		StatusCode: record.Fail.StatusCode,
-		Body:       strings.TrimSpace(record.Fail.Body),
-		Code:       strings.TrimSpace(record.Fail.Code),
-	}
+func resolveFail(ctx context.Context, record coreusage.Record, failed bool) coreusage.Failure {
 	if !failed {
-		return failDetail{StatusCode: 200}
+		return coreusage.Failure{StatusCode: 200}
 	}
+	fail := record.Fail
+	fail.Body = strings.TrimSpace(fail.Body)
+	fail.Code = strings.TrimSpace(fail.Code)
 	if fail.StatusCode <= 0 {
 		fail.StatusCode = internallogging.GetResponseStatus(ctx)
 	}

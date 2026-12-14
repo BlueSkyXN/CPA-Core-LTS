@@ -30,6 +30,13 @@ type CooldownStateRecord struct {
 	// ModelFallbackReason is internal cooldown provenance used by request routing.
 	ModelFallbackReason string    `json:"model_fallback_reason,omitempty"`
 	UpdatedAt           time.Time `json:"updated_at"`
+	// UpdatedAt dates the record for legacy stores. A wrapped record can have
+	// an account event without any execution of this model.
+	ModelExecutedAt time.Time                `json:"model_executed_at,omitzero"`
+	AccountEventAt  time.Time                `json:"account_event_at,omitzero"`
+	LastObservedAt  time.Time                `json:"last_observed_at,omitzero"`
+	QuotaResetAt    time.Time                `json:"quota_reset_at,omitzero"`
+	NonQuota        *ModelFailureObservation `json:"non_quota_failure,omitempty"`
 	// IndependentState preserves a model's own cooldown beneath an
 	// auth-level credential-quota layer so a restart cannot lose the
 	// distinction and quota restoration keeps reinstate-exactly semantics.

@@ -87,6 +87,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		originalTranslated = helps.PreserveCodexOpenAIResponsesInclude(originalTranslated, originalPayload, from)
 		helps.PreserveCodexOpenAIResponsesIncludeDoc(doc, req.Payload, from)
 	}
+	if shouldNormalizeCodexInputAudioToDataURL(ctx, auth, baseURL, opts.Headers) {
+		originalTranslated = helps.NormalizeCodexInputAudio(originalTranslated)
+		helps.NormalizeCodexInputAudioDoc(doc)
+	}
 	if !nativeAPI {
 		normalizeCodexOutputBudgetDoc(doc)
 	}
@@ -99,6 +103,11 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts, auth))
+	if !nativeAPI {
+		_ = doc.Delete("previous_response_id")
+		normalizeCodexHTTPOptionsDoc(doc, true)
+	}
+	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
 	if !nativeAPI {
 		_ = doc.Delete("previous_response_id")

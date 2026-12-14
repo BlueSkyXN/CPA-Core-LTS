@@ -26,9 +26,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		authID = auth.ID
 	}
 	log.Debugf("Executing Codex Websockets stream request with auth ID: %s, model: %s", authID, req.Model)
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
 	if opts.Alt == "responses/compact" {
 		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming not supported for /responses/compact"}
@@ -65,8 +63,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
 	ctx = reporter.DiagnosticsContext(ctx)
 	var replayScope codexReasoningReplayScope
+	fellBackToHTTP := false
 	defer func() {
-		if !isCodexModelFallbackBlockedError(err) {
+		if !fellBackToHTTP && !isCodexModelFallbackBlockedError(err) {
 			reporter.TrackFailure(ctx, &err)
 		}
 	}()
@@ -182,6 +181,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	var upstreamHeaders http.Header
 	if respHS != nil {
 		upstreamHeaders = respHS.Header.Clone()
+		if !cliproxyexecutor.DownstreamWebsocket(ctx) {
+			stripWebsocketUpgradeResponseHeaders(upstreamHeaders)
+		}
 	}
 	if errDial != nil {
 		if cliproxyexecutor.IsUpstreamWebsocketTurnError(errDial) {
@@ -192,15 +194,17 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		if sess != nil {
 			sess.cancelActiveConnection(handshakeErr)
 		}
+		if opts.ExecutionLifecycle == nil && !cliproxyexecutor.DownstreamWebsocket(ctx) && shouldFallbackCodexHTTPOnDialFailure(respHS) {
+			fellBackToHTTP = true
+			unlockStreamSession()
+			return e.CodexExecutor.ExecuteStream(ctx, auth, req, opts)
+		}
 		unlockStreamSession()
 		if status == http.StatusUpgradeRequired {
-			if opts.ExecutionLifecycle != nil || cliproxyexecutor.DownstreamWebsocket(ctx) {
-				if cliproxyexecutor.UpstreamAttempted(dialCtx) {
-					cliproxyexecutor.MarkUpstreamAttempt(ctx)
-				}
-				return nil, handshakeErr
+			if cliproxyexecutor.UpstreamAttempted(dialCtx) {
+				cliproxyexecutor.MarkUpstreamAttempt(ctx)
 			}
-			return e.CodexExecutor.ExecuteStream(ctx, auth, req, opts)
+			return nil, handshakeErr
 		}
 		if cliproxyexecutor.UpstreamAttempted(dialCtx) {
 			cliproxyexecutor.MarkUpstreamAttempt(ctx)
@@ -247,7 +251,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	prepared.sessionReceipt = sess.sessionInstructions.Sent(connection.conn, prepared.sessionInstructions)
 	cliproxyexecutor.MarkUpstreamAttempt(ctx)
 	reporter.ObserveUpstreamWebsocketRequestTo(wsReqBody, wsURL, actualSessionHeader)
-	if errSend := writeCodexWebsocketMessage(sess, connection.conn, wsReqBody); errSend != nil {
+	if errSend := writeCodexWebsocketRequest(ctx, sess, connection.conn, closer, wsReqBody); errSend != nil {
 		reporter.ObserveWebsocketSendFailure()
 		errSend = mapCodexWebsocketWriteError(sess, connection.conn, errSend)
 		helps.RecordAPIWebsocketError(ctx, e.cfg, "send", errSend)
@@ -1070,6 +1074,10 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 		originalTranslated = helps.PreserveCodexOpenAIResponsesInclude(originalTranslated, originalPayload, from)
 		helps.PreserveCodexOpenAIResponsesIncludeDoc(doc, req.Payload, from)
 	}
+	if shouldNormalizeCodexInputAudioToDataURL(ctx, auth, baseURL, opts.Headers) {
+		originalTranslated = helps.NormalizeCodexInputAudio(originalTranslated)
+		helps.NormalizeCodexInputAudioDoc(doc)
+	}
 	if !nativeAPI {
 		normalizeCodexOutputBudgetDoc(doc)
 	}
@@ -1083,6 +1091,9 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	hasExplicitInstructions := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", baseModel, to.String(), "", originalTranslated, req, opts, auth))
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+	if !nativeAPI && !cliproxyexecutor.DownstreamWebsocket(ctx) && codexHTTPToWebsocketsEnabled(auth) {
+		normalizeCodexHTTPOptionsDoc(doc, true)
+	}
 	// Do not let a built-in empty default become caller-provided on the next turn.
 	hadUnconfiguredInstructions := doc.Get("instructions").Exists()
 	if !nativeAPI {

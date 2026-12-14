@@ -263,6 +263,13 @@ upstream:
         # When fallback occurs, translated OpenAI Chat Completions and Responses payloads report
         # the actual serving model and attach structured fallback metadata.
         server-side-fallback: false
+        # Compress request bodies of 4096 bytes or more sent to https://api.anthropic.com
+        # with gzip, matching Claude Code; gzip is the only request encoding Anthropic
+        # accepts (zstd is rejected with 400, br with 415). Custom base URLs (Kimi,
+        # gateways) are never compressed, and payloads that do not shrink stay plaintext.
+        # A 415, or a 400 whose error names the encoding, is retried once uncompressed.
+        # Default: false.
+        upstream-request-compression: false
         # When true, globally disable Claude request cloaking (the Claude Code CLI disguise and
         # system prompt replacement), so the original system prompt is passed through to Claude as-is.
         # Individual credentials can still override this: a claude-api-key entry via its "cloak.mode",
@@ -731,6 +738,8 @@ oauth:
         aistudio:
             # When true, enable authentication for the WebSocket API (/v1/ws).
             ws-auth: true
+        # Per-account transport flags belong in the OAuth JSON file, not in this section:
+        # "websockets": true for downstream WebSockets, "http_to_websockets": true for HTTP.
         codex:
             # SIWC OAuth 和 API 请求使用的客户端标识。
             signin-with-chatgpt-identifier: "CLIProxyAPI"
@@ -1015,7 +1024,8 @@ config-version: 8
 #           #   enabled: false                # opt this key out while the group stays pooled
 #           disable-codex-cloaking: false # optional: true disables cloaking; OAuth provider settings do not apply here
 #           alpha-search: false # optional: allow this key to serve /v1/alpha/search via base-url + /alpha/search
-#           websockets: false # optional: use the Codex upstream WebSocket transport
+#           websockets: false # optional: use the Codex upstream WebSocket transport for downstream WebSocket requests
+#           http-to-websockets: false # optional: convert downstream HTTP requests to the Codex upstream WebSocket transport
 #
 #   # Claude API keys
 #

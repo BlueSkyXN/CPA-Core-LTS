@@ -952,10 +952,22 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
 		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, attemptProviderFromError(lastErr), lastErr, normalized) {
 			if result, ok, errCredits := m.tryAntigravityCreditsExecuteStream(ctx, req, opts); errCredits != nil {
+				if isTerminalRequestStopErrorForProvider("antigravity", errCredits) ||
+					isTOSViolationErrorForProvider("antigravity", errCredits) ||
+					(!IsRequestScopedContinueError(errCredits) && isAntigravityValidationRequiredError(errCredits)) {
+					return nil, unwrapStoppedStreamError(errCredits)
+				}
+				errCredits = unwrapExecutionBoundaryError(errCredits)
+				if pinnedThread {
+					errCredits = claudeThreadReplayError(errCredits)
+				}
+				var bootstrapErr *streamBootstrapError
+				if errors.As(errCredits, &bootstrapErr) && bootstrapErr != nil {
+					return streamErrorResult(bootstrapErr.Headers(), errCredits), nil
+				}
 				return nil, errCredits
 			} else if ok {
 				return result, nil
-			} else {
 			}
 		}
 		if !m.HomeEnabled() {

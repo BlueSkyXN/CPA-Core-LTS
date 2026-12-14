@@ -337,10 +337,6 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 
 	if savedCodexMetadata != nil {
 		auth.Metadata = savedCodexMetadata
-		if auth.CodexRefreshPatch != nil {
-			auth.CodexRefreshPatch = nil
-			auth.Storage = nil
-		}
 		if disabled, ok := savedCodexMetadata["disabled"].(bool); ok {
 			auth.Disabled = disabled
 		}
@@ -361,6 +357,7 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 	if err = s.uploadAuth(ctx, path); err != nil {
 		return "", err
 	}
+	auth.CommitCodexRefresh()
 	if legacyPath := cliproxyauth.LegacyExtensionlessAuthPath(auth, path, s.authDir, origFileName); legacyPath != "" {
 		remoteDeleted := true
 		if s.client != nil || s.deleteObjectFn != nil {

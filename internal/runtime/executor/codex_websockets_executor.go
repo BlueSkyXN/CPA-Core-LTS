@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -38,14 +37,14 @@ func NewCodexWebsocketsExecutor(cfg *config.Config) *CodexWebsocketsExecutor {
 	}
 }
 
-// CodexAutoExecutor routes Codex requests to the websocket transport when the selected auth enables
-// websockets and either:
-//  1. The downstream transport is websocket, or
-//  2. codex.outbound.transport selects websocket for an HTTP request (always, or in auto mode once
-//     the payload reaches the configured threshold).
+// CodexAutoExecutor routes Codex requests to the websocket transport when:
+//  1. The downstream transport is websocket and the selected auth enables websockets, or
+//  2. The downstream transport is non-websocket (HTTP) and either the selected auth enables
+//     http_to_websockets or the selected auth enables websockets while codex.outbound.transport
+//     selects websocket (always, or in auto mode once the payload reaches the configured threshold).
 //
 // Otherwise it uses the HTTP implementation. The default outbound transport, follow, keeps HTTP
-// downstream requests on HTTP.
+// downstream requests on HTTP unless http_to_websockets is set on the auth.
 type CodexAutoExecutor struct {
 	httpExec *CodexExecutor
 	wsExec   *CodexWebsocketsExecutor
@@ -156,18 +155,24 @@ func (e *CodexAutoExecutor) UpstreamDisconnectChan(sessionID string) <-chan erro
 }
 
 // useUpstreamWebsocket reports whether a request should use the upstream websocket transport.
-// Websocket sessions keep following the credential's websockets attribute. HTTP requests use it
-// only when codex.outbound.transport selects websocket, always or in auto mode once the payload
-// reaches the threshold. Compact requests stay on HTTP: the websocket executor delegates them to
-// HTTP anyway.
+// Image requests stay on HTTP. Websocket sessions follow the credential's websockets attribute.
+// HTTP requests use upstream websockets when either the credential enables http_to_websockets or
+// the credential enables websockets and codex.outbound.transport selects websocket (always, or in
+// auto mode once the payload reaches the threshold). Compact requests stay on HTTP.
 func (e *CodexAutoExecutor) useUpstreamWebsocket(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
-	if !codexWebsocketsEnabled(auth) {
+	if isCodexOpenAIImageRequest(opts) {
 		return false
 	}
 	if cliproxyexecutor.DownstreamWebsocket(ctx) {
-		return true
+		return codexWebsocketsEnabled(auth)
 	}
 	if opts.Alt == "responses/compact" || cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
+		return false
+	}
+	if codexHTTPToWebsocketsEnabled(auth) {
+		return true
+	}
+	if !codexWebsocketsEnabled(auth) {
 		return false
 	}
 	var outbound config.CodexOutboundConfig
@@ -192,36 +197,62 @@ func (e *CodexAutoExecutor) useUpstreamWebsocket(ctx context.Context, auth *clip
 	return true
 }
 
+func codexShouldUseWebsockets(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) bool {
+	if isCodexOpenAIImageRequest(opts) {
+		return false
+	}
+	if cliproxyexecutor.DownstreamWebsocket(ctx) {
+		return codexWebsocketsEnabled(auth)
+	}
+	return codexHTTPToWebsocketsEnabled(auth)
+}
+
 func codexWebsocketsEnabled(auth *cliproxyauth.Auth) bool {
-	if auth == nil {
+	return codexAuthBoolFlag(auth, "websockets")
+}
+
+func codexHTTPToWebsocketsEnabled(auth *cliproxyauth.Auth) bool {
+	return codexAuthBoolFlag(auth, cliproxyauth.AttributeHTTPToWebsockets)
+}
+
+func codexAuthBoolFlag(auth *cliproxyauth.Auth, key string) bool {
+	enabled, _ := auth.BoolOption(key)
+	return enabled
+}
+
+func shouldFallbackCodexHTTPOnDialFailure(respHS *http.Response) bool {
+	if respHS == nil {
 		return false
 	}
-	if len(auth.Attributes) > 0 {
-		if raw := strings.TrimSpace(auth.Attributes["websockets"]); raw != "" {
-			parsed, errParse := strconv.ParseBool(raw)
-			if errParse == nil {
-				return parsed
-			}
-		}
-	}
-	if len(auth.Metadata) == 0 {
-		return false
-	}
-	raw, ok := auth.Metadata["websockets"]
-	if !ok || raw == nil {
-		return false
-	}
-	switch v := raw.(type) {
-	case bool:
-		return v
-	case string:
-		parsed, errParse := strconv.ParseBool(strings.TrimSpace(v))
-		if errParse == nil {
-			return parsed
-		}
+	switch respHS.StatusCode {
+	case http.StatusUpgradeRequired,
+		http.StatusNotFound,
+		http.StatusMethodNotAllowed,
+		http.StatusNotImplemented,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable:
+		return true
 	default:
+		return false
 	}
-	return false
+}
+
+func stripWebsocketUpgradeResponseHeaders(headers http.Header) {
+	if headers == nil {
+		return
+	}
+	for _, value := range headers.Values("Connection") {
+		for name := range strings.SplitSeq(value, ",") {
+			headers.Del(strings.TrimSpace(name))
+		}
+	}
+	headers.Del("Upgrade")
+	headers.Del("Connection")
+	for key := range headers {
+		if strings.HasPrefix(strings.ToLower(key), "sec-websocket-") {
+			headers.Del(key)
+		}
+	}
 }
 
 // SupportsApplyPatch requires both selectable transports to support the tool.

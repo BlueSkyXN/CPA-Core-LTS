@@ -346,6 +346,9 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 				auth.Attributes[cliproxyauth.AttributePath] = path
 				auth.Attributes[cliproxyauth.AttributeSource] = path
 				auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourceFile
+				auth.Attributes[cliproxyauth.AttributePluginOwned] = "true"
+				cliproxyauth.InheritFileAuthKind(auth, metadata)
+				normalizePluginFileStoreAuthKind(auth)
 				if disabled {
 					auth.Disabled = true
 					auth.Status = cliproxyauth.StatusDisabled
@@ -357,8 +360,8 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 				if p, ok := metadata["proxy_url"].(string); ok && auth.ProxyURL == "" {
 					auth.ProxyURL = strings.TrimSpace(p)
 				}
-				if pref, ok := metadata["prefix"].(string); ok && auth.Prefix == "" {
-					auth.Prefix = strings.Trim(strings.TrimSpace(pref), "/")
+				if auth.Prefix == "" {
+					auth.Prefix = credentialPrefix(metadata, true)
 				}
 				if errWeight := cliproxyauth.ApplyAuthWeightMetadata(auth, metadata); errWeight != nil {
 					return nil, errWeight
@@ -391,20 +394,12 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 	if p, ok := metadata["proxy_url"].(string); ok {
 		proxyURL = strings.TrimSpace(p)
 	}
-	prefix := ""
-	if rawPrefix, ok := metadata["prefix"].(string); ok {
-		trimmed := strings.TrimSpace(rawPrefix)
-		trimmed = strings.Trim(trimmed, "/")
-		if trimmed != "" && !strings.Contains(trimmed, "/") {
-			prefix = trimmed
-		}
-	}
 	auth := &cliproxyauth.Auth{
 		ID:       id,
 		Provider: provider,
 		FileName: id,
 		Label:    s.labelFor(metadata),
-		Prefix:   prefix,
+		Prefix:   credentialPrefix(metadata, false),
 		ProxyURL: proxyURL,
 		Status:   status,
 		Disabled: disabled,
@@ -418,6 +413,9 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 		UpdatedAt:        info.ModTime(),
 		LastRefreshedAt:  time.Time{},
 		NextRefreshAfter: time.Time{},
+	}
+	if kind := cliproxyauth.ResolveFileAuthKind(auth); kind != "" {
+		auth.Attributes[cliproxyauth.AttributeAuthKind] = kind
 	}
 	if email, ok := metadata["email"].(string); ok && email != "" {
 		auth.Attributes["email"] = email
@@ -446,6 +444,15 @@ func parsePluginAuthFile(parser PluginAuthParser, req pluginapi.AuthParseRequest
 		return nil, handled, errParse
 	}
 	return []*cliproxyauth.Auth{auth}, true, nil
+}
+
+func normalizePluginFileStoreAuthKind(auth *cliproxyauth.Auth) {
+	if auth == nil || auth.Attributes == nil {
+		return
+	}
+	if kind := cliproxyauth.ResolveFileAuthKind(auth); kind != "" {
+		auth.Attributes[cliproxyauth.AttributeAuthKind] = kind
+	}
 }
 
 func compactPluginAuths(auths []*cliproxyauth.Auth) []*cliproxyauth.Auth {

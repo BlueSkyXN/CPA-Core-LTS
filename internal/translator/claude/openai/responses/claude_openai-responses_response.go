@@ -919,14 +919,24 @@ func (st *claudeToResponsesState) finalizeAssistantMessageWithStatus(status stri
 	return out
 }
 
-func newClaudeToResponsesState(requestJSON []byte, toolSearch bool) *claudeToResponsesState {
+func newClaudeToResponsesState(requestJSON []byte, toolSearch, inlineAdditionalTools bool) *claudeToResponsesState {
 	root := util.ParseGJSONBytesNoCopy(bytes.Clone(requestJSON))
-	winners := responsesToolWinners(root, toolSearch)
+	var winners map[string]responsesToolDescriptor
+	var toolNames claudeToolNames
+	if inlineAdditionalTools {
+		descriptors := responsesToolDescriptors(root, toolSearch)
+		firstConversationIdx := responsesFirstConversationItemIndex(root)
+		winners = responsesActiveToolWinnersForRequest(root, descriptors, firstConversationIdx)
+		toolNames = buildClaudeToolNames(root, toolSearch)
+	} else {
+		winners = responsesToolWinners(root, toolSearch)
+		toolNames = buildClaudeToolNamesWithWinners(root, winners, toolSearch)
+	}
 	return &claudeToResponsesState{
 		ToolSearch:              toolSearch,
 		RequestEcho:             extractResponsesRequestEcho(root),
 		ToolWinners:             winners,
-		ToolNames:               buildClaudeToolNamesWithWinners(root, winners, toolSearch),
+		ToolNames:               toolNames,
 		ApplyPatchCalls:         make(map[string]*translatorcommon.ApplyPatchCallState),
 		FuncItemAdded:           make(map[int]bool),
 		FuncArgsSent:            make(map[int]int),
@@ -964,7 +974,7 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 		return frames
 	}
 	if *param == nil {
-		*param = newClaudeToResponsesState(pickRequestJSON(originalRequestRawJSON, requestRawJSON), ClientToolSearchEnabledFor(ctx))
+		*param = newClaudeToResponsesState(pickRequestJSON(originalRequestRawJSON, requestRawJSON), ClientToolSearchEnabledFor(ctx), inlineAdditionalToolsFor(ctx))
 	}
 	st := (*param).(*claudeToResponsesState)
 	if st.ToolInputError() != nil || st.CompletedEmitted {
@@ -1752,7 +1762,7 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, modelN
 	}
 
 	reqBytes := pickRequestJSON(originalRequestRawJSON, requestRawJSON)
-	st := newClaudeToResponsesState(reqBytes, ClientToolSearchEnabledFor(ctx))
+	st := newClaudeToResponsesState(reqBytes, ClientToolSearchEnabledFor(ctx), inlineAdditionalToolsFor(ctx))
 	if param != nil {
 		*param = st
 	}
