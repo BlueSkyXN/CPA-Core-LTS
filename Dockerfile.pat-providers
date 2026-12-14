@@ -18,14 +18,14 @@ COPY scripts/package-pat-providers.py ./scripts/package-pat-providers.py
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
-RUN mkdir -p /native && CGO_ENABLED=1 go build -buildvcs=false \
+RUN mkdir -p /native && CGO_ENABLED=1 go build -buildvcs=false -trimpath \
     -ldflags="-s -w -X main.ProductName=sky-cpa-core-lts -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${BUILD_DATE}" \
     -o /native/sky-cpa-core-lts ./cmd/server
-RUN cd examples/plugin/codebuddy/go && CGO_ENABLED=1 go build -buildvcs=false -buildmode=c-shared -o /native/cpa-provider-codebuddy.so .
-RUN cd examples/plugin/copilot/go && CGO_ENABLED=1 go build -buildvcs=false -buildmode=c-shared -o /native/cpa-provider-copilot.so .
-RUN cd examples/plugin/ollama-cloud/go && CGO_ENABLED=1 go build -buildvcs=false -buildmode=c-shared -o /native/cpa-provider-ollama-cloud.so .
-RUN cd examples/plugin/qoder/go && CGO_ENABLED=1 go build -buildvcs=false -buildmode=c-shared -o /native/cpa-provider-qoder.so .
-RUN cd examples/plugin/zcode-coding-plan/go && CGO_ENABLED=1 go build -buildvcs=false -buildmode=c-shared -o /native/zcode-coding-plan.so .
+RUN cd examples/plugin/codebuddy/go && CGO_ENABLED=1 go build -buildvcs=false -trimpath -buildmode=c-shared -ldflags="-s -w" -o /native/cpa-provider-codebuddy.so .
+RUN cd examples/plugin/copilot/go && CGO_ENABLED=1 go build -buildvcs=false -trimpath -buildmode=c-shared -ldflags="-s -w" -o /native/cpa-provider-copilot.so .
+RUN cd examples/plugin/ollama-cloud/go && CGO_ENABLED=1 go build -buildvcs=false -trimpath -buildmode=c-shared -ldflags="-s -w" -o /native/cpa-provider-ollama-cloud.so .
+RUN cd examples/plugin/qoder/go && CGO_ENABLED=1 go build -buildvcs=false -trimpath -buildmode=c-shared -ldflags="-s -w" -o /native/cpa-provider-qoder.so .
+RUN cd examples/plugin/zcode-coding-plan/go && CGO_ENABLED=1 go build -buildvcs=false -trimpath -buildmode=c-shared -ldflags="-s -w" -o /native/zcode-coding-plan.so .
 
 FROM native AS packages
 ARG TARGETARCH
