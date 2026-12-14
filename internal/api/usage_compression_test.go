@@ -159,4 +159,31 @@ func TestUsageCompressionBoundaries(t *testing.T) {
 			t.Fatal(w.Code)
 		}
 	})
+	t.Run("aborted-mid-stream-omits-gzip-trailer", func(t *testing.T) {
+		r := gin.New()
+		r.GET("/usage/export", usageCompression(), func(c *gin.Context) {
+			c.Header("Content-Type", "application/json; charset=utf-8")
+			c.Status(http.StatusOK)
+			_, _ = c.Writer.WriteString(`{"version":3,"usage":{"apis":` + strings.Repeat(" ", 2048))
+			_ = c.Error(io.ErrShortWrite)
+			c.Abort()
+		})
+		req := httptest.NewRequest("GET", "/usage/export", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Header().Get("Content-Encoding") != "gzip" {
+			t.Fatalf("expected gzip header, got %v", w.Header())
+		}
+		gr, err := gzip.NewReader(bytes.NewReader(w.Body.Bytes()))
+		if err == nil {
+			_, err = io.ReadAll(gr)
+			if closeErr := gr.Close(); err == nil {
+				err = closeErr
+			}
+		}
+		if err == nil {
+			t.Fatal("aborted compressed stream unexpectedly terminated with a valid gzip EOF trailer")
+		}
+	})
 }

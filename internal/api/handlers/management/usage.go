@@ -2,6 +2,7 @@ package management
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/usage"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	log "github.com/sirupsen/logrus"
 )
 
 type usageExportPayload struct {
@@ -55,19 +57,44 @@ func (h *Handler) GetUsageStatistics(c *gin.Context) {
 
 // ExportUsageStatistics returns all retained details and their matching aggregates.
 func (h *Handler) ExportUsageStatistics(c *gin.Context) {
+	ctx := context.Background()
+	if c.Request != nil {
+		ctx = c.Request.Context()
+		if err := ctx.Err(); err != nil {
+			_ = c.Error(err)
+			c.Abort()
+			return
+		}
+	}
+
 	var snapshot usage.StatisticsSnapshot
 	var evicted uint64
 	if h != nil && h.usageStats != nil {
 		snapshot, evicted = h.usageStats.ExportSnapshotReadOnly()
 	}
-	c.Header("Content-Type", "application/json; charset=utf-8")
-	c.Status(http.StatusOK)
-	_ = writeUsageExportJSON(c.Writer, usageExportPayload{
+
+	payload := usageExportPayload{
 		EvictedDetails: evicted,
 		Version:        usage.CanonicalExportVersion,
 		ExportedAt:     time.Now().UTC(),
 		Usage:          snapshot,
-	})
+	}
+
+	c.Header("Content-Type", "application/json; charset=utf-8")
+	c.Status(http.StatusOK)
+	if err := writeUsageExportJSONContext(ctx, c.Writer, payload); err != nil {
+		_ = c.Error(err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			log.WithError(err).Debug("usage export aborted: client disconnected")
+		} else {
+			log.WithError(err).Warn("failed to stream usage export")
+		}
+		if !c.Writer.Written() {
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "failed to export usage statistics"})
+			return
+		}
+		c.Abort()
+	}
 }
 
 // ImportUsageStatistics merges a previously exported usage snapshot into memory.

@@ -3,6 +3,7 @@ package management
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -145,5 +146,193 @@ func TestUsageManagementStreamingExportConcurrentWritesAndRoundTrip(t *testing.T
 	hTarget.ImportUsageStatistics(cImp2)
 	if wImp2.Code != http.StatusOK || !strings.Contains(wImp2.Body.String(), `"added":0`) {
 		t.Fatalf("duplicate re-import = %d %s, want added:0", wImp2.Code, wImp2.Body.String())
+	}
+}
+
+type failingGinResponseWriter struct {
+	gin.ResponseWriter
+	limit   int
+	written int
+	err     error
+	onWrite func(totalWritten int)
+	buf     bytes.Buffer
+}
+
+func (w *failingGinResponseWriter) Write(p []byte) (int, error) {
+	if w.limit >= 0 && w.written+len(p) > w.limit {
+		allowed := w.limit - w.written
+		if allowed > 0 {
+			_, _ = w.buf.Write(p[:allowed])
+			w.written += allowed
+		}
+		return allowed, w.err
+	}
+	_, _ = w.buf.Write(p)
+	w.written += len(p)
+	if w.onWrite != nil {
+		w.onWrite(w.written)
+	}
+	return len(p), nil
+}
+
+func (w *failingGinResponseWriter) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
+
+func (w *failingGinResponseWriter) Written() bool {
+	return w.written > 0
+}
+
+func seedLargeUsageStats(n int) *usage.RequestStatistics {
+	stats := usage.NewRequestStatistics()
+	base := time.Date(2026, 12, 14, 1, 0, 0, 123456789, time.UTC)
+	for i := 0; i < n; i++ {
+		var fail coreusage.Failure
+		if i%10 == 0 {
+			fail = coreusage.Failure{
+				StatusCode: http.StatusBadGateway,
+				Code:       "upstream_502",
+			}
+		}
+		stats.Record(context.Background(), coreusage.Record{
+			APIKey:      "sk-export-err-test",
+			Model:       "gemini-4-argon",
+			Source:      "acct-stream",
+			AuthIndex:   "idx-stream",
+			RequestedAt: base.Add(time.Duration(i) * time.Nanosecond),
+			Failed:      i%10 == 0,
+			Fail:        fail,
+			Detail: coreusage.Detail{
+				InputTokens:         100,
+				OutputTokens:        25,
+				CachedTokens:        10,
+				CacheReadTokens:     10,
+				CacheCreationTokens: 5,
+				TotalTokens:         125,
+			},
+		})
+	}
+	return stats
+}
+
+func TestUsageManagementStreamingExportWriteFailureDisconnectAndIntegrity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	usage.SetStatisticsEnabled(true)
+
+	// 1. Mid-stream write failure (>64 KiB payload) surfaces on gin.Context, aborts, and never writes valid closing JSON.
+	stats := seedLargeUsageStats(800)
+	h := &Handler{usageStats: stats}
+	injectedErr := errors.New("simulated broken pipe")
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v0/management/usage/export", nil)
+	fw := &failingGinResponseWriter{
+		ResponseWriter: c.Writer,
+		limit:          70 * 1024,
+		err:            injectedErr,
+	}
+	c.Writer = fw
+	h.ExportUsageStatistics(c)
+
+	if len(c.Errors) == 0 || !errors.Is(c.Errors[0].Err, injectedErr) {
+		t.Fatalf("expected injected write error on gin context, got %v", c.Errors)
+	}
+	if !c.IsAborted() {
+		t.Fatalf("expected gin context to be aborted on write error")
+	}
+	var check usageExportPayload
+	if err := json.Unmarshal(fw.buf.Bytes(), &check); err == nil {
+		t.Fatalf("truncated export unexpectedly parsed as valid JSON (%d bytes)", fw.buf.Len())
+	}
+
+	// 2. Client already disconnected before export begins: aborts with context.Canceled and writes 0 bytes.
+	ctxCanceled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	recCancel := httptest.NewRecorder()
+	cCancel, _ := gin.CreateTestContext(recCancel)
+	cCancel.Request = httptest.NewRequest(http.MethodGet, "/v0/management/usage/export", nil).WithContext(ctxCanceled)
+	h.ExportUsageStatistics(cCancel)
+	if len(cCancel.Errors) == 0 || !errors.Is(cCancel.Errors[0].Err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on pre-canceled request, got %v", cCancel.Errors)
+	}
+	if !cCancel.IsAborted() {
+		t.Fatalf("expected pre-canceled export to abort")
+	}
+	if recCancel.Body.Len() != 0 {
+		t.Fatalf("expected 0 body bytes for pre-canceled export, got %d", recCancel.Body.Len())
+	}
+
+	// 3. Client disconnects mid-stream: write loop observes ctx.Err(), aborts, and leaves JSON incomplete.
+	ctxMid, cancelMid := context.WithCancel(context.Background())
+	defer cancelMid()
+	recMid := httptest.NewRecorder()
+	cMid, _ := gin.CreateTestContext(recMid)
+	cMid.Request = httptest.NewRequest(http.MethodGet, "/v0/management/usage/export", nil).WithContext(ctxMid)
+	fwMid := &failingGinResponseWriter{
+		ResponseWriter: cMid.Writer,
+		limit:          -1,
+		onWrite: func(total int) {
+			if total >= 64*1024 {
+				cancelMid()
+			}
+		},
+	}
+	cMid.Writer = fwMid
+	h.ExportUsageStatistics(cMid)
+	if len(cMid.Errors) == 0 || !errors.Is(cMid.Errors[0].Err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on mid-stream disconnect, got %v", cMid.Errors)
+	}
+	if !cMid.IsAborted() {
+		t.Fatalf("expected mid-stream disconnect to abort")
+	}
+	if err := json.Unmarshal(fwMid.buf.Bytes(), &check); err == nil {
+		t.Fatalf("mid-stream canceled export unexpectedly parsed as valid JSON (%d bytes)", fwMid.buf.Len())
+	}
+
+	// 4. Streaming export integrity: matches standard json.Marshal output semantically across all fields & details.
+	snap, evicted := stats.ExportSnapshotReadOnly()
+	fixedNow := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	payload := usageExportPayload{
+		EvictedDetails: evicted,
+		Version:        usage.CanonicalExportVersion,
+		ExportedAt:     fixedNow,
+		Usage:          snap,
+	}
+	var streamed bytes.Buffer
+	if err := writeUsageExportJSON(&streamed, payload); err != nil {
+		t.Fatalf("writeUsageExportJSON failed: %v", err)
+	}
+	var fromStream, fromStd usageExportPayload
+	if err := json.Unmarshal(streamed.Bytes(), &fromStream); err != nil {
+		t.Fatalf("streamed JSON invalid: %v", err)
+	}
+	stdBytes, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("std json.Marshal failed: %v", err)
+	}
+	if err := json.Unmarshal(stdBytes, &fromStd); err != nil {
+		t.Fatalf("std JSON invalid: %v", err)
+	}
+	if fromStream.Version != fromStd.Version ||
+		fromStream.EvictedDetails != fromStd.EvictedDetails ||
+		fromStream.Usage.TotalRequests != fromStd.Usage.TotalRequests ||
+		fromStream.Usage.SuccessCount != fromStd.Usage.SuccessCount ||
+		fromStream.Usage.FailureCount != fromStd.Usage.FailureCount ||
+		fromStream.Usage.TotalTokens != fromStd.Usage.TotalTokens {
+		t.Fatalf("streamed summary mismatch: got=%+v want=%+v", fromStream.Usage, fromStd.Usage)
+	}
+	gotDetails := fromStream.Usage.APIs["sk-export-err-test"].Models["gemini-4-argon"].Details
+	wantDetails := fromStd.Usage.APIs["sk-export-err-test"].Models["gemini-4-argon"].Details
+	if len(gotDetails) != len(wantDetails) || len(gotDetails) != 800 {
+		t.Fatalf("details len = %d, want 800", len(gotDetails))
+	}
+	for i := range wantDetails {
+		if !gotDetails[i].Timestamp.Equal(wantDetails[i].Timestamp) ||
+			gotDetails[i].Failed != wantDetails[i].Failed ||
+			gotDetails[i].FailureReason != wantDetails[i].FailureReason ||
+			gotDetails[i].FailureStatus != wantDetails[i].FailureStatus ||
+			gotDetails[i].Tokens != wantDetails[i].Tokens {
+			t.Fatalf("detail[%d] mismatch:\ngot:  %+v\nwant: %+v", i, gotDetails[i], wantDetails[i])
+		}
 	}
 }

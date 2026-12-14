@@ -3,6 +3,7 @@ package management
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"sort"
@@ -18,8 +19,28 @@ import (
 // writeUsageExportJSON streams a canonical usage export payload directly to w
 // without materializing a single multi-hundred-megabyte JSON byte buffer.
 func writeUsageExportJSON(w io.Writer, payload usageExportPayload) error {
+	return writeUsageExportJSONContext(context.Background(), w, payload)
+}
+
+func writeUsageExportJSONContext(ctx context.Context, w io.Writer, payload usageExportPayload) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	bw := bufio.NewWriterSize(w, 64<<10)
 	var err error
+	checkCtx := func() bool {
+		if err != nil {
+			return false
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+			return false
+		}
+		return true
+	}
 	writeStr := func(s string) {
 		if err != nil {
 			return
@@ -132,6 +153,9 @@ func writeUsageExportJSON(w io.Writer, payload usageExportPayload) error {
 					} else {
 						writeStr("[")
 						for di := range modelSnap.Details {
+							if di&63 == 0 && !checkCtx() {
+								break
+							}
 							if di > 0 {
 								writeStr(",")
 							}
@@ -141,6 +165,12 @@ func writeUsageExportJSON(w io.Writer, payload usageExportPayload) error {
 								break
 							}
 							writeBytes(rawDetail)
+							if err != nil {
+								break
+							}
+						}
+						if err != nil {
+							return err
 						}
 						writeStr("]")
 					}
@@ -160,6 +190,9 @@ func writeUsageExportJSON(w io.Writer, payload usageExportPayload) error {
 	writeInt64Map(payload.Usage.TokensByDay)
 	writeStr(`,"tokens_by_hour":`)
 	writeInt64Map(payload.Usage.TokensByHour)
+	if !checkCtx() {
+		return err
+	}
 	writeStr("}}")
 	if err != nil {
 		return err
