@@ -127,7 +127,7 @@ This removes the plugin-local `Unsupported message role` failure for system mess
 
 ### Reasoning display compatibility
 
-With the matching Core source, `reasoning.summary: "auto"` in Responses (including summary-only requests) is translated to `thinking.display: "summarized"`. Built-in GLM models accept this effective display control locally and omit it from the upstream request. Chat's non-`none` effort retains Core's existing implicit request for visible reasoning. Native Messages may send `thinking: {"type":"enabled","display":"summarized"}`. Effort, enabled thinking and boolean `clear_thinking` are preserved.
+With the matching Core source, `reasoning.summary: "auto"` in Responses (including summary-only requests) is translated to `thinking.display: "summarized"`. Built-in GLM models accept effective `thinking.display: "summarized"` and `"updates"` locally and omit `display` from the upstream request. Chat's non-`none` effort retains Core's existing implicit request for visible reasoning. Native Messages may send `thinking: {"type":"enabled","display":"summarized"}` or `thinking: {"type":"adaptive","display":"updates"}`. Effort, enabled thinking and boolean `clear_thinking` are preserved.
 
 Public thinking text returned by the provider stays separate from the final answer:
 

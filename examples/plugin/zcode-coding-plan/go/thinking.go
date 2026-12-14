@@ -107,7 +107,7 @@ func applyThinkingControls(body, original map[string]any) error {
 					return problem(400, "invalid_request", "thinking.display must be a string")
 				}
 				switch display {
-				case "summarized":
+				case "summarized", "updates":
 					// Core maps public thinking text to the client's reasoning channel.
 				case "omitted":
 					return problem(400, "unsupported_parameter", "Hiding reasoning summary is not supported by this provider")

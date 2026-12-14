@@ -167,27 +167,29 @@ func TestCustomModelDoesNotAdvertiseUnverifiedThinking(t *testing.T) {
 
 func TestThinkingSummaryDisplay(t *testing.T) {
 	for _, model := range builtinModels {
-		for _, effort := range append([]string{""}, builtinThinkingLevels...) {
-			for _, clear := range []bool{false, true} {
-				body := map[string]any{"model": model, "max_tokens": 100, "messages": []any{map[string]any{"role": "user", "content": "hello"}}, "thinking": map[string]any{"type": "adaptive", "display": "summarized", "clear_thinking": clear}}
-				if effort != "" {
-					body["output_config"] = map[string]any{"effort": effort}
-				}
-				result, err := transformExecution(executorRequest{Payload: encode(body)}, defaultConfig(), "session")
-				if err != nil {
-					t.Fatal(err)
-				}
-				think := result["thinking"].(map[string]any)
-				if len(think) != 2 || think["type"] != "enabled" || think["clear_thinking"] != clear {
-					t.Fatal("display leaked or effective thinking changed")
-				}
-				if effort != "" && result["reasoning_effort"] != effort {
-					t.Fatal("effort lost")
+		for _, display := range []string{"summarized", "updates"} {
+			for _, effort := range append([]string{""}, builtinThinkingLevels...) {
+				for _, clear := range []bool{false, true} {
+					body := map[string]any{"model": model, "max_tokens": 100, "messages": []any{map[string]any{"role": "user", "content": "hello"}}, "thinking": map[string]any{"type": "adaptive", "display": display, "clear_thinking": clear}}
+					if effort != "" {
+						body["output_config"] = map[string]any{"effort": effort}
+					}
+					result, err := transformExecution(executorRequest{Payload: encode(body)}, defaultConfig(), "session")
+					if err != nil {
+						t.Fatalf("model=%s display=%s effort=%s clear=%v: %v", model, display, effort, clear, err)
+					}
+					think := result["thinking"].(map[string]any)
+					if len(think) != 2 || think["type"] != "enabled" || think["clear_thinking"] != clear {
+						t.Fatal("display leaked or effective thinking changed")
+					}
+					if effort != "" && result["reasoning_effort"] != effort {
+						t.Fatal("effort lost")
+					}
 				}
 			}
 		}
 	}
-	for _, original := range []string{`{"reasoning":{"summary":"auto"}}`, `{"reasoning":{"summary":"none"}}`, `{"thinking":{"type":"enabled","display":"omitted"}}`} {
+	for _, original := range []string{`{"reasoning":{"summary":"auto"}}`, `{"reasoning":{"summary":"none"}}`, `{"thinking":{"type":"enabled","display":"omitted"}}`, `{"thinking":{"type":"adaptive","display":"updates"}}`} {
 		body := []byte(`{"model":"glm-5.3","max_tokens":100,"messages":[{"role":"user","content":"hello"}]}`)
 		result, err := transformExecution(executorRequest{Payload: body, OriginalRequest: []byte(original)}, defaultConfig(), "session")
 		if err != nil || result["thinking"] != nil {
