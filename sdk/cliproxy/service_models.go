@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/googleultra"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
@@ -89,6 +90,9 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		if val, ok := a.Attributes["excluded_models"]; ok && strings.TrimSpace(val) != "" {
 			excluded = strings.Split(val, ",")
 		}
+	}
+	if provider == constant.GoogleUltra && !googleultra.IsConfigured(cfg) {
+		return modelRegistrationResult(s.unregisterModelsForAuthFenced(a, fence))
 	}
 	if handled, err := s.tryRegisterPluginModelsForAuthWithConfigFenced(ctx, cfg, a, fence, provider, authKind, excluded); handled {
 		return err
@@ -221,6 +225,8 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				applyModelNamespace(model, provider, model.ID, model.ID)
 			}
 		}
+	case constant.GoogleUltra:
+		models = registry.GetGoogleUltraModels()
 	case "meta":
 		models = registry.GetMetaModels()
 		if entry := resolveConfigMetaKeyForConfig(cfg, a); entry != nil {

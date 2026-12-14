@@ -65,6 +65,7 @@ type UsageReporter struct {
 	credentialSourceKnown      bool
 	usageProvenance            string
 	reasoning                  string
+	reasoningUpdated           bool
 	serviceTier                string
 	outboundTier               string
 	effectiveServiceTier       string
@@ -613,6 +614,29 @@ func (r *UsageReporter) ReasoningEffort() string {
 		return ""
 	}
 	return strings.TrimSpace(r.reasoning)
+}
+
+// SetCodexWebsocketMetadata keeps the source of the final effort for continuations.
+func (r *UsageReporter) SetCodexWebsocketMetadata(payload []byte) {
+	if r == nil {
+		return
+	}
+	r.reasoning, r.reasoningUpdated = thinking.ExtractCodexUsageEffort(payload)
+	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
+}
+
+// InheritCodexEffort applies and returns only an explicit update, never a baseline.
+func (r *UsageReporter) InheritCodexEffort(parentUpdate string) string {
+	if r == nil {
+		return parentUpdate
+	}
+	if r.reasoningUpdated {
+		return r.reasoning
+	}
+	if parentUpdate != "" {
+		r.reasoning = parentUpdate
+	}
+	return parentUpdate
 }
 
 func extractEffectiveServiceTier(payload []byte) string {
@@ -3003,10 +3027,10 @@ func ParseRequestImageDetails(requestPayload []byte, contentType ...string) *usa
 		ImageSize:      pick("image_size", "imageSize", "image_config.image_size", "image_config.imageSize", "generationConfig.imageConfig.imageSize", "generation_config.image_config.image_size", "request.generationConfig.imageConfig.imageSize", "request.generation_config.image_config.image_size", "parameters.sampleImageSize"),
 		AspectRatio:    pick("aspect_ratio", "aspectRatio", "image_config.aspect_ratio", "image_config.aspectRatio", "generationConfig.imageConfig.aspectRatio", "generation_config.image_config.aspect_ratio", "request.generationConfig.imageConfig.aspectRatio", "request.generation_config.image_config.aspect_ratio", "parameters.aspectRatio"),
 		Quality:        pick("quality"),
-		Background:     pick("background"),
-		OutputFormat:   pick("output_format"),
+		Background:     pick("background", "image_config.background", "generationConfig.imageConfig.background", "generation_config.image_config.background", "request.generationConfig.imageConfig.background", "request.generation_config.image_config.background"),
+		OutputFormat:   pick("output_format", "image_config.output_format"),
 		ResponseFormat: pick("response_format"),
-		MimeType:       pick("mime_type", "mimeType", "parameters.outputOptions.mimeType"),
+		MimeType:       pick("mime_type", "mimeType", "image_config.output_mime_type", "image_config.image_output_options.mime_type", "generationConfig.imageConfig.imageOutputOptions.mimeType", "generation_config.image_config.image_output_options.mime_type", "request.generationConfig.imageConfig.imageOutputOptions.mimeType", "request.generation_config.image_config.image_output_options.mime_type", "parameters.outputOptions.mimeType"),
 		InputFidelity:  pick("input_fidelity"),
 	}
 	if isEmptyImageDetails(out) {

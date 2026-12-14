@@ -260,10 +260,13 @@ func isConfirmedCanceledTerminalCredentialError(provider string, err error) bool
 }
 
 func shouldRecordCanceledUpstreamError(provider string, err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	if retryAfterFromError(err) != nil {
+		return true
+	}
+	if statusCodeFromError(err) == http.StatusTooManyRequests && isCredentialScopedError(err) {
 		return true
 	}
 	return isConfirmedCanceledTerminalCredentialError(provider, err)
@@ -1209,6 +1212,9 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		}
 		syncActiveAuth()
 		errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
+		if errIntercept == nil && !executorReportsAntigravityBusinessAttempt(executor) && (errStream == nil || hasUpstreamExecutionAttempt(errStream)) {
+			recordRequestExecutedAuth(execCtx, auth.ID)
+		}
 		durationStream := time.Since(startStream)
 		if errStream != nil {
 			if isHomeExecutorPluginUnavailableError(errStream) {
@@ -1264,6 +1270,9 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					streamResult, errStream = streamWithFlowSlot(attemptCtx, executor, auth, execReq, execOpts)
 					syncActiveAuth()
 					errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
+					if !executorReportsAntigravityBusinessAttempt(executor) && (errStream == nil || hasUpstreamExecutionAttempt(errStream)) {
+						recordRequestExecutedAuth(execCtx, auth.ID)
+					}
 					durationRetry := time.Since(startRetry)
 					if errStream != nil {
 						if errCtx := execCtx.Err(); errCtx != nil {

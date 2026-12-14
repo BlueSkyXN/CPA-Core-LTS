@@ -302,6 +302,7 @@ func baselineExecutorAuths() []*coreauth.Auth {
 		"claude",
 		constant.Gemini,
 		constant.GeminiInteractions,
+		constant.GoogleUltra,
 		"vertex",
 		"aistudio",
 		"antigravity",
@@ -392,6 +393,8 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 		s.registerExecutor(executor.NewGeminiExecutor(cfg))
 	case constant.GeminiInteractions:
 		s.registerExecutor(executor.NewGeminiInteractionsExecutor(cfg))
+	case constant.GoogleUltra:
+		s.registerExecutor(executor.NewGoogleUltraExecutor(cfg))
 	case "vertex":
 		s.registerExecutor(executor.NewGeminiVertexExecutor(cfg))
 	case "aistudio":
@@ -553,6 +556,26 @@ func shouldUpgradeOpenAICompatToPluginRefresh(existing, next coreauth.ProviderEx
 	return bareOpenAICompat
 }
 
+func normalizeModelsForRegistration(models []*ModelInfo) []*ModelInfo {
+	if len(models) == 0 {
+		return nil
+	}
+	normalized := make([]*ModelInfo, 0, len(models))
+	for _, model := range models {
+		if model == nil {
+			continue
+		}
+		modelID := strings.TrimSpace(model.ID)
+		if modelID == "" {
+			continue
+		}
+		clone := *model
+		clone.ID = modelID
+		normalized = append(normalized, &clone)
+	}
+	return normalized
+}
+
 // registerResolvedModelsForAuth (re)binds provider models in the global registry using the core auth ID as client identifier.
 // LTS model policy (oauth-model-policy + per-account model_policy) is applied here on the real model IDs,
 // before alias/prefix projection, so every registration path shares one evaluation.
@@ -568,6 +591,26 @@ func (s *Service) registerResolvedModelsForAuthFenced(a *coreauth.Auth, fence mo
 	return s.registerResolvedModelsForAuthWithConfigFenced(s.currentConfig(), a, fence, providerKey, models)
 }
 
+func (s *Service) registerResolvedModelsWithCandidatesForAuthFenced(a *coreauth.Auth, fence modelRegistrationFence, providerKey string, models, candidates []*ModelInfo) bool {
+	if a == nil || a.ID == "" {
+		return true
+	}
+	providerKey = strings.ToLower(strings.TrimSpace(providerKey))
+	if providerKey == "" {
+		return s.unregisterModelsForAuthFenced(a, fence)
+	}
+	normalizedModels := normalizeModelsForRegistration(models)
+	normalizedCandidates := normalizeModelsForRegistration(candidates)
+	if len(normalizedModels) == 0 && len(normalizedCandidates) == 0 {
+		return s.unregisterModelsForAuthFenced(a, fence)
+	}
+	if !fence.publishModelsWithCandidates(s, a.ID, providerKey, normalizedModels, normalizedCandidates) {
+		log.WithFields(log.Fields{"auth_id": a.ID, "provider": providerKey, "models": len(normalizedModels)}).Warnf("model registration for auth %s was superseded during computation; discarded the stale publication instead of overwriting the latest auth state", a.ID)
+		return false
+	}
+	return true
+}
+
 func (s *Service) registerResolvedModelsForAuthWithConfigFenced(cfg *config.Config, a *coreauth.Auth, fence modelRegistrationFence, providerKey string, models []*ModelInfo, legacyExcluded ...string) bool {
 	if a == nil || a.ID == "" {
 		return true
@@ -576,18 +619,10 @@ func (s *Service) registerResolvedModelsForAuthWithConfigFenced(cfg *config.Conf
 	if providerKey == "" {
 		return s.unregisterModelsForAuthFenced(a, fence)
 	}
-	normalizedModels := make([]*ModelInfo, 0, len(models))
-	for _, model := range models {
-		if model == nil {
-			continue
-		}
-		modelID := strings.TrimSpace(model.ID)
-		if modelID == "" {
-			continue
-		}
-		clone := *model
-		clone.ID = modelID
-		normalizedModels = append(normalizedModels, &clone)
+	normalizedModels := normalizeModelsForRegistration(models)
+	var candidates []*ModelInfo
+	if !strings.EqualFold(strings.TrimSpace(a.AuthKind()), coreauth.AuthKindAPIKey) {
+		candidates = normalizedModels
 	}
 	catalogIDs := make([]string, 0, len(normalizedModels))
 	for _, model := range normalizedModels {
@@ -602,7 +637,7 @@ func (s *Service) registerResolvedModelsForAuthWithConfigFenced(cfg *config.Conf
 	published = applyOAuthModelAliasForAuth(cfg, providerKey, a.AuthKind(), a.Attributes, published)
 	published = applyOAuthSettingsForAuth(cfg, providerKey, a.AuthKind(), published)
 	published = applyModelPrefixes(published, a.Prefix, cfg != nil && cfg.ForceModelPrefix)
-	committed := fence.publishCatalog(s, a.ID, providerKey, published, func() {
+	committed := fence.publishCatalogWithCandidates(s, a.ID, providerKey, published, candidates, func() {
 		if s == nil || s.accountCatalogs == nil {
 			return
 		}
@@ -757,6 +792,11 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 			return true, errModelRegistrationSuperseded
 		}
 	}
+	if result.Auth != nil && s.coreManager == nil && (result.Auth.Disabled || result.Auth.Status == coreauth.StatusDisabled) {
+		activeAuth = a.Clone()
+		activeAuth.Disabled = true
+		activeAuth.Status = coreauth.StatusDisabled
+	}
 	if activeAuth == nil {
 		activeAuth = a
 	}
@@ -801,6 +841,9 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 	}
 	publicationFence.exclusionProvider = providerKey
 	publicationFence.fallbackExclusionProvider = fallbackExclusionProvider
+	if activeAuth.Disabled || activeAuth.Status == coreauth.StatusDisabled {
+		return true, modelRegistrationResult(s.unregisterModelsForAuthFenced(activeAuth, publicationFence))
+	}
 	return true, modelRegistrationResult(s.registerResolvedModelsForAuthWithConfigFenced(cfg, activeAuth, publicationFence, providerKey, result.Models, activeExcluded...))
 }
 

@@ -269,6 +269,16 @@ upstream:
         # or a Claude OAuth/token file via a "cloak_mode" value. Default false keeps the per-client
         # "auto" behavior (cloak only non-Claude-Code clients).
         disable-claude-cloak-mode: false
+        # Optional provider-wide defaults for cloaked Claude requests (inherited by OAuth credentials
+        # and cloaked API-key profiles; per-credential auth attributes and api-keys.claude[].keys[].cloak
+        # override these values). Defaults remain unchanged when omitted.
+        # cloak:
+        #   entrypoint: "cli"              # "cli" (default, interactive CLI) or "sdk-cli" (non-interactive claude -p / Agent SDK CLI;
+        #                                  # switches identity text, cc_entrypoint, User-Agent suffix, and cli-only betas together)
+        #   system-prompt-prefix: ""       # optional inline extra top-level system text (or JSON array of text blocks) inserted after billing & identity
+        #   system-prompt-prefix-file: ""  # optional file path loaded when system-prompt-prefix is empty
+        #   cache-ttl: ""                  # optional default prompt cache TTL for cloaked requests: "5m" or "1h" (empty keeps default: 1h on OAuth/CLI profiles)
+        #   caller-system-as-reminder: false # optional: place cloaked caller system prompt in first user message as <system-reminder> to preserve turn-1->turn-2 prompt cache
     xai:
         # xAI provider behavior.
 
@@ -310,8 +320,6 @@ upstream:
             # Canonical Codex client metadata handling. The body
             # client_metadata.x-codex-turn-metadata value is the source of truth; flat body
             # fields and direct compatibility headers are regenerated from it.
-
-
 
             # passthrough (default): preserve workspace metadata but always remove Git remote
             # credentials, query strings, and fragments. redact: replace workspace paths with
@@ -535,6 +543,14 @@ upstream:
         upstream-request-compression: false
         upstream-request-compression-min-bytes: 1024
         websocket-compression: true
+    meta:
+        # Upstream HTTP/1.1 keep-alive connection pool for all Meta OAuth and meta-api-key credentials,
+        # matching the official Muse Code CLI wire transport (ALPN=[http/1.1], HTTP/1.1).
+        # Defaults to enabled: false (short-lived HTTP/1.1 connections).
+        connection-pool:
+            enabled: false
+            idle-conn-timeout: "60s" # default 60s (under Meta edge ~70s idle close), capped at 600s
+            max-idle-conns-per-host: 2 # default 2, capped at 100 (<= 0 disables idle pooling)
 access:
     # API keys for authentication
     api-keys:
@@ -696,6 +712,12 @@ oauth:
             #   max-idle-conns-per-host: 2 # max idle connections per host per credential (default: 2)
             # tos-pause-window: "0"         # optional: pool-wide protective pause after the first 403 TOS_VIOLATION
                                           # (default "0" = disabled; set a positive duration such as "6h" to enable pool-wide pause)
+        # Google AI Ultra OAuth settings.
+        # Disabled until client-id, client-secret, and client-version are all configured.
+        # google-ultra:
+        #   client-id: ""
+        #   client-secret: ""
+        #   client-version: ""
         # Devin provider behavior.
         # devin:
         #     sensitive-words:             # optional: words to obfuscate with zero-width characters in system instructions and prompts
@@ -776,6 +798,20 @@ config-version: 8
 # When true, validates full Claude protobuf tree (Field 2 -> Field 1 structure).
 # When false (default), only checks R/E prefix + base64 + first byte 0x12.
 # antigravity-signature-bypass-strict: false
+
+# API-key upstreams are separate from access.api-keys (client authentication).
+# Each provider contains named groups: one base-url, shared settings, and a keys list.
+# Add another group for another endpoint; base-url belongs to the group, not a key.
+# Shared settings retain their provider-specific validation and meaning.
+# Missing/null per-key overrides inherit the group value, then the runtime fallback.
+# Explicit false, 0, empty strings, and empty collections override inheritance when
+# supported by the field. Map/list overrides replace the inherited value as a whole.
+# Negative request-retry values retain the global fallback; weight belongs to each key.
+# An empty proxy-url falls back to requests.proxy-url; direct bypasses proxy settings.
+# Shared provider defaults belong to upstream; OAuth-only features remain under oauth.providers.
+# Keep differing legacy policies in separate groups or preserve them as key overrides.
+# Uncomment the api-keys root and only the provider examples you want to configure.
+# Replace placeholder keys/URLs before using them.
 
 # BEGIN API KEY EXAMPLES
 
@@ -896,6 +932,8 @@ config-version: 8
 #       base-url: "https://example.com/api"         # optional, e.g. https://zenmux.ai/api; falls back to Google Vertex when omitted
 #       proxy-url: "socks5://proxy.example.com:1080" # optional per-key proxy override
 #       # proxy-url: "direct" # optional: explicit direct connect for this credential
+#       # stream-function-call-arguments: true      # optional (default false): Vertex streamGenerateContent argument deltas for Responses and native Gemini.
+#                                                  # For service accounts, set "stream_function_call_arguments": true at the root of the auth JSON file.
 #       # interactions: true                        # optional: opt into native Vertex Interactions API routing (/v1beta1/interactions). For service account JSON files under auths/, add "interactions": true at the root of the file.
 #       headers:
 #         X-Custom-Header: "custom-value"
@@ -910,6 +948,7 @@ config-version: 8
 #             levels: ["high", "medium", "low", "none", "auto"]
 #         - name: "gemini-2.5-pro"
 #           alias: "vertex-pro"
+#           max-context-length: 400000 # optional: override Codex client context window metadata
 #       excluded-models:                            # optional: models to exclude from listing
 #         - "imagen-3.0-generate-002"
 #         - "imagen-*"
@@ -923,6 +962,7 @@ config-version: 8
 #     - name: codex-1
 #       prefix: "test" # optional: require calls like "test/gpt-5-codex" to target this credential
 #       disable-cooling: false # optional override: true disables cooling, false enables it; omit to inherit global
+#       disable-image-generation: "chat" # optional override (false, true, "chat", "passthrough"); omit to inherit global multimedia.disable-image-generation (also supported per key)
 #       request-retry: 3 # optional per-auth override; 0 disables additional rounds; omit or set < 0 to inherit global
 #       request-scoped-errors: # optional: custom rules to classify upstream errors by status and body patterns
 #         - status: 400
@@ -1044,6 +1084,7 @@ config-version: 8
 #             system-prompt-prefix: ""     # optional: extra top-level system text (or JSON array of text blocks) inserted after billing & identity
 #             system-prompt-prefix-file: "" # optional: file path loaded when system-prompt-prefix is empty
 #             cache-ttl: ""                # optional: default prompt cache TTL for cloaked requests ("5m" or "1h"; empty keeps default)
+#             caller-system-as-reminder: false # optional: override upstream.claude.cloak.caller-system-as-reminder for this credential
 #             # Every custom tool on a cloaked OAuth request automatically uses a caller-stable opaque mcp__<server>__<tool> alias.
 #
 #           # fingerprint-profile (optional, top-level on this api-keys.claude key entry; not a cloak sub-field):

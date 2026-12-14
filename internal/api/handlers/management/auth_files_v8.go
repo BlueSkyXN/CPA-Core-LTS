@@ -421,6 +421,8 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 	// plugin branch below, so the built-in device flow stays unused.
 	case "meta":
 		h.RequestMetaToken(c)
+	case "google-ultra":
+		h.RequestGoogleUltraToken(c)
 	default:
 		if !h.ServePluginAuthURL(c) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "provider_not_found"})

@@ -399,6 +399,7 @@ unaryLegLoop:
 					return resp, err
 				}
 			}
+			cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(auth))
 			var errDo error
 			httpResp, errDo = tracedClient.Do(attemptReq)
 			if errDo != nil {
@@ -1190,6 +1191,7 @@ claudeLegLoop:
 					return resp, err
 				}
 			}
+			cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(auth))
 			var errDo error
 			httpResp, errDo = tracedClient.Do(attemptReq)
 			if errDo != nil {

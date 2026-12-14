@@ -30,4 +30,7 @@ const (
 
 	// Embeddings represents the OpenAI embeddings API format identifier.
 	Embeddings = "embeddings"
+
+	// GoogleUltra represents the Google AI Ultra OAuth provider identifier.
+	GoogleUltra = "google-ultra"
 )

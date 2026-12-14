@@ -1237,22 +1237,32 @@ func extractCodexConfigFromGetter(get func(string) ojson.Result) ThinkingConfig 
 }
 
 func extractCodexUsageConfig(body []byte) ThinkingConfig {
-	if len(body) == 0 || !ojson.ValidBytes(body) {
-		return ThinkingConfig{}
-	}
+	config, _ := codexUsageConfigWithSource(body)
+	return config
+}
 
+// ExtractCodexUsageEffort distinguishes a persistent update from the request baseline.
+func ExtractCodexUsageEffort(body []byte) (effort string, updated bool) {
+	config, updated := codexUsageConfigWithSource(body)
+	return reasoningEffortFromConfig(config), updated
+}
+
+func codexUsageConfigWithSource(body []byte) (ThinkingConfig, bool) {
+	if len(body) == 0 || !ojson.ValidBytes(body) {
+		return ThinkingConfig{}, false
+	}
 	// 复用 LTS control parser：compaction 后不沿用旧 effort，畸形/相邻 update 不构成有效证据。
 	if controls, err := util.InspectResponsesControls(body); err == nil && controls.ConfigurationEffort != "" {
 		switch controls.ConfigurationEffort {
 		case "none":
-			return ThinkingConfig{Mode: ModeNone, Budget: 0}
+			return ThinkingConfig{Mode: ModeNone, Budget: 0}, true
 		case "auto":
-			return ThinkingConfig{Mode: ModeAuto, Budget: -1}
+			return ThinkingConfig{Mode: ModeAuto, Budget: -1}, true
 		default:
-			return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(controls.ConfigurationEffort)}
+			return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(controls.ConfigurationEffort)}, true
 		}
 	}
-	return extractCodexConfig(body)
+	return extractCodexConfig(body), false
 }
 
 func extractCodexUsageConfigDoc(doc *ojson.Doc, docValid bool) ThinkingConfig {

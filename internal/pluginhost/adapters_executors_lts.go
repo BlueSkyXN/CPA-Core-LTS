@@ -1021,6 +1021,21 @@ func (a *executorAdapter) settleAndTranslateExecutorResponse(
 	pluginResp pluginapi.ExecutorResponse,
 	reporter *helps.UsageReporter,
 ) ([]byte, error) {
+	resp, err := a.settleAndTranslateExecutorResponseWithFinalize(ctx, prepared, pluginReq, pluginResp, reporter, nil)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Payload, nil
+}
+
+func (a *executorAdapter) settleAndTranslateExecutorResponseWithFinalize(
+	ctx context.Context,
+	prepared preparedExecutorCall,
+	pluginReq pluginapi.ExecutorRequest,
+	pluginResp pluginapi.ExecutorResponse,
+	reporter *helps.UsageReporter,
+	finalize func(coreexecutor.Response) (coreexecutor.Response, error),
+) (coreexecutor.Response, error) {
 	responseUsageDetail := func() coreusage.Detail {
 		detail := helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload)
 		if measurements := helps.NormalizePluginUsageMeasurements(a.pluginID, pluginResp.UsageMeasurements); len(measurements) > 0 {
@@ -1041,7 +1056,7 @@ func (a *executorAdapter) settleAndTranslateExecutorResponse(
 				}
 				reporter.PublishFailureWithDetail(ctx, responseUsageDetail(), err)
 			}
-			return nil, err
+			return coreexecutor.Response{}, err
 		}
 	}
 	if translated == nil && prepared.requestedFormat != "" && prepared.outputFormat != prepared.requestedFormat {
@@ -1057,8 +1072,30 @@ func (a *executorAdapter) settleAndTranslateExecutorResponse(
 				}
 				reporter.PublishFailureWithDetail(ctx, responseUsageDetail(), err)
 			}
-			return nil, err
+			return coreexecutor.Response{}, err
 		}
+	}
+	if translated == nil {
+		translated = a.translateExecutorResponse(ctx, prepared, pluginResp.Payload, false, nil)
+	}
+	translated = a.finalizeZcodeExecuteResponse(ctx, prepared, pluginReq, translated)
+	translatedResp := coreexecutor.Response{
+		Payload:  translated,
+		Metadata: cloneAnyMap(pluginResp.Metadata),
+		Headers:  cloneHeader(pluginResp.Headers),
+	}
+	if finalize != nil {
+		finalResp, errFinalize := finalize(translatedResp)
+		if errFinalize != nil {
+			if reporter != nil {
+				if pluginExecutorUsageReported(prepared.outputFormat, pluginResp.Payload) {
+					reporter.SetUsageProvenance(coreusage.UsageProvenanceProviderReportedUnverified)
+				}
+				reporter.PublishFailureWithDetail(ctx, responseUsageDetail(), errFinalize)
+			}
+			return coreexecutor.Response{}, errFinalize
+		}
+		translatedResp = finalResp
 	}
 	if reporter != nil {
 		if pluginExecutorUsageReported(prepared.outputFormat, pluginResp.Payload) {
@@ -1067,11 +1104,7 @@ func (a *executorAdapter) settleAndTranslateExecutorResponse(
 		reporter.Publish(ctx, responseUsageDetail())
 		reporter.EnsurePublished(ctx)
 	}
-	if translated == nil {
-		translated = a.translateExecutorResponse(ctx, prepared, pluginResp.Payload, false, nil)
-	}
-	translated = a.finalizeZcodeExecuteResponse(ctx, prepared, pluginReq, translated)
-	return translated, nil
+	return translatedResp, nil
 }
 
 // prepareExecutorStreamExecutionContext derives the plugin stream execution

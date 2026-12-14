@@ -66,7 +66,7 @@ func inferCodexWebsocketErrorStatus(payload []byte) int {
 	if !ok {
 		return 0
 	}
-	if isCodexUsageLimitError(body) || isCodexBillingQuotaError(body) || isCodexTransientCapacityError(body) {
+	if isCodexUsageLimitError(body) || isCodexAccountQuotaError(body) || isCodexTransientCapacityError(body) {
 		return http.StatusTooManyRequests
 	}
 	if codexTerminalErrorIsContextLength(body) {
@@ -101,6 +101,8 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 
 	out := buildCodexWebsocketErrorPayload(payload, status)
 	statusError := newCodexStatusErrWithCooling(status, out, modelLevelCooling)
+	// Hint precedence: the quota body reset wins, then the connection-limit
+	// immediate-retry contract, then the generic Retry-After header.
 	if retryAfter := parseCodexRetryAfter(statusError.code, out, time.Now()); retryAfter != nil {
 		statusError.retryAfter = retryAfter
 	} else if isCodexWebsocketConnectionLimitError(payload) {

@@ -56,7 +56,11 @@ type codexWebsocketSession struct {
 
 	reqMu sync.Mutex
 
-	connMu                   sync.Mutex
+	connMu sync.Mutex
+	// recoverTransport (under connMu): the current turn belongs to a downstream websocket,
+	// so a transport loss ends the turn but not the downstream socket.
+	recoverTransport         bool
+	turnContext              context.Context // attempt context of the current turn
 	conn                     *websocket.Conn
 	connCloser               *websocketConnectionCloser
 	connGen                  uint64
@@ -74,8 +78,6 @@ type codexWebsocketSession struct {
 	connCfg                  *config.Config
 	hasConnCfg               bool
 	useSIWC                  bool
-	recoverTransport         bool
-	turnContext              context.Context
 
 	writeMu sync.Mutex
 
@@ -84,8 +86,9 @@ type codexWebsocketSession struct {
 	terminalConn *websocket.Conn
 	terminalErr  error
 
-	responseStateConn   *websocket.Conn
-	terminalResponseIDs map[string]struct{}
+	responseStateConn *websocket.Conn
+	// Presence marks a terminal response; the value is its optional effort update.
+	terminalResponseIDs map[string]string
 	// activeResponseID is the newest response known to run, or to have run,
 	// on responseStateConn. The read loop sets it on response.created and on
 	// the terminal event of that same response, before the payload is
@@ -210,7 +213,7 @@ func (s *codexWebsocketSession) resetTerminalError(conn *websocket.Conn) {
 	s.terminalErr = nil
 	if s.responseStateConn != conn {
 		s.responseStateConn = conn
-		s.terminalResponseIDs = make(map[string]struct{})
+		s.terminalResponseIDs = make(map[string]string)
 	}
 	s.activeMu.Unlock()
 }
@@ -319,6 +322,33 @@ func sendTerminalWebsocketRead(ch chan<- codexWebsocketRead, done <-chan struct{
 	case <-done:
 	}
 	return invalidated
+}
+
+func (s *codexWebsocketSession) parentEffort(id string) string {
+	if s == nil || id == "" {
+		return ""
+	}
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	return s.terminalResponseIDs[id]
+}
+
+func (s *codexWebsocketSession) inheritEffort(reporter *helps.UsageReporter, body []byte) string {
+	parent := strings.TrimSpace(ojson.GetBytesNoCopy(body, "previous_response_id").String())
+	return reporter.InheritCodexEffort(s.parentEffort(parent))
+}
+
+func (s *codexWebsocketSession) rememberEffort(payload []byte, update string) {
+	if s == nil || update == "" {
+		return
+	}
+	id := ojson.GetBytesNoCopy(payload, "response.id").String()
+	s.activeMu.Lock()
+	// Only the read loop can mark a response terminal. Do not retain the event buffer.
+	if _, terminal := s.terminalResponseIDs[id]; terminal {
+		s.terminalResponseIDs[strings.Clone(id)] = update
+	}
+	s.activeMu.Unlock()
 }
 
 func (s *codexWebsocketSession) configureConn(conn *websocket.Conn) {
@@ -909,7 +939,7 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 						if terminalID != "" && effectiveEventType != "error" {
 							// Match the pre-existing terminal-ID recording,
 							// which never covered error events.
-							sess.terminalResponseIDs[terminalID] = struct{}{}
+							sess.terminalResponseIDs[terminalID] = ""
 						}
 						if runningActive && terminalID != "" && sess.activeResponseID == terminalID {
 							sess.activeResponseTerminal = true
@@ -994,8 +1024,8 @@ func (e *CodexWebsocketsExecutor) invalidateUpstreamConnWithNotify(sess *codexWe
 		log.Errorf("codex websockets executor: close websocket error: %v", errClose)
 	}
 	if lifecycle != nil {
-		if owner, ok := lifecycle.(interface{ EndWebsocketTurn(context.Context, string) }); ok && cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
-			// The lost turn's attempt must survive to deliver its error to the client.
+		if owner, ok := lifecycle.(interface{ EndWebsocketTurn(context.Context, string) }); ok && turnContext != nil && err != nil {
+			// The active turn's attempt must survive to deliver its result or error to the conductor and client.
 			owner.EndWebsocketTurn(turnContext, reason)
 		} else {
 			lifecycle.End(reason)

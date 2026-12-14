@@ -121,7 +121,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		ensureWebSearchToolForHistoryDoc(doc, opts.Headers)
 		if !useSIWC {
 			normalizeCodexInstructionsDoc(doc, preserveNativeOutput)
-			if e.cfg == nil || e.cfg.DisableImageGeneration == config.DisableImageGenerationOff {
+			if helps.ResolveCodexDisableImageGenerationMode(e.cfg, auth) == config.DisableImageGenerationOff {
 				checkModel := req.Model
 				if strings.TrimSpace(checkModel) == "" {
 					checkModel = baseModel
@@ -345,11 +345,8 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				observeCodexTokenEvent(reporter, data)
 				if streamErr, terminalBody, ok := codexTerminalFailureErrWithCooling(data, e.modelLevelCooling()); ok {
 					overloadFailover := isCodexOverloadBootstrapFailure(terminalBody)
-					// Upstream (v8.1.8 #8527): a structured billing quota rejection smuggled
-					// into an HTTP 200 stream belongs to the credential and fails over the
-					// same way before anything was delivered downstream.
-					billingQuotaFailover := isCodexBillingQuotaError(terminalBody)
-					if overloadFailover || billingQuotaFailover {
+					accountQuotaFailover := isCodexAccountQuotaError(terminalBody)
+					if overloadFailover || accountQuotaFailover {
 						timeSinceStart := nowCodexBootstrap().Sub(bootstrapStart)
 						timeoutReached := bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout
 						if !timeoutReached {
@@ -359,10 +356,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 								reporter.PublishFailure(ctx, errClearReplay)
 								return nil, errClearReplay
 							}
-							if billingQuotaFailover {
+							if accountQuotaFailover {
 								helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 								reporter.PublishFailure(ctx, streamErr)
-								helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap billing quota rejection after %d buffered frames, failing over", bufferedFrames)
+								helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap account quota rejection after %d buffered lines, failing over", bufferedFrames)
 								return nil, streamErr
 							}
 							overloadErr := newCodexBootstrapOverloadErrWithRetryAfter(terminalBody, streamErr.RetryAfter())

@@ -2,6 +2,7 @@ package helps
 
 import (
 	"bytes"
+	"context"
 	"iter"
 	"maps"
 	"net/http"
@@ -318,6 +319,29 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 			mutated = true
 		}
 	}
+	disableImageGenMode := config.DisableImageGenerationOff
+	if cfg != nil {
+		disableImageGenMode = cfg.DisableImageGeneration
+	}
+	if isCodexTargetExecutor(targetExecutor) || (auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex")) {
+		disableImageGenMode = ResolveCodexDisableImageGenerationMode(cfg, auth)
+	}
+
+	var strippedToolChoicePath string
+	// Apply disable-image-generation filtering before payload rules so config payload
+	// overrides can explicitly re-enable image_generation when desired.
+	if shouldStripImageGeneration(disableImageGenMode, requestPath) {
+		if removeToolTypeFromPayloadWithRootDoc(doc, root, "image_generation") {
+			mutated = true
+		}
+		if removeToolChoiceFromPayloadWithRootDoc(doc, root, "image_generation") {
+			mutated = true
+			toolChoicePath := buildPayloadPath(root, "tool_choice")
+			if !doc.Get(toolChoicePath).Exists() {
+				strippedToolChoicePath = toolChoicePath
+			}
+		}
+	}
 	if cfg == nil {
 		return touched, mutated
 	}
@@ -331,26 +355,13 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 		}
 	}
 
-	var strippedToolChoicePath string
-	// Apply disable-image-generation filtering before payload rules so config payload
-	// overrides can explicitly re-enable image_generation when desired.
-	if shouldStripImageGeneration(cfg.DisableImageGeneration, requestPath) {
-		if removeToolTypeFromPayloadWithRootDoc(doc, root, "image_generation") {
-			mutated = true
-		}
-		if removeToolChoiceFromPayloadWithRootDoc(doc, root, "image_generation") {
-			mutated = true
-			strippedToolChoicePath = buildPayloadPath(root, "tool_choice")
-		}
-	}
-
 	if hasPayloadRules {
 		if len(candidates) > 0 {
 			toolsPath := buildPayloadPath(root, "tools")
 			toolChoicePath := buildPayloadPath(root, "tool_choice")
 			autoInjectedToolIdx := -1
 			if isCodexTargetExecutor(targetExecutor) &&
-				cfg.DisableImageGeneration == config.DisableImageGenerationOff &&
+				disableImageGenMode == config.DisableImageGenerationOff &&
 				len(original) > 0 &&
 				!rawToolsContainImageGeneration(original, toolsPath) {
 				autoInjectedToolIdx = findLastImageGenerationToolIndexDoc(doc, toolsPath)
@@ -1492,8 +1503,49 @@ func removeToolTypeFromPayloadWithRootDoc(doc *ojson.Doc, root string, toolType 
 	if toolType == "" {
 		return false
 	}
-	toolsPath := buildPayloadPath(root, "tools")
-	return removeToolTypeFromToolsArrayDoc(doc, toolsPath, toolType)
+	mutated := removeToolTypeFromToolsArrayDoc(doc, buildPayloadPath(root, "tools"), toolType)
+	if removeToolTypeFromAdditionalToolsInputDoc(doc, buildPayloadPath(root, "input"), toolType) {
+		mutated = true
+	}
+	return mutated
+}
+
+func removeToolTypeFromAdditionalToolsInputDoc(doc *ojson.Doc, inputPath string, toolType string) bool {
+	input := doc.Get(inputPath)
+	if !input.Exists() || !input.IsArray() {
+		return false
+	}
+	items := input.Array()
+	mutated := false
+	var emptyAdditionalIndices map[int]struct{}
+	for idx, item := range items {
+		if strings.TrimSpace(item.Get("type").String()) != "additional_tools" {
+			continue
+		}
+		toolsPath := inputPath + "." + strconv.Itoa(idx) + ".tools"
+		if !removeToolTypeFromToolsArrayDoc(doc, toolsPath, toolType) {
+			continue
+		}
+		mutated = true
+		if remaining := doc.Get(toolsPath); remaining.IsArray() && len(remaining.Array()) == 0 {
+			if emptyAdditionalIndices == nil {
+				emptyAdditionalIndices = make(map[int]struct{})
+			}
+			emptyAdditionalIndices[idx] = struct{}{}
+		}
+	}
+	if len(emptyAdditionalIndices) > 0 {
+		updatedItems := doc.Get(inputPath).Array()
+		filteredInput := make([][]byte, 0, len(updatedItems)-len(emptyAdditionalIndices))
+		for idx, item := range updatedItems {
+			if _, drop := emptyAdditionalIndices[idx]; drop {
+				continue
+			}
+			filteredInput = append(filteredInput, []byte(item.Raw))
+		}
+		_ = doc.SetRawBytes(inputPath, JoinRawJSONArray(filteredInput))
+	}
+	return mutated
 }
 
 func removeToolChoiceFromPayloadWithRootDoc(doc *ojson.Doc, root string, toolType string) bool {
@@ -1532,6 +1584,30 @@ func removeToolChoiceFromPayloadDoc(doc *ojson.Doc, toolChoicePath string, toolT
 			return doc.Delete(toolChoicePath) == nil
 		}
 	}
+	if strings.EqualFold(choiceType, "allowed_tools") {
+		allowedToolsPath := toolChoicePath + ".tools"
+		allowed := doc.Get(allowedToolsPath)
+		if !allowed.Exists() || !allowed.IsArray() {
+			return false
+		}
+		items := allowed.Array()
+		filtered := make([][]byte, 0, len(items))
+		removed := false
+		for _, item := range items {
+			if strings.EqualFold(strings.TrimSpace(item.Get("type").String()), toolType) {
+				removed = true
+				continue
+			}
+			filtered = append(filtered, []byte(item.Raw))
+		}
+		if !removed {
+			return false
+		}
+		if len(filtered) == 0 {
+			return doc.Delete(toolChoicePath) == nil
+		}
+		return doc.SetRawBytes(allowedToolsPath, JoinRawJSONArray(filtered)) == nil
+	}
 	return false
 }
 
@@ -1543,7 +1619,7 @@ func removeToolTypeFromToolsArrayDoc(doc *ojson.Doc, toolsPath string, toolType 
 	toolItems := tools.Array()
 	removed := false
 	for _, tool := range toolItems {
-		if tool.Get("type").String() == toolType {
+		if strings.EqualFold(strings.TrimSpace(tool.Get("type").String()), toolType) {
 			removed = true
 			break
 		}
@@ -1553,7 +1629,7 @@ func removeToolTypeFromToolsArrayDoc(doc *ojson.Doc, toolsPath string, toolType 
 	}
 	filtered := make([][]byte, 0, len(toolItems))
 	for _, tool := range toolItems {
-		if tool.Get("type").String() != toolType {
+		if !strings.EqualFold(strings.TrimSpace(tool.Get("type").String()), toolType) {
 			filtered = append(filtered, []byte(tool.Raw))
 		}
 	}
@@ -1716,6 +1792,59 @@ func PayloadRequestedModel(opts cliproxyexecutor.Options, fallback string) strin
 	default:
 		return fallback
 	}
+}
+
+type payloadRequestPathContextKey struct{}
+
+// WithPayloadRequestPath attaches the inbound request path to ctx so pre-translation
+// guards (such as disable-image-generation) can distinguish /v1/images/* from chat/responses.
+func WithPayloadRequestPath(ctx context.Context, requestPath string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	requestPath = strings.TrimSpace(requestPath)
+	if requestPath == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, payloadRequestPathContextKey{}, requestPath)
+}
+
+// PayloadRequestPathFromContext returns the inbound request path previously stored via WithPayloadRequestPath.
+func PayloadRequestPathFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if raw, ok := ctx.Value(payloadRequestPathContextKey{}).(string); ok {
+		return strings.TrimSpace(raw)
+	}
+	return ""
+}
+
+// StripDisabledResponsesImageGenerationPayload removes image_generation tools and
+// image_generation tool_choice from OpenAI Responses payloads before translation to
+// Gemini-family targets when multimedia.disable-image-generation disables image generation
+// for the inbound requestPath. Explicit payload.override rules still run afterward.
+func StripDisabledResponsesImageGenerationPayload(cfg *config.Config, requestPath string, from, to sdktranslator.Format, payload []byte) []byte {
+	if cfg == nil || len(payload) == 0 || from != sdktranslator.FormatOpenAIResponse {
+		return payload
+	}
+	switch to {
+	case sdktranslator.FormatGemini, sdktranslator.FormatAntigravity:
+	default:
+		return payload
+	}
+	if !shouldStripImageGeneration(cfg.DisableImageGeneration, requestPath) {
+		return payload
+	}
+	doc := ojson.NewDoc(payload)
+	mutated := removeToolTypeFromPayloadWithRootDoc(doc, "", "image_generation")
+	if removeToolChoiceFromPayloadWithRootDoc(doc, "", "image_generation") {
+		mutated = true
+	}
+	if !mutated {
+		return payload
+	}
+	return doc.Bytes()
 }
 
 func PayloadRequestPath(opts cliproxyexecutor.Options) string {

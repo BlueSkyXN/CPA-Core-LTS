@@ -124,19 +124,26 @@ func (f modelRegistrationFence) publishModels(s *Service, authID, providerKey st
 	return f.publishCatalog(s, authID, providerKey, models, nil)
 }
 
+func (f modelRegistrationFence) publishModelsWithCandidates(s *Service, authID, providerKey string, models, candidates []*ModelInfo) bool {
+	return f.publishCatalogWithCandidates(s, authID, providerKey, models, candidates, nil)
+}
+
 func (f modelRegistrationFence) publishUnregister(s *Service, authID string) bool {
 	return f.publishCatalog(s, authID, "", nil, nil)
 }
 
 // Keep the preview write under the same auth mutation fence as the successful publication.
 func (f modelRegistrationFence) publishCatalog(s *Service, authID, providerKey string, models []*ModelInfo, committed func()) bool {
+	return f.publishCatalogWithCandidates(s, authID, providerKey, models, nil, committed)
+}
+
+func (f modelRegistrationFence) publishCatalogWithCandidates(s *Service, authID, providerKey string, models, candidates []*ModelInfo, committed func()) bool {
 	return f.publishIfCurrent(s, authID, func() bool {
-		reg := GlobalModelRegistry()
 		var ok bool
-		if len(models) == 0 {
-			ok = reg.UnregisterClientIfEpochCurrent(authID, f.registryEpoch, func() bool { return true })
+		if len(models) == 0 && len(candidates) == 0 {
+			ok = GlobalModelRegistry().UnregisterClientIfEpochCurrent(authID, f.registryEpoch, func() bool { return true })
 		} else {
-			ok = reg.RegisterClientIfEpochCurrent(authID, providerKey, f.registryEpoch, models, func() bool { return true })
+			ok = registry.GetGlobalRegistry().RegisterClientIfEpochCurrentWithCandidates(authID, providerKey, f.registryEpoch, models, candidates, func() bool { return true })
 		}
 		if ok && len(models) == 0 {
 			if f.disabled {

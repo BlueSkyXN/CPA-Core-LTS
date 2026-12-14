@@ -676,6 +676,11 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 			return preparedExecutorCall{}, errOutput
 		}
 	}
+	if inputRequested == sdktranslator.FormatOpenAIResponse {
+		if errExpand := a.expandResponsesCompactionCapsules(ctx, &req, &opts, inputFormat); errExpand != nil {
+			return preparedExecutorCall{}, errExpand
+		}
+	}
 
 	grant, local := homeplugins.ExecutorGrant(ctx)
 	if !local && a.useCopilotEngine(ctx, auth, req.Model, outputFormat, countTokens) {
@@ -1111,6 +1116,24 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		}
 		return coreexecutor.Response{}, nil, errAvailable
 	}
+	if auth == nil {
+		if errGrant := a.validateHomeLocalExecutorGrant(ctx); errGrant != nil {
+			return coreexecutor.Response{}, nil, errGrant
+		}
+	}
+	if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTriggerRequest(req, opts) {
+		useHostCompaction, errCompactionMode := a.usesHostResponsesCompaction(req, opts)
+		if errCompactionMode != nil {
+			return coreexecutor.Response{}, nil, errCompactionMode
+		}
+		if useHostCompaction {
+			return a.executeHostResponsesCompaction(ctx, auth, req, opts)
+		}
+	}
+	return a.executePreparedWithAttribution(ctx, auth, req, opts, nil)
+}
+
+func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options, finalize func(coreexecutor.Response) (coreexecutor.Response, error)) (resp coreexecutor.Response, attribution *pluginapi.UsageAttribution, err error) {
 	var reporter *helps.UsageReporter
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -1194,16 +1217,13 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		reporter.MarkFirstResponseByte()
 		reporter.RecordFirstPacket()
 	}
-	translated, errTranslate := a.settleAndTranslateExecutorResponse(ctx, prepared, pluginReq, pluginResp, reporter)
+	translatedResp, errTranslate := a.settleAndTranslateExecutorResponseWithFinalize(ctx, prepared, pluginReq, pluginResp, reporter, finalize)
+	reporter = nil // settleAndTranslateExecutorResponseWithFinalize owns usage publication.
 	if errTranslate != nil {
 		err = errTranslate
-		return coreexecutor.Response{}, nil, err
+		return coreexecutor.Response{}, pluginResp.Attribution, err
 	}
-	return coreexecutor.Response{
-		Payload:  translated,
-		Metadata: cloneAnyMap(pluginResp.Metadata),
-		Headers:  cloneHeader(pluginResp.Headers),
-	}, pluginResp.Attribution, nil
+	return translatedResp, pluginResp.Attribution, nil
 }
 
 func (a *executorAdapter) ExecuteStream(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
@@ -1217,6 +1237,26 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 			errAvailable = a.homeExecutorUnavailableError()
 		}
 		return nil, nil, errAvailable
+	}
+	if auth == nil {
+		if errGrant := a.validateHomeLocalExecutorGrant(ctx); errGrant != nil {
+			return nil, nil, errGrant
+		}
+	}
+	if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTriggerRequest(req, opts) {
+		useHostCompaction, errCompactionMode := a.usesHostResponsesCompaction(req, opts)
+		if errCompactionMode != nil {
+			return nil, nil, errCompactionMode
+		}
+		if useHostCompaction {
+			if opts.Alt == "responses/compact" {
+				return nil, nil, &pluginCompactionStatusError{
+					code: http.StatusBadRequest,
+					msg:  "streaming not supported for /responses/compact",
+				}
+			}
+			return a.executeHostResponsesCompactionStream(ctx, auth, req, opts)
+		}
 	}
 	var reporter *helps.UsageReporter
 	var streamCollector *helps.PluginUsageMeasurementCollector
@@ -1441,6 +1481,11 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 			errAvailable = a.homeExecutorUnavailableError()
 		}
 		return coreexecutor.Response{}, errAvailable
+	}
+	if auth == nil {
+		if errGrant := a.validateHomeLocalExecutorGrant(ctx); errGrant != nil {
+			return coreexecutor.Response{}, errGrant
+		}
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -1799,22 +1844,10 @@ func (a *executorAdapter) homeExecutorUnavailableError() *coreauth.Error {
 	}
 }
 
-func (a *executorAdapter) validateHomeLocalExecutorRequest(ctx context.Context, req pluginapi.ExecutorRequest) error {
+func (a *executorAdapter) validateHomeLocalExecutorGrant(ctx context.Context) error {
 	grant, local := homeplugins.ExecutorGrant(ctx)
 	if !local {
 		return nil
-	}
-	modelChanged := &coreauth.Error{Code: "local_executor_model_changed", Message: "plugin payload changes the model authorized by Home", HTTPStatus: http.StatusBadRequest}
-	if req.Model != grant.Model {
-		return modelChanged
-	}
-	for _, body := range [][]byte{req.Payload, req.OriginalRequest} {
-		doc := ojson.NewDoc(body)
-		for _, path := range []string{"model", "request.model"} {
-			if value := doc.Get(path).String(); value != "" && value != grant.Model {
-				return modelChanged
-			}
-		}
 	}
 	a.host.mu.Lock()
 	loaded := a.homePlugin
@@ -1834,6 +1867,26 @@ func (a *executorAdapter) validateHomeLocalExecutorRequest(ctx context.Context, 
 		return a.homeExecutorUnavailableError()
 	}
 	return nil
+}
+
+func (a *executorAdapter) validateHomeLocalExecutorRequest(ctx context.Context, req pluginapi.ExecutorRequest) error {
+	grant, local := homeplugins.ExecutorGrant(ctx)
+	if !local {
+		return nil
+	}
+	modelChanged := &coreauth.Error{Code: "local_executor_model_changed", Message: "plugin payload changes the model authorized by Home", HTTPStatus: http.StatusBadRequest}
+	if req.Model != grant.Model {
+		return modelChanged
+	}
+	for _, body := range [][]byte{req.Payload, req.OriginalRequest} {
+		doc := ojson.NewDoc(body)
+		for _, path := range []string{"model", "request.model"} {
+			if value := doc.Get(path).String(); value != "" && value != grant.Model {
+				return modelChanged
+			}
+		}
+	}
+	return a.validateHomeLocalExecutorGrant(ctx)
 }
 
 func (a *executorAdapter) homeLocalExecutorError(ctx context.Context, err error) error {

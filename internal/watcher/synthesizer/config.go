@@ -334,6 +334,9 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 		if provider == "codex" && entry.DisableCodexCloaking != nil {
 			attrs[coreauth.AttributeCodexDisableCloaking] = strconv.FormatBool(*entry.DisableCodexCloaking)
 		}
+		if provider == "codex" && entry.DisableImageGeneration != nil {
+			attrs[coreauth.AttributeCodexDisableImageGeneration] = entry.DisableImageGeneration.String()
+		}
 		if hash := diff.ComputeCodexModelsHash(entry.Models); hash != "" {
 			attrs["models_hash"] = hash
 		}
@@ -529,6 +532,9 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []*cor
 		}
 		if loc := strings.TrimSpace(compat.OpenAPILocation); loc != "" {
 			attrs["openapi_location"] = loc
+		}
+		if compat.StreamFunctionCallArguments {
+			attrs["stream_function_call_arguments"] = "true"
 		}
 		if compat.Interactions != nil && *compat.Interactions {
 			attrs["interactions"] = "true"
