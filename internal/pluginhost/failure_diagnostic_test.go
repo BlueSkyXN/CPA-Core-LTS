@@ -30,7 +30,7 @@ func TestStreamFailureReasonDoesNotChangeErrorClassification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = host.callHostStreamClose(raw); err != nil {
+	if _, err = host.callHostStreamClose(context.Background(), raw); err != nil {
 		t.Fatal(err)
 	}
 	chunk, ok := <-chunks

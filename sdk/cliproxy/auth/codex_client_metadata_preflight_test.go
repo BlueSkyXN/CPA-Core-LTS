@@ -148,11 +148,23 @@ func TestCanonicalSessionPrivateMetadataPriorityAndContinuity(t *testing.T) {
 	}
 	headers := http.Header{"Session_id": {"legacy-session"}}
 	primary, _ := extractSessionIDs(headers, nil, metadata)
-	if primary != "execution:execution-session" {
-		t.Fatalf("extractSessionIDs() = %q, want execution session priority", primary)
+	if primary != "codex:canonical-session" {
+		t.Fatalf("extractSessionIDs() = %q, want canonical session above legacy header and execution session", primary)
 	}
 
-	delete(metadata, cliproxyexecutor.ExecutionSessionMetadataKey)
+	delete(metadata, codexCanonicalSessionMetadataKey)
+	primary, _ = extractSessionIDs(headers, nil, metadata)
+	if primary != "codex:legacy-session" {
+		t.Fatalf("extractSessionIDs() = %q, want explicit header preferred over execution session", primary)
+	}
+	primary, _ = extractSessionIDs(nil, nil, metadata)
+	if primary != "execution:execution-session" {
+		t.Fatalf("extractSessionIDs() = %q, want execution session fallback without explicit header", primary)
+	}
+
+	metadata = map[string]any{
+		codexCanonicalSessionMetadataKey: "canonical-session",
+	}
 	primary, _ = extractSessionIDs(headers, nil, metadata)
 	if primary != "codex:canonical-session" {
 		t.Fatalf("extractSessionIDs() = %q, want canonical session above legacy header", primary)

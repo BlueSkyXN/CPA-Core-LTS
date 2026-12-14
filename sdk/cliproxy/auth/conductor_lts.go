@@ -225,8 +225,10 @@ func (m *Manager) preflightCodexClientMetadata(providers []string, req cliproxye
 	} else if xaiEligible && contextStringValue(metadata[cliproxyexecutor.ExecutionSessionMetadataKey]) == "" {
 		// The native xAI executor already gives execution_session_id precedence
 		// when deriving prompt_cache_key and x-grok-conv-id. Project Codex's
-		// canonical root session into that shared contract before Enrich runs so
-		// auth selection and the upstream xAI conversation use the same identity.
+		// canonical root session into both session affinity and execution session
+		// before Enrich runs so auth selection and the upstream xAI conversation
+		// use the same identity even when per-request headers vary.
+		metadata[codexCanonicalSessionMetadataKey] = state.SessionID
 		metadata[cliproxyexecutor.ExecutionSessionMetadataKey] = state.SessionID
 	}
 	opts.Metadata = metadata
@@ -336,7 +338,10 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 	if hasAntigravityProvider(normalized) {
 		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
 	}
-	opts = m.withContinuationAuth(ctx, normalized, req, opts)
+	opts, errOwner := m.withContinuationAuth(ctx, normalized, req, opts)
+	if errOwner != nil {
+		return cliproxyexecutor.Response{}, errOwner
+	}
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return cliproxyexecutor.Response{}, errThread
@@ -634,7 +639,10 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 	if hasAntigravityProvider(normalized) {
 		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
 	}
-	opts = m.withContinuationAuth(ctx, normalized, req, opts)
+	opts, errOwner := m.withContinuationAuth(ctx, normalized, req, opts)
+	if errOwner != nil {
+		return nil, errOwner
+	}
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return nil, errThread

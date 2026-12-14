@@ -138,26 +138,29 @@ func responsesWebsocketAuthSupportsIncrementalInput(auth *coreauth.Auth) bool {
 	return websocketUpstreamSupportsIncrementalInput(auth.Attributes, auth.Metadata)
 }
 
+func responsesWebsocketBaseModelKey(modelName string) string {
+	parsed := thinking.ParseSuffix(modelName)
+	if baseModel := strings.TrimSpace(parsed.ModelName); baseModel != "" {
+		return baseModel
+	}
+	return strings.TrimSpace(modelName)
+}
+
 func (h *OpenAIResponsesAPIHandler) responsesWebsocketPinnedAuthMatchesModel(auth *coreauth.Auth, modelName string, pinnedModelKey string, homeRuntime bool) bool {
 	if auth == nil {
 		return false
+	}
+	now := time.Now()
+	if homeRuntime {
+		modelKey := responsesWebsocketBaseModelKey(modelName)
+		return strings.EqualFold(strings.TrimSpace(pinnedModelKey), strings.TrimSpace(modelKey)) &&
+			responsesWebsocketAuthAvailableForModel(auth, modelKey, now)
 	}
 	// Routed turn models are concrete once the auto route is bound; the background
 	// context only matters for a bare probe of an unbound "auto".
 	resolvedModelName := h.responsesWebsocketResolvedModelName(context.Background(), modelName)
 	providerSet, modelKey := responsesWebsocketProviderSetForModel(resolvedModelName)
-	now := time.Now()
-	if !homeRuntime {
-		return h.responsesWebsocketAuthMatchesModel(auth, providerSet, resolvedModelName, modelKey, now)
-	}
-	providerKey := strings.ToLower(strings.TrimSpace(auth.Provider))
-	if len(providerSet) > 0 {
-		if _, ok := providerSet[providerKey]; !ok {
-			return false
-		}
-	}
-	return strings.EqualFold(strings.TrimSpace(pinnedModelKey), strings.TrimSpace(modelKey)) &&
-		responsesWebsocketAuthAvailableForModel(auth, modelKey, now)
+	return h.responsesWebsocketAuthMatchesModel(auth, providerSet, resolvedModelName, modelKey, now)
 }
 
 // responsesWebsocketResolvedModelName resolves a bare "auto" request to the model of
@@ -187,9 +190,12 @@ func responsesWebsocketProviderSetForModel(resolvedModelName string) (map[string
 		}
 		providerSet[providerKey] = struct{}{}
 	}
+	exactModel := strings.TrimSpace(resolvedModelName)
 	modelKey := baseModel
 	if modelKey == "" {
-		modelKey = strings.TrimSpace(resolvedModelName)
+		modelKey = exactModel
+	} else if len(providerSet) > 0 && exactModel != baseModel && len(handlers.RegisteredModelProviders(baseModel, baseModel)) == 0 {
+		modelKey = exactModel
 	}
 	return providerSet, modelKey
 }
@@ -205,6 +211,10 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketAuthMatchesModel(auth *cor
 	if (providerKey == "copilot" || providerKey == "devin") && h.AuthManager != nil && !h.AuthManager.HomeEnabled() {
 		source := h.AuthManager.ResolveExecutionModel(auth, resolvedModelName)
 		return source != "" && responsesWebsocketAuthAvailableForModel(auth, source, now)
+	}
+	exactModel := strings.TrimSpace(resolvedModelName)
+	if exactModel != "" && exactModel != modelKey && registry.GetGlobalRegistry().ClientSupportsModel(auth.ID, exactModel) {
+		return responsesWebsocketAuthAvailableForModel(auth, exactModel, now)
 	}
 	if modelKey != "" && !registry.GetGlobalRegistry().ClientSupportsModel(auth.ID, modelKey) {
 		return false

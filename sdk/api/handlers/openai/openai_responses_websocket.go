@@ -927,6 +927,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		if h == nil || h.AuthManager == nil {
 			return nil, false, false
 		}
+		if h.AuthManager.HomeEnabled() {
+			if auth, ok := h.AuthManager.GetExecutionSessionAuthByID(passthroughSessionID, authID); ok {
+				return auth, true, true
+			}
+		}
 		// Prefer the current manager view so hot-reloaded transport eligibility is
 		// observed even when the execution session still holds an older auth snapshot.
 		if auth, ok := h.AuthManager.GetByID(authID); ok {
@@ -952,13 +957,18 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	}
 	rememberPinnedAuth := func(authID string, modelName string) {
 		authID = strings.TrimSpace(authID)
-		auth, ok := sessionAuthByID(authID)
+		auth, homeRuntime, ok := sessionAuthByIDWithSource(authID)
 		if authID == "" || !ok || auth == nil {
 			return
 		}
 		pinnedAuthID = authID
 		providerKey := strings.ToLower(strings.TrimSpace(auth.Provider))
-		_, modelKey := responsesWebsocketProviderSetForModel(modelName)
+		var modelKey string
+		if homeRuntime {
+			modelKey = responsesWebsocketBaseModelKey(modelName)
+		} else {
+			_, modelKey = responsesWebsocketProviderSetForModel(modelName)
+		}
 		if providerKey != "" {
 			pinnedAuthByProvider[providerKey] = responsesWebsocketPinnedAuthState{authID: authID, modelKey: modelKey}
 		}

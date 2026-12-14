@@ -178,6 +178,9 @@ func (h *BaseAPIHandler) ResolveAutoModelForRequest(ctx context.Context, name, p
 	if h == nil || h.AuthManager == nil || thinking.ParseSuffix(name).ModelName != "auto" {
 		return ctx, name, nil
 	}
+	if name != "auto" && len(util.GetProviderName(name)) > 0 {
+		return ctx, name, nil
+	}
 	ctx, model, err := h.AuthManager.ResolveAutoRoute(ctx, name, func(id, modelType string, methods []string) bool {
 		if !allowImage && (isOpenAIImageOnlyModel(id) || modelType == registry.OpenAIImageModelType) || !allowSpeech && isXAISpeechOnlyModel(id) {
 			return false
@@ -253,6 +256,26 @@ func (h *BaseAPIHandler) providersForExecution(ctx context.Context, modelName, o
 		return h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel)
 	}
 	return providers, model, errMsg
+}
+
+// ResolveRequestedModelName resolves the special "auto" model name while respecting
+// Home-managed routing and any explicitly registered "auto" (or suffixed "auto(...)") route.
+func (h *BaseAPIHandler) ResolveRequestedModelName(modelName string) string {
+	if h != nil && h.AuthManager != nil && h.AuthManager.HomeEnabled() {
+		return modelName
+	}
+	initialSuffix := thinking.ParseSuffix(modelName)
+	if initialSuffix.ModelName != "auto" {
+		return modelName
+	}
+	if len(RegisteredModelProviders(modelName, initialSuffix.ModelName)) > 0 {
+		return modelName
+	}
+	resolvedBase := util.ResolveAutoModel(initialSuffix.ModelName)
+	if initialSuffix.HasSuffix {
+		return fmt.Sprintf("%s(%s)", resolvedBase, initialSuffix.RawSuffix)
+	}
+	return resolvedBase
 }
 
 func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowImageModel, allowSpeechModel bool) (providers []string, normalizedModel string, err *interfaces.ErrorMessage) {
@@ -434,7 +457,7 @@ func modelRoutersEnabled(host PluginModelRouterHost, skipPluginID string) bool {
 	return false
 }
 
-func (h *BaseAPIHandler) applyModelRouter(ctx context.Context, handlerType, modelName string, rawJSON []byte, stream bool, execOptions modelExecutionOptions) modelRouteDecision {
+func (h *BaseAPIHandler) applyModelRouter(ctx context.Context, handlerType, modelName string, rawJSON []byte, stream bool, alt string, execOptions modelExecutionOptions) modelRouteDecision {
 	var decision modelRouteDecision
 	if thinking.ParseSuffix(modelName).ModelName == "auto" && h.AuthManager != nil && !h.AuthManager.HomeEnabled() {
 		return decision
@@ -451,6 +474,7 @@ func (h *BaseAPIHandler) applyModelRouter(ctx context.Context, handlerType, mode
 		SourceFormat:   handlerType,
 		RequestedModel: modelName,
 		Stream:         stream,
+		Alt:            alt,
 		Headers:        modelExecutionHeaders(ctx, execOptions.Headers),
 		Query:          modelExecutionQuery(ctx, execOptions.Query),
 		Body:           cloneBytes(rawJSON),

@@ -6,6 +6,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	codexclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/codex/claude"
 	codexgemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/codex/gemini"
@@ -44,10 +45,10 @@ func CopilotTranslationRegistry(client, upstream translator.Format) *translator.
 	return translator.Default()
 }
 
-func TranslateCopilotRequestPair(ctx context.Context, r *translator.Registry, headers http.Header, cfg *config.Config, from, to translator.Format, model string, original, working []byte, stream bool) ([]byte, []byte, bool, error) {
+func TranslateCopilotRequestPair(ctx context.Context, r *translator.Registry, headers http.Header, cfg *config.Config, from, to translator.Format, model string, original, working []byte, stream, deferCodexIntNorm bool) ([]byte, []byte, bool, error) {
 	return translateRequestPair(original, working, func(body []byte) ([]byte, bool, error) {
 		if r != copilotResponses {
-			out, changed, err := TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntent(ctx, headers, cfg, from, to, model, body, stream, false)
+			out, changed, err := translateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx, headers, cfg, copilot.Provider, from, to, model, body, stream, false, deferCodexIntNorm)
 			if err == nil && to == translator.FormatClaude && (from == translator.FormatOpenAI || from == translator.FormatOpenAIResponse) {
 				// The shared Claude translators synthesize a Claude Code user ID. Copilot
 				// already identifies the session by header. Keep caller and plugin IDs.
@@ -63,7 +64,12 @@ func TranslateCopilotRequestPair(ctx context.Context, r *translator.Registry, he
 			}
 			return out, changed, err
 		}
-		req := TranslateCopilotResponsesEnvelope(ctx, r, headers, from, translator.RequestEnvelope{Format: from, Model: model, Body: body, Stream: stream})
+		// The Copilot-specific converters take client protocol input.
+		if !deferCodexIntNorm {
+			req := TranslateCopilotResponsesEnvelope(ctx, r, headers, from, translator.RequestEnvelope{Format: from, Model: model, Body: body, Stream: stream})
+			return req.Body, req.ConfigurationUpdatesChanged, req.Err
+		}
+		req := r.TranslateRequestEnvelope(ctx, from, to, translator.RequestEnvelope{Format: from, Model: model, Body: body, Stream: stream})
 		return req.Body, req.ConfigurationUpdatesChanged, req.Err
 	})
 }
@@ -71,7 +77,7 @@ func TranslateCopilotRequestPair(ctx context.Context, r *translator.Registry, he
 // TranslateCopilotResponsesEnvelope preserves the selected model and configured plugin hooks
 // when a Copilot account requires standard Responses wire for a Chat or Messages request.
 func TranslateCopilotResponsesEnvelope(ctx context.Context, r *translator.Registry, headers http.Header, from translator.Format, req translator.RequestEnvelope) translator.RequestEnvelope {
-	if IsCodexUserAgent(headers) {
+	if IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(copilot.Provider, translator.FormatOpenAIResponse.String(), req.Model) {
 		req.Body = NormalizeCodexToolIntegerTypes(req.Body, headers)
 	}
 	return r.TranslateRequestEnvelope(ctx, from, translator.FormatOpenAIResponse, req)

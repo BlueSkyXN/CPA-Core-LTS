@@ -663,9 +663,50 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 			AudioOutputTokens:     coreusage.CloneInt64Ptr(record.Detail.AudioOutputTokens),
 			CacheCreation5mTokens: coreusage.CloneInt64Ptr(record.Detail.CacheCreation5mTokens),
 			CacheCreation1hTokens: coreusage.CloneInt64Ptr(record.Detail.CacheCreation1hTokens),
+			Measurements:          pluginapi.UsageMeasurementsPtr(pluginUsageMeasurementsFromCore(record.Detail.MeasurementSlice())),
 		},
 		ResponseHeaders: cloneHeader(record.ResponseHeaders),
 	})
+}
+
+func pluginUsageMeasurementsFromCore(items []coreusage.Measurement) []pluginapi.UsageMeasurement {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]pluginapi.UsageMeasurement, len(items))
+	for i, item := range items {
+		var valPtr *float64
+		if item.Value != nil {
+			v := *item.Value
+			valPtr = &v
+		}
+		out[i] = pluginapi.UsageMeasurement{
+			Name:  item.Name,
+			Value: valPtr,
+			Unit:  item.Unit,
+		}
+	}
+	return out
+}
+
+func clonePluginUsageMeasurements(items []pluginapi.UsageMeasurement) []pluginapi.UsageMeasurement {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]pluginapi.UsageMeasurement, len(items))
+	for i, item := range items {
+		var valPtr *float64
+		if item.Value != nil {
+			v := *item.Value
+			valPtr = &v
+		}
+		out[i] = pluginapi.UsageMeasurement{
+			Name:  item.Name,
+			Value: valPtr,
+			Unit:  item.Unit,
+		}
+	}
+	return out
 }
 
 func (a *thinkingAdapter) Apply(body []byte, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo) (out []byte, err error) {

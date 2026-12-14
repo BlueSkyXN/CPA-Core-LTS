@@ -1757,6 +1757,7 @@ func validPlugin(plugin pluginapi.Plugin) bool {
 		caps.ResponseInterceptor != nil ||
 		caps.StreamChunkInterceptor != nil ||
 		caps.WebSocketResponseObserver != nil ||
+		caps.CompactionProvider != nil ||
 		caps.ThinkingApplier != nil ||
 		caps.UsagePlugin != nil ||
 		caps.CommandLinePlugin != nil ||

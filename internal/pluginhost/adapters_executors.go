@@ -1021,7 +1021,7 @@ func (a *executorAdapter) translateExecutorResponse(ctx context.Context, prepare
 }
 
 func (a *executorAdapter) translateExecutorStreamChunks(ctx context.Context, prepared preparedExecutorCall, in <-chan pluginapi.ExecutorStreamChunk) <-chan pluginapi.ExecutorStreamChunk {
-	return a.translateExecutorStreamChunksWithUsage(ctx, prepared, in, nil, nil)
+	return a.translateExecutorStreamChunksWithUsage(ctx, prepared, in, nil, nil, nil)
 }
 
 func (a *executorAdapter) translateExecutorStreamPayload(ctx context.Context, prepared preparedExecutorCall, payload []byte, param *any) [][]byte {
@@ -1187,6 +1187,8 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 	internallogging.SetResponseHeaders(ctx, cloneHeader(pluginResp.Headers))
 	if reporter != nil {
 		reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
+	} else {
+		helps.ObservePluginUsageMeasurements(ctx, a.pluginID, pluginResp.UsageMeasurements)
 	}
 	if reporter != nil && len(pluginResp.Payload) > 0 {
 		reporter.MarkFirstResponseByte()
@@ -1217,6 +1219,19 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		return nil, nil, errAvailable
 	}
 	var reporter *helps.UsageReporter
+	var streamCollector *helps.PluginUsageMeasurementCollector
+
+	publishStreamSetupFailure := func(failureErr error) {
+		measurements := streamCollector.Finalize()
+		if reporter == nil {
+			return
+		}
+		if len(measurements) > 0 {
+			reporter.PublishFailureWithDetail(ctx, usage.Detail{Measurements: usage.MeasurementsPtr(measurements)}, failureErr)
+			return
+		}
+		reporter.PublishFailure(ctx, failureErr)
+	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			a.host.fusePlugin(a.pluginID, "Executor.ExecuteStream", recovered)
@@ -1227,17 +1242,15 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 				return
 			}
 			err = fmt.Errorf("plugin executor %s stream panic: %v", a.Identifier(), recovered)
-			if reporter != nil {
-				reporter.PublishFailure(ctx, err)
-			}
+			publishStreamSetupFailure(err)
 			return
 		}
 		if errLifecycle := a.homeExecutorLifecycleError(err); errLifecycle != nil {
 			err = errLifecycle
 			return
 		}
-		if err != nil && reporter != nil {
-			reporter.PublishFailure(ctx, err)
+		if err != nil {
+			publishStreamSetupFailure(err)
 		}
 	}()
 
@@ -1288,21 +1301,24 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		reporter.EnableSemanticTiming(prepared.outputFormat.String())
 		reporter.StartResponseTiming()
 		streamCtx = helps.WithUsageReporter(streamCtx, reporter)
+		// Isolate per-stream measurements so async streamBridge callbacks record
+		// accepted emit/close measurements before any failure or post-terminal abort.
+		streamCtx, streamCollector = helps.WithPluginUsageMeasurementCollector(streamCtx)
 	}
 	pluginResp, errExecuteStream := a.executor.ExecuteStream(streamCtx, pluginReq)
 	if ctx != nil && ctx.Err() != nil {
-		if reporter != nil {
-			reporter.PublishFailure(ctx, ctx.Err())
-		}
+		publishStreamSetupFailure(ctx.Err())
+		reporter = nil
 		return nil, nil, ctx.Err()
 	}
 	if errExecuteStream != nil {
 		errReturn := a.homeLocalExecutorError(ctx, errExecuteStream)
 		// A Home lifecycle rejection (quiesce / closed client) never reached the plugin
 		// and settles no account usage; every other RPC failure is published here.
-		if a.homeExecutorLifecycleError(errReturn) == nil && reporter != nil {
-			reporter.PublishFailure(ctx, errExecuteStream)
+		if a.homeExecutorLifecycleError(errReturn) == nil {
+			publishStreamSetupFailure(errExecuteStream)
 		}
+		reporter = nil
 		return nil, nil, errReturn
 	}
 	// 插件调用已返回，建流桥接解除；后续请求取消由跟随请求 ctx 的转换协程处理。
@@ -1311,6 +1327,11 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 	}
 	if reporter != nil {
 		reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
+		// Apply start-of-stream response measurements as defaults so any async
+		// emit/close callbacks that already ran before ExecuteStream returned win.
+		streamCollector.ObserveDefaults(a.pluginID, pluginResp.UsageMeasurements)
+	} else {
+		helps.ObservePluginUsageMeasurementDefaults(ctx, a.pluginID, pluginResp.UsageMeasurements)
 	}
 	internallogging.SetResponseHeaders(ctx, cloneHeader(pluginResp.Headers))
 	if reporter != nil && !isClaudePluginOpenAI(prepared) {
@@ -1318,7 +1339,7 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		ctx = context.WithValue(ctx, pluginStreamDeliveryKey{}, delivery)
 		streamCtx = context.WithValue(streamCtx, pluginStreamDeliveryKey{}, delivery)
 	}
-	streamResult := a.settleAndTranslateExecutorStream(ctx, streamCtx, cancelStream, pluginReq, prepared, reporter, pluginResp, cancelStreamToPlugin)
+	streamResult := a.settleAndTranslateExecutorStream(ctx, streamCtx, cancelStream, pluginReq, prepared, reporter, streamCollector, pluginResp, cancelStreamToPlugin)
 	streamHandedOff = true
 	return streamResult, pluginResp.Attribution, nil
 }
@@ -1648,6 +1669,38 @@ func mergeExecutorMetadata(reqMetadata, optsMetadata map[string]any) map[string]
 		merged[key] = value
 	}
 	return merged
+}
+
+func (a *executorAdapter) tapExecutorStreamMeasurements(ctx context.Context, in <-chan pluginapi.ExecutorStreamChunk) <-chan pluginapi.ExecutorStreamChunk {
+	if in == nil {
+		return nil
+	}
+	out := make(chan pluginapi.ExecutorStreamChunk)
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case chunk, ok := <-in:
+				if !ok {
+					return
+				}
+				if len(chunk.UsageMeasurements) > 0 {
+					helps.ObservePluginUsageMeasurements(ctx, a.pluginID, chunk.UsageMeasurements)
+				}
+				if chunk.Err == nil && len(chunk.Payload) == 0 && len(chunk.UsageMeasurements) > 0 {
+					continue
+				}
+				select {
+				case out <- chunk:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	return out
 }
 
 func (a *executorAdapter) mapExecutorStreamChunks(ctx context.Context, in <-chan pluginapi.ExecutorStreamChunk) <-chan coreexecutor.StreamChunk {

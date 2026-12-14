@@ -62,6 +62,7 @@ type rpcCapabilities struct {
 	ResponseInterceptor               bool                         `json:"response_interceptor"`
 	StreamChunkInterceptor            bool                         `json:"response_stream_interceptor"`
 	WebSocketResponseObserver         bool                         `json:"websocket_response_observer"`
+	CompactionProvider                bool                         `json:"compaction_provider,omitempty"`
 	ThinkingApplier                   bool                         `json:"thinking_applier"`
 	UsagePlugin                       bool                         `json:"usage_plugin"`
 	CommandLinePlugin                 bool                         `json:"command_line_plugin"`
@@ -83,9 +84,10 @@ type rpcIdentifierResponse struct {
 }
 
 type rpcExecutorStreamResponse struct {
-	Headers     http.Header                     `json:"headers,omitempty"`
-	Chunks      []pluginapi.ExecutorStreamChunk `json:"chunks,omitempty"`
-	Attribution *pluginapi.UsageAttribution     `json:"attribution,omitempty"`
+	Headers           http.Header                     `json:"headers,omitempty"`
+	Chunks            []pluginapi.ExecutorStreamChunk `json:"chunks,omitempty"`
+	Attribution       *pluginapi.UsageAttribution     `json:"attribution,omitempty"`
+	UsageMeasurements []pluginapi.UsageMeasurement    `json:"usage_measurements,omitempty"`
 }
 
 type rpcAuthLoginStartRequest struct {
@@ -151,6 +153,21 @@ type rpcStreamChunkInterceptRequest struct {
 
 type rpcWebSocketResponseEvent struct {
 	pluginapi.WebSocketResponseEvent
+	HostCallbackID string `json:"host_callback_id,omitempty"`
+}
+
+type rpcCompactionRequest struct {
+	pluginapi.CompactionRequest
+	HostCallbackID string `json:"host_callback_id,omitempty"`
+}
+
+type rpcCompactionSealRequest struct {
+	pluginapi.CompactionSealRequest
+	HostCallbackID string `json:"host_callback_id,omitempty"`
+}
+
+type rpcCompactionExpandRequest struct {
+	pluginapi.CompactionExpandRequest
 	HostCallbackID string `json:"host_callback_id,omitempty"`
 }
 
@@ -298,6 +315,7 @@ func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 		ResponseInterceptor:               caps.ResponseInterceptor != nil,
 		StreamChunkInterceptor:            caps.StreamChunkInterceptor != nil,
 		WebSocketResponseObserver:         caps.WebSocketResponseObserver != nil,
+		CompactionProvider:                caps.CompactionProvider != nil,
 		ThinkingApplier:                   caps.ThinkingApplier != nil,
 		UsagePlugin:                       caps.UsagePlugin != nil,
 		CommandLinePlugin:                 caps.CommandLinePlugin != nil,

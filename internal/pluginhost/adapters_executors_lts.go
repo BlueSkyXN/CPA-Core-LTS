@@ -788,17 +788,17 @@ func (a *executorAdapter) executorStreamPassthrough(prepared preparedExecutorCal
 			!a.host.hasResponseTranslationHooks())
 }
 
-func (a *executorAdapter) translateExecutorStreamChunksWithUsage(ctx context.Context, prepared preparedExecutorCall, in <-chan pluginapi.ExecutorStreamChunk, reporter *helps.UsageReporter, cancelStream context.CancelFunc) <-chan pluginapi.ExecutorStreamChunk {
+func (a *executorAdapter) translateExecutorStreamChunksWithUsage(ctx context.Context, prepared preparedExecutorCall, in <-chan pluginapi.ExecutorStreamChunk, reporter *helps.UsageReporter, streamCollector *helps.PluginUsageMeasurementCollector, cancelStream context.CancelFunc) <-chan pluginapi.ExecutorStreamChunk {
 	if prepared.requestedFormat == "" {
 		// 直通没有转换协程接管清理，ExecuteStream 不会为它派生执行 ctx。
-		return observeFormalPluginStreamUsage(ctx, reporter, prepared.outputFormat, in)
+		return observeFormalPluginStreamUsageWithMeasurements(ctx, reporter, a.pluginID, streamCollector, prepared.outputFormat, in, nil)
 	}
 	if in == nil {
 		// 空流没有协程，执行已结束，这里同步释放派生 ctx。
 		if cancelStream != nil {
 			cancelStream()
 		}
-		return observeFormalPluginStreamUsage(ctx, reporter, prepared.outputFormat, nil)
+		return observeFormalPluginStreamUsageWithMeasurements(ctx, reporter, a.pluginID, streamCollector, prepared.outputFormat, nil, nil)
 	}
 	sameFormat := prepared.outputFormat == prepared.requestedFormat
 	// Responses always enters translation so its usage-details normalization
@@ -808,7 +808,7 @@ func (a *executorAdapter) translateExecutorStreamChunksWithUsage(ctx context.Con
 	// otherwise the stream is returned verbatim. 直通分支同样观察 usage 并释放派生
 	// ctx（有界观察协程负责结算，见 observeFormalPluginStreamUsage），不泄漏取消。
 	if sameFormat && prepared.requestedFormat != sdktranslator.FormatOpenAIResponse && !sdktranslator.HasStreamResponseTransformer(prepared.outputFormat, prepared.requestedFormat) && !a.host.hasResponseTranslationHooks() {
-		return observeFormalPluginStreamUsageWithCancel(ctx, reporter, prepared.outputFormat, in, cancelStream)
+		return observeFormalPluginStreamUsageWithMeasurements(ctx, reporter, a.pluginID, streamCollector, prepared.outputFormat, in, cancelStream)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -821,7 +821,7 @@ func (a *executorAdapter) translateExecutorStreamChunksWithUsage(ctx context.Con
 	go func() {
 		defer close(out)
 		var param any
-		usage := formalPluginStreamUsage{reporter: reporter, format: prepared.outputFormat}
+		usage := formalPluginStreamUsage{reporter: reporter, pluginID: a.pluginID, collector: streamCollector, format: prepared.outputFormat}
 		var streamErr error
 		usageHandedOff := false
 		// 结算先于取消：终止派生 ctx 前必须先落定统计终态（对齐 Claude 转换路径）。
@@ -908,6 +908,9 @@ func (a *executorAdapter) translateExecutorStreamChunksWithUsage(ctx context.Con
 					}
 					return
 				}
+				if len(chunk.UsageMeasurements) > 0 {
+					usage.observeMeasurements(chunk.UsageMeasurements)
+				}
 				if chunk.Err != nil {
 					streamErr = chunk.Err
 					usage.publish(ctx, streamErr)
@@ -929,6 +932,9 @@ func (a *executorAdapter) translateExecutorStreamChunksWithUsage(ctx context.Con
 					}
 					_ = sendExecutorPluginStreamChunk(ctx, out, chunk)
 					return
+				}
+				if len(chunk.Payload) == 0 && len(chunk.UsageMeasurements) > 0 {
+					continue
 				}
 				// usage 必须观察原始分片（如不带换行符的完整 JSON 块），而翻译接收 deframed 事件。
 				usage.observe(chunk.Payload)
@@ -993,9 +999,15 @@ func finalizeExecutorStreamFailure(ctx context.Context, cancelStream context.Can
 			if !ok {
 				return
 			}
+			if len(chunk.UsageMeasurements) > 0 {
+				usage.observeMeasurements(chunk.UsageMeasurements)
+			}
 			if chunk.Err != nil {
 				observePluginStreamFailure(&usage.buffer, chunk.Err)
 				return
+			}
+			if len(chunk.Payload) == 0 && len(chunk.UsageMeasurements) > 0 {
+				continue
 			}
 			usage.observe(chunk.Payload)
 		}
@@ -1009,6 +1021,13 @@ func (a *executorAdapter) settleAndTranslateExecutorResponse(
 	pluginResp pluginapi.ExecutorResponse,
 	reporter *helps.UsageReporter,
 ) ([]byte, error) {
+	responseUsageDetail := func() coreusage.Detail {
+		detail := helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload)
+		if measurements := helps.NormalizePluginUsageMeasurements(a.pluginID, pluginResp.UsageMeasurements); len(measurements) > 0 {
+			detail.Measurements = coreusage.MeasurementsPtr(helps.MergeUsageMeasurements(detail.MeasurementSlice(), measurements))
+		}
+		return detail
+	}
 	var translated []byte
 	if isClaudePluginOpenAI(prepared) {
 		checked := &claudecommon.PluginResponseState{Chat: prepared.requestedFormat == sdktranslator.FormatOpenAI}
@@ -1020,7 +1039,7 @@ func (a *executorAdapter) settleAndTranslateExecutorResponse(
 				if pluginExecutorUsageReported(prepared.outputFormat, pluginResp.Payload) {
 					reporter.SetUsageProvenance(coreusage.UsageProvenanceProviderReportedUnverified)
 				}
-				reporter.PublishFailureWithDetail(ctx, helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload), err)
+				reporter.PublishFailureWithDetail(ctx, responseUsageDetail(), err)
 			}
 			return nil, err
 		}
@@ -1036,7 +1055,7 @@ func (a *executorAdapter) settleAndTranslateExecutorResponse(
 				if pluginExecutorUsageReported(prepared.outputFormat, pluginResp.Payload) {
 					reporter.SetUsageProvenance(coreusage.UsageProvenanceProviderReportedUnverified)
 				}
-				reporter.PublishFailureWithDetail(ctx, helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload), err)
+				reporter.PublishFailureWithDetail(ctx, responseUsageDetail(), err)
 			}
 			return nil, err
 		}
@@ -1045,7 +1064,7 @@ func (a *executorAdapter) settleAndTranslateExecutorResponse(
 		if pluginExecutorUsageReported(prepared.outputFormat, pluginResp.Payload) {
 			reporter.SetUsageProvenance(coreusage.UsageProvenanceProviderReportedUnverified)
 		}
-		reporter.Publish(ctx, helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload))
+		reporter.Publish(ctx, responseUsageDetail())
 		reporter.EnsurePublished(ctx)
 	}
 	if translated == nil {
@@ -1099,37 +1118,42 @@ func (a *executorAdapter) settleAndTranslateExecutorStream(
 	pluginReq pluginapi.ExecutorRequest,
 	prepared preparedExecutorCall,
 	reporter *helps.UsageReporter,
+	streamCollector *helps.PluginUsageMeasurementCollector,
 	pluginResp pluginapi.ExecutorStreamResponse,
 	cancelStreamToPlugin func(),
 ) *coreexecutor.StreamResult {
+	inChunks := pluginResp.Chunks
+	if reporter == nil {
+		inChunks = a.tapExecutorStreamMeasurements(ctx, inChunks)
+	}
 	if isClaudePluginOpenAI(prepared) {
 		parent := ctx
 		if parent == nil {
 			parent = context.Background()
 		}
-		chunks := a.translateClaudePluginStream(parent, cancelStream, pluginReq, prepared, reporter, pluginResp.Chunks, cancelStreamToPlugin)
+		chunks := a.translateClaudePluginStreamWithMeasurements(parent, cancelStream, pluginReq, prepared, reporter, streamCollector, inChunks, cancelStreamToPlugin)
 		return &coreexecutor.StreamResult{Headers: cloneHeader(pluginResp.Headers), Chunks: a.mapExecutorStreamChunks(parent, chunks)}
 	}
 	if !a.executorStreamPassthrough(prepared) {
 		// 所有非直通流（跨格式、同格式 OpenAIResponse、含流转换器或响应 hook 的同格式）
 		// 统一走单协程结算与转换路径，避免上游先关闭时抢先发布成功；
 		// 仅纯直通流落入下方的 observeFormalPluginStreamUsage。
-		pluginChunks := a.watchExecutorStreamCancellationShared(streamCtx, pluginReq, pluginResp.Chunks, cancelStreamToPlugin)
+		pluginChunks := a.watchExecutorStreamCancellationShared(streamCtx, pluginReq, inChunks, cancelStreamToPlugin)
 		// 转换协程的 select/发送跟随请求 ctx（带 reporter 值）；插件与 watch
 		// 留在与请求取消解耦的执行 ctx 上，收尾期间不受客户端取消影响。
 		convCtx := ctx
 		if reporter != nil {
 			convCtx = helps.WithUsageReporter(ctx, reporter)
 		}
-		translated := a.translateExecutorStreamChunksWithUsage(convCtx, prepared, pluginChunks, reporter, cancelStream)
+		translated := a.translateExecutorStreamChunksWithUsage(convCtx, prepared, pluginChunks, reporter, streamCollector, cancelStream)
 		return &coreexecutor.StreamResult{Headers: cloneHeader(pluginResp.Headers), Chunks: a.mapExecutorStreamChunks(ctx, translated)}
 	}
-	rawPluginChunks := observeFormalPluginStreamUsage(streamCtx, reporter, prepared.outputFormat, pluginResp.Chunks)
+	rawPluginChunks := observeFormalPluginStreamUsageWithMeasurements(streamCtx, reporter, a.pluginID, streamCollector, prepared.outputFormat, inChunks, nil)
 	pluginChunks := a.watchExecutorStreamCancellationShared(streamCtx, pluginReq, rawPluginChunks, cancelStreamToPlugin)
 	return &coreexecutor.StreamResult{
 		Headers: cloneHeader(pluginResp.Headers),
 		// 转换协程同样跟随请求 ctx：客户端取消要能终止转换与上游执行。
-		Chunks: a.mapExecutorStreamChunks(ctx, a.translateExecutorStreamChunksWithUsage(ctx, prepared, pluginChunks, nil, cancelStream)),
+		Chunks: a.mapExecutorStreamChunks(ctx, a.translateExecutorStreamChunksWithUsage(ctx, prepared, pluginChunks, nil, nil, cancelStream)),
 	}
 }
 

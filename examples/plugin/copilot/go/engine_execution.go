@@ -173,7 +173,11 @@ func (r *pluginRuntime) prepareEngine(req rpcExecutorRequest, model string) (*co
 			return nil, newPluginCallError("invalid_request", copilotCannotResolvePrevious, http.StatusBadRequest, false)
 		}
 	}
-	if owner := exec.engine.ContinuationAuth(request, opts); owner != "" && owner != auth.ID {
+	owner, err := exec.engine.ContinuationAuth(ctx, request, opts)
+	if err != nil {
+		return nil, engineFailure(err, meter.Snapshot())
+	}
+	if owner != "" && owner != auth.ID {
 		return nil, newPluginCallError("continuation_account", "Copilot continuation belongs to another account; resend the full conversation history", http.StatusConflict, false)
 	}
 	ok = true

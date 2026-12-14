@@ -19,7 +19,7 @@ func TestStreamCallbacksStructuredLifecyclePreservesLTSClassification(t *testing
 			if method == "emit" {
 				_, err = host.callHostStreamEmit(context.Background(), body)
 			} else {
-				_, err = host.callHostStreamClose(body)
+				_, err = host.callHostStreamClose(context.Background(), body)
 			}
 			if err != nil {
 				t.Fatal(err)
