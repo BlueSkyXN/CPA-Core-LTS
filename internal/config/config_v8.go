@@ -1284,6 +1284,9 @@ func ValidateV8Config(data []byte) error {
 	if errDecode := decoder.Decode(&cfg); errDecode != nil {
 		return errDecode
 	}
+	if err := cfg.Client.Codex.Compaction.Validate(); err != nil {
+		return err
+	}
 	if errModels := cfg.Models.Validate(); errModels != nil {
 		return errModels
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexmetadata"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	requestlogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -97,7 +98,11 @@ func (l *websocketTimelineLog) Append(eventType string, payload []byte, timestam
 		return
 	}
 	if strings.EqualFold(strings.TrimSpace(eventType), "request") {
-		payload = codexmetadata.RedactRequestBodyForLog(payload)
+		if helps.HasResponsesCompactionItem(payload) || helps.HasResponsesCompactionTrigger(payload) {
+			payload = []byte(helps.RedactedCompactionBody)
+		} else {
+			payload = codexmetadata.RedactRequestBodyForLog(payload)
+		}
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()

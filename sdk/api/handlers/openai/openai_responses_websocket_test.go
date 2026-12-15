@@ -2308,6 +2308,19 @@ func TestWebsocketTimelineLogFallsBackToMemoryWithoutSource(t *testing.T) {
 	}
 }
 
+func TestWebsocketTimelineCompactionRedactsHistory(t *testing.T) {
+	for _, kind := range []string{"compaction", "compaction_trigger"} {
+		body := fmt.Appendf(nil, `{"type":"response.create","input":[{"role":"user","content":"private-fixture"},{"type":%q}]}`, kind)
+		original := bytes.Clone(body)
+		timeline := newInMemoryWebsocketTimelineLog()
+		timeline.BeginRequest()
+		timeline.Append("request", body, time.Now())
+		if !bytes.Equal(original, body) || strings.Contains(timeline.String(), "private-fixture") || !strings.Contains(timeline.String(), "REDACTED COMPACTION") {
+			t.Fatalf("incorrect %s capture", kind)
+		}
+	}
+}
+
 func TestWebsocketTimelineLogRedactsCodexWorkspaceMetadata(t *testing.T) {
 	payload := []byte(`{"type":"response.create","client_metadata":{"x-codex-turn-metadata":"{\"request_kind\":\"turn\",\"thread_id\":\"thread-1\",\"workspaces\":{\"/Users/private/project\":{\"associated_remote_urls\":{\"origin\":\"https://user:credential-sentinel@example.com/org/repo.git\"}}}}"}}`)
 	original := bytes.Clone(payload)

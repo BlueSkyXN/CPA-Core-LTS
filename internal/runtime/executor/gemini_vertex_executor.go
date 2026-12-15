@@ -294,14 +294,17 @@ func (e *GeminiVertexExecutor) HttpRequest(ctx context.Context, auth *cliproxyau
 
 // Execute performs a non-streaming request to the Vertex AI API.
 func (e *GeminiVertexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
-	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if opts.Alt == "responses/compact" {
-		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	if err := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); err != nil {
+		return cliproxyexecutor.Response{}, compactionExpandError(err)
 	}
+	if requestsCompaction(req, opts) {
+		return executeStandardCompaction(ctx, e.cfg, e, auth, req, opts)
+	}
+	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if helps.ShouldExecuteVertexOpenAPIForRequest(e.cfg, auth, req.Model, opts) {
 		return e.executeOpenAPI(ctx, auth, req, opts)
 	}
-	if shouldExecuteVertexInteractions(auth, opts) {
+	if shouldExecuteVertexInteractions(auth, opts) || (isSummaryTurn(ctx) && isNativeVertexInteractionsAuth(auth)) {
 		return e.executeInteractions(ctx, auth, req, opts)
 	}
 	// Try API key authentication first
@@ -322,10 +325,13 @@ func (e *GeminiVertexExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 
 // ExecuteStream performs a streaming request to the Vertex AI API.
 func (e *GeminiVertexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if opts.Alt == "responses/compact" {
-		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	if err := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); err != nil {
+		return nil, compactionExpandError(err)
 	}
+	if requestsCompaction(req, opts) {
+		return streamStandardCompaction(ctx, e.cfg, e, auth, req, opts)
+	}
+	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if helps.ShouldExecuteVertexOpenAPIForRequest(e.cfg, auth, req.Model, opts) {
 		return e.executeOpenAPIStream(ctx, auth, req, opts)
 	}
@@ -350,6 +356,9 @@ func (e *GeminiVertexExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 
 // CountTokens counts tokens for the given request using the Vertex AI API.
 func (e *GeminiVertexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if err := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); err != nil {
+		return cliproxyexecutor.Response{}, compactionExpandError(err)
+	}
 	if helps.ShouldExecuteVertexOpenAPIForRequest(e.cfg, auth, req.Model, opts) {
 		normalizedReq, normalizedOpts := normalizeVertexOpenAPIRequest(req, opts)
 		return NewOpenAICompatExecutor(e.Identifier(), e.cfg).CountTokens(ctx, auth, normalizedReq, normalizedOpts)
@@ -545,8 +554,14 @@ func (e *GeminiVertexExecutor) executeWithServiceAccount(ctx context.Context, au
 	from := opts.SourceFormat
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
+	if isSummaryTurn(ctx) {
+		disableGeminiSummaryTools(doc, false)
+	}
 	policyPayload := doc.Bytes()
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, "gemini", from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers, auth.AuthKind())
+	if isSummaryTurn(ctx) && !geminiSummaryToolsSafe(doc, false) {
+		return cliproxyexecutor.Response{}, unsafeSummaryTools()
+	}
 	body = doc.Bytes()
 	body = helps.ProtectConfiguredEffort(e.cfg, policyPayload, body, "gemini", e.Identifier(), req, opts)
 	reporter.SetTranslatedReasoningEffort(body, "gemini")
@@ -619,6 +634,12 @@ func (e *GeminiVertexExecutor) executeWithServiceAccount(ctx context.Context, au
 		return resp, errRead
 	}
 	reporter.ObserveResponseModel(data)
+	if isSummaryTurn(ctx) {
+		if errSummary := validateGeminiSummary(data, false); errSummary != nil {
+			reporter.PublishFailureWithDetail(ctx, helps.ParseGeminiUsage(data), errSummary)
+			return cliproxyexecutor.Response{}, errSummary
+		}
+	}
 
 	// For Imagen models, convert response to Gemini format before translation
 	// This ensures Imagen responses use the same format as gemini-3-pro-image-preview
@@ -748,8 +769,14 @@ func (e *GeminiVertexExecutor) executeWithAPIKey(ctx context.Context, auth *clip
 	}
 	_ = doc.Delete("session_id")
 
+	if isSummaryTurn(ctx) {
+		disableGeminiSummaryTools(doc, false)
+	}
 	policyPayload := doc.Bytes()
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers, auth.AuthKind())
+	if isSummaryTurn(ctx) && !geminiSummaryToolsSafe(doc, false) {
+		return cliproxyexecutor.Response{}, unsafeSummaryTools()
+	}
 	body = doc.Bytes()
 	body = helps.ProtectConfiguredEffort(e.cfg, policyPayload, body, to.String(), e.Identifier(), req, opts)
 	reporter.SetTranslatedReasoningEffort(body, to.String())
@@ -819,6 +846,12 @@ func (e *GeminiVertexExecutor) executeWithAPIKey(ctx context.Context, auth *clip
 		return resp, errRead
 	}
 	reporter.ObserveResponseModel(data)
+	if isSummaryTurn(ctx) {
+		if errSummary := validateGeminiSummary(data, false); errSummary != nil {
+			reporter.PublishFailureWithDetail(ctx, helps.ParseGeminiUsage(data), errSummary)
+			return cliproxyexecutor.Response{}, errSummary
+		}
+	}
 	if isImagenModel(baseModel) {
 		data = convertImagenToGeminiResponse(data, baseModel)
 	}
@@ -2215,8 +2248,14 @@ func (e *GeminiVertexExecutor) executeInteractions(ctx context.Context, auth *cl
 
 	url := vertexInteractionsURL(baseURL, projectID, false)
 
+	if isSummaryTurn(ctx) {
+		disableGeminiSummaryTools(doc, true)
+	}
 	policyPayload := doc.Bytes()
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, "interactions", from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers, auth.AuthKind())
+	if isSummaryTurn(ctx) && !geminiSummaryToolsSafe(doc, true) {
+		return cliproxyexecutor.Response{}, unsafeSummaryTools()
+	}
 	body = doc.Bytes()
 	body = helps.ProtectConfiguredEffort(e.cfg, policyPayload, body, "interactions", e.Identifier(), req, opts)
 	reporter.SetTranslatedRequestMetadata(body, "interactions")
@@ -2292,6 +2331,13 @@ func (e *GeminiVertexExecutor) executeInteractions(ctx context.Context, auth *cl
 	}
 	reporter.ObserveResponseModel(data)
 	targetFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
+	if isSummaryTurn(ctx) {
+		if errSummary := validateGeminiSummary(data, true); errSummary != nil {
+			reporter.PublishFailureWithDetail(ctx, helps.ParseInteractionsUsage(data), errSummary)
+			return cliproxyexecutor.Response{}, errSummary
+		}
+		data = normalizeInteractionsSummary(data)
+	}
 	var param any
 	out := sdktranslator.TranslateNonStream(ctx, sdktranslator.FormatInteractions, targetFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, data, &param)
 	if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {

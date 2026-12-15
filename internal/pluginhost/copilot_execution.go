@@ -144,6 +144,17 @@ func (a *executorAdapter) bindCopilotExecution(ctx context.Context, auth *coreau
 	if !call.copilotEngine {
 		return ctx
 	}
+	// Only host-prepared summaries may skip the virtual model planner.
+	delete(req.Metadata, copilot.HostSummaryMetadataKey)
+	if ctx != nil && ctx.Value(copilotSummaryKey{}) == true {
+		if req.Metadata == nil {
+			req.Metadata = make(map[string]any)
+		}
+		// An older engine does not know the marker. Keep the compact route
+		// explicit so it rejects this call before planning or generating.
+		req.Alt = "responses/compact"
+		req.Metadata[copilot.HostSummaryMetadataKey] = true
+	}
 	state := &pluginapi.CopilotExecutionContext{}
 	if a.copilotHome(ctx, auth) {
 		state = a.copilotDispatch(auth, call.req)

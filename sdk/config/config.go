@@ -30,6 +30,7 @@ type ModelCatalogs = internalconfig.ModelCatalogs
 type ClientConfig = internalconfig.ClientConfig
 type ClaudeClientConfig = internalconfig.ClaudeClientConfig
 type CodexClientConfig = internalconfig.CodexClientConfig
+type CodexCompactionConfig = internalconfig.CodexCompactionConfig
 type CodexWebSearchResultCacheConfig = internalconfig.CodexWebSearchResultCacheConfig
 type StreamingConfig = internalconfig.StreamingConfig
 type ClaudeCodeConfig = internalconfig.ClaudeCodeConfig

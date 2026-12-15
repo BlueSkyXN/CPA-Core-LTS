@@ -694,3 +694,91 @@ func TestResponsesWebsocketCompactionPluginNestedSameAuthKeepsSocketOpen(t *test
 		})
 	}
 }
+
+// A second compact request must see the installed checkpoint exactly once,
+// even on an HTTP-only upstream reached via the downstream websocket.
+func TestResponsesWebsocketGeminiLocalCompactionReplay(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const model = "gemini-ws-compaction"
+	requests := make(chan string, 4)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requests <- string(body)
+		response := `{"candidates":[{"content":{"role":"model","parts":[{"text":"HANDOFF_FIXTURE"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}`
+		if strings.Contains(r.URL.Path, ":streamGenerateContent") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "data: %s\n\n", response)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, response)
+	}))
+	defer upstream.Close()
+	cfg := &config.Config{}
+	m := coreauth.NewManager(nil, nil, nil)
+	m.SetConfig(cfg)
+	m.RegisterExecutor(runtimeexecutor.NewGeminiExecutor(cfg))
+	id := t.Name()
+	if _, err := m.Register(t.Context(), &coreauth.Auth{ID: id, Provider: "gemini", Status: coreauth.StatusActive, Attributes: map[string]string{"api_key": "fixture", "base_url": upstream.URL}}); err != nil {
+		t.Fatal(err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(id, "gemini", []*registry.ModelInfo{{ID: model}})
+	defer registry.GetGlobalRegistry().UnregisterClient(id)
+	handler := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&cfg.SDKConfig, m))
+	router := gin.New()
+	router.GET("/v1/responses", handler.ResponsesWebsocket)
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/responses", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	prev := ""
+	for i, prompt := range []string{"PRE_COMPACT_FIXTURE", "update", "continue"} {
+		input := []any{map[string]any{"type": "message", "role": "user", "content": prompt}}
+		if i < 2 {
+			input = append(input, map[string]string{"type": "compaction_trigger"})
+		}
+		frame := map[string]any{"type": "response.create", "model": model, "input": input}
+		if prev != "" {
+			frame["previous_response_id"] = prev
+		}
+		if err := c.WriteJSON(frame); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			_, payload, err := c.ReadMessage()
+			if err != nil {
+				t.Fatal(err)
+			}
+			event := ojson.ParseBytes(payload)
+			switch event.Get("type").Str {
+			case "error", "response.failed":
+				t.Fatalf("turn %d: %s", i, payload)
+			case "response.completed":
+			default:
+				continue
+			}
+			if i < 2 {
+				prev = event.Get("response.id").Str
+				if !strings.HasPrefix(prev, "resp_ag_compact_") || len(event.Get("response.output").Array()) != 1 || event.Get("response.output.0.type").Str != "compaction" {
+					t.Fatalf("turn %d did not compact: %s", i, payload)
+				}
+			} else if event.Get("response.output.0.type").Str != "message" {
+				t.Fatalf("unexpected final response %s", payload)
+			}
+			break
+		}
+		select {
+		case body := <-requests:
+			if strings.Contains(body, "cpa-ag-compact-v1:") || strings.Contains(body, "resp_ag_compact_") || strings.Contains(body, "compaction_trigger") || !strings.Contains(body, prompt) ||
+				(i > 0 && (strings.Contains(body, "PRE_COMPACT_FIXTURE") || strings.Count(body, "HANDOFF_FIXTURE") != 1)) || (i == 2 && strings.Contains(body, "CONTEXT CHECKPOINT COMPACTION")) {
+				t.Fatalf("turn %d sent an incorrect transcript: %s", i, body)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("missing upstream request")
+		}
+	}
+}

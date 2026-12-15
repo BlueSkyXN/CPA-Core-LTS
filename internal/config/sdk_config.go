@@ -142,8 +142,27 @@ type ClaudeClientConfig struct {
 	ShowCodexCommentary bool `yaml:"show-codex-commentary" json:"show-codex-commentary"`
 }
 
+// CodexCompactionConfig selects the handoff text for locally summarized Responses turns.
+type CodexCompactionConfig struct {
+	PromptProfile string `yaml:"prompt-profile,omitempty" json:"prompt-profile,omitempty"`
+	SummaryPrompt string `yaml:"summary-prompt,omitempty" json:"summary-prompt,omitempty"`
+	SummaryPrefix string `yaml:"summary-prefix,omitempty" json:"summary-prefix,omitempty"`
+}
+
+// Validate keeps the zero value equivalent to codex without materializing a missing YAML field.
+func (c CodexCompactionConfig) Validate() error {
+	switch c.PromptProfile {
+	case "", "codex", "legacy":
+		return nil
+	default:
+		return fmt.Errorf("client.codex.compaction.prompt-profile must be codex or legacy")
+	}
+}
+
 // CodexClientConfig configures Codex client compatibility and the model catalog.
 type CodexClientConfig struct {
+	Compaction CodexCompactionConfig `yaml:"compaction,omitempty" json:"compaction,omitempty"`
+
 	// OptimizeMultiAgentV2 optimizes official Codex multi-agent requests across providers.
 	// Default false leaves the client's multi-agent behavior unchanged.
 	OptimizeMultiAgentV2 bool `yaml:"optimize-multi-agent-v2" json:"optimize-multi-agent-v2"`

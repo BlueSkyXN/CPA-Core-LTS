@@ -683,9 +683,10 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 	}
 
 	grant, local := homeplugins.ExecutorGrant(ctx)
-	if !local && a.useCopilotEngine(ctx, auth, req.Model, outputFormat, countTokens) {
+	summary := a.hasCopilotEngine() && ctx != nil && ctx.Value(copilotSummaryKey{}) == true
+	if !local && (summary || a.useCopilotEngine(ctx, auth, req.Model, outputFormat, countTokens)) {
 		// The shared engine must see client evidence before translation and apply each phase's rules once.
-		if countTokens {
+		if countTokens || summary {
 			outputFormat = requestedFormat
 		}
 		req.Format = outputFormat

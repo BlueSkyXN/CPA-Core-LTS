@@ -142,18 +142,18 @@ func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if opts.Alt == "responses/compact" {
 		if opts.CompactionHooks != nil {
-			if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
+			if errExpand := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
 				return resp, compactionExpandError(errExpand)
 			}
 			baseModel := thinking.ParseSuffix(req.Model).ModelName
-			decision := helps.EvaluatePluginCompaction(ctx, "meta", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+			decision := helps.ResolveCompactionPromptSpec(e.cfg).EvaluatePluginCompaction(ctx, "meta", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
 			if decision.Handled {
 				return e.executeMetaCompactionWithDecision(ctx, auth, req, opts, decision)
 			}
 		}
 		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
 	}
-	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
+	if errExpand := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
 		return resp, compactionExpandError(errExpand)
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
@@ -330,7 +330,7 @@ func (e *MetaExecutor) translateMetaCompleted(ctx context.Context, req cliproxye
 
 func (e *MetaExecutor) executeMetaCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	decision := helps.EvaluatePluginCompaction(ctx, "meta", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+	decision := helps.ResolveCompactionPromptSpec(e.cfg).EvaluatePluginCompaction(ctx, "meta", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
 	return e.executeMetaCompactionWithDecision(ctx, auth, req, opts, decision)
 }
 
@@ -343,7 +343,7 @@ func (e *MetaExecutor) executeMetaCompactionWithDecision(ctx context.Context, au
 	if helps.PluginCompactionHasTakeover(decision) {
 		return helps.BuildPluginCompactionResponse(ctx, nil, auth, "meta", req, opts, baseModel, decision)
 	}
-	summaryPayload, errPrep := helps.PreparePluginOrDefaultCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel, decision, false)
+	summaryPayload, errPrep := helps.ResolveCompactionPromptSpec(e.cfg).PreparePluginOrDefaultCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel, decision, false)
 	if errPrep != nil {
 		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
 	}
@@ -380,26 +380,15 @@ func (e *MetaExecutor) executeMetaCompactionStream(ctx context.Context, auth *cl
 	if errSummary != nil {
 		return nil, errSummary
 	}
-	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, summaryResp.Payload)
+	stream, errChunks := helps.LocalCompactionStream(ctx, baseModel, summaryResp)
 	if errChunks != nil {
 		return nil, statusErr{code: http.StatusBadGateway, msg: errChunks.Error()}
 	}
-	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
-	for _, chunk := range chunks {
-		out <- cliproxyexecutor.StreamChunk{Payload: chunk}
-	}
-	close(out)
-
-	headers := summaryResp.Headers.Clone()
-	if headers == nil {
-		headers = make(http.Header)
-	}
-	headers.Set("Content-Type", "text/event-stream")
-	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}, nil
+	return stream, nil
 }
 
 func (e *MetaExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
+	if errExpand := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
 		return cliproxyexecutor.Response{}, compactionExpandError(errExpand)
 	}
 	enriched, errAuth := e.ensureAuth(ctx, auth)

@@ -1893,7 +1893,7 @@ func TestXAIWebsocketEmptyFullResetClearsPendingCompactionReplay(t *testing.T) {
 
 func TestValidateXAIWebsocketCompactionResponse(t *testing.T) {
 	valid := []byte(`{"id":"resp_compact","output":[{"type":"compaction","encrypted_content":"opaque-state"}]}`)
-	responseID, item, err := validateXAIWebsocketCompactionResponse(valid)
+	responseID, item, err := validateXAICompactionResponse(valid)
 	if err != nil {
 		t.Fatalf("valid compaction response error: %v", err)
 	}
@@ -1910,7 +1910,7 @@ func TestValidateXAIWebsocketCompactionResponse(t *testing.T) {
 		[]byte(`{"id":"resp_numeric_state","output":[{"type":"compaction","encrypted_content":123}]}`),
 		[]byte(`{"id":"resp_missing_state","output":[{"type":"compaction"}]}`),
 	} {
-		if _, _, errInvalid := validateXAIWebsocketCompactionResponse(payload); errInvalid == nil {
+		if _, _, errInvalid := validateXAICompactionResponse(payload); errInvalid == nil {
 			t.Fatalf("invalid compaction response accepted: %s", payload)
 		}
 	}

@@ -672,7 +672,8 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 			releaseState()
 		}
 	}()
-	if xaiInputHasItemType(req.Payload, "compaction_trigger") {
+	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+		req.Payload = helps.ResponsesCompactionSourcePayload(req, opts)
 		if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
 			return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
 		}
@@ -1245,11 +1246,8 @@ func (e *XAIWebsocketsExecutor) executeCompactionTriggerFromWebsocketContext(ctx
 		return nil, errCompactRequest
 	}
 
-	responseID, compactionItem, errValidate := validateXAIWebsocketCompactionResponse(data)
-	if errValidate != nil {
-		reporter.PublishFailure(ctx, errValidate)
-		return nil, errValidate
-	}
+	responseID := xaiCompactionResponseID(data)
+	compactionItem := xaiCompactionOutputItem(data, responseID)
 	reporter.Publish(ctx, helps.ParseOpenAIUsage(data))
 	idMapper.state.replaceTranscriptWithItems(compactionItem)
 	idMapper.state.mapDownstreamToUpstream(responseID, "")
@@ -1267,30 +1265,6 @@ func (e *XAIWebsocketsExecutor) executeCompactionTriggerFromWebsocketContext(ctx
 	}
 	close(out)
 	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}, nil
-}
-
-func validateXAIWebsocketCompactionResponse(data []byte) (string, []byte, error) {
-	if len(data) == 0 || !json.Valid(data) {
-		return "", nil, statusErr{code: http.StatusBadGateway, msg: "xai websocket compaction returned invalid JSON"}
-	}
-	responseIDResult := ojson.GetBytesNoCopy(data, "id")
-	output := ojson.GetBytesNoCopy(data, "output")
-	if responseIDResult.Type != ojson.String || strings.TrimSpace(responseIDResult.String()) == "" || !output.Exists() || !output.IsArray() {
-		return "", nil, statusErr{code: http.StatusBadGateway, msg: "xai websocket compaction response is missing compacted state"}
-	}
-	items := output.Array()
-	if len(items) == 0 {
-		return "", nil, statusErr{code: http.StatusBadGateway, msg: "xai websocket compaction response is missing compacted state"}
-	}
-	item := items[0]
-	itemType := item.Get("type")
-	encryptedContent := item.Get("encrypted_content")
-	if item.Type != ojson.JSON || itemType.Type != ojson.String || strings.TrimSpace(itemType.String()) != "compaction" ||
-		encryptedContent.Type != ojson.String || strings.TrimSpace(encryptedContent.String()) == "" {
-		return "", nil, statusErr{code: http.StatusBadGateway, msg: "xai websocket compaction response is missing compacted state"}
-	}
-	normalizedResponseID := xaiCompactionResponseID(data)
-	return normalizedResponseID, xaiCompactionOutputItem(data, normalizedResponseID), nil
 }
 
 func buildXAIWebsocketCompactionPayload(payload []byte, transcriptInput []byte) ([]byte, error) {

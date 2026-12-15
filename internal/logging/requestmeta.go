@@ -7,6 +7,9 @@ import (
 	"sync/atomic"
 )
 
+// RequestBodyOverrideContextKey carries a safe display copy for the request logger.
+const RequestBodyOverrideContextKey = "REQUEST_BODY_OVERRIDE"
+
 type endpointKey struct{}
 type responseStatusKey struct{}
 type responseHeadersKey struct{}

@@ -159,6 +159,12 @@ routing:
 client:
     codex:
         enable-apply-patch: false
+        # 非原生 Responses 压缩的交接模板。legacy 恢复旧版英文摘要与前缀。
+        compaction:
+            prompt-profile: "codex"
+            # 空字符串沿用选定模板。只接受文本，不读取文件。
+            # summary-prompt: ""
+            # summary-prefix: ""
         # 恢复 Codex 回放丢弃的搜索结果，支持 Claude executor 与 zcode-coding-plan。
         web-search-result-cache:
             enabled: false

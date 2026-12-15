@@ -19,7 +19,7 @@ import (
 
 func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if errExpand := expandClaudeResponsesCompaction(ctx, &req, &opts); errExpand != nil {
+	if errExpand := e.expandClaudeResponsesCompaction(ctx, &req, &opts); errExpand != nil {
 		return resp, compactionExpandError(errExpand)
 	}
 	if claudeResponsesCompactionRequested(req, opts) {
@@ -456,6 +456,12 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		}
 		data = bytes.Join(lines, []byte("\n"))
 	} else {
+		if claudeCompactionSummaryFromContext(ctx) {
+			if errSummary := validateClaudeCompactionCompletion(data); errSummary != nil {
+				reporter.PublishFailureWithDetail(ctx, helps.ParseClaudeUsage(data), errSummary)
+				return resp, errSummary
+			}
+		}
 		messageID := claudeMessageIDFromResponse(data)
 		threadMessageID = messageID
 		commitClaudeContinuity(diagnosticsState, messageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"))

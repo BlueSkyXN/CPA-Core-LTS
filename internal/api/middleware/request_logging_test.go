@@ -829,6 +829,7 @@ func TestManagementV8RequestsAreNotLogged(t *testing.T) {
 }
 
 type spyRequestLogger struct {
+	lastStreamingBody      []byte
 	lastLogRequestID       string
 	lastStreamingRequestID string
 	lastStreamWriter       *testStreamingLogWriter
@@ -844,6 +845,7 @@ func (s *spyRequestLogger) LogRequest(url, method string, requestHeaders map[str
 }
 
 func (s *spyRequestLogger) LogStreamingRequest(url, method string, headers map[string][]string, body []byte, requestID string) (logging.StreamingLogWriter, error) {
+	s.lastStreamingBody = bytes.Clone(body)
 	s.lastStreamingRequestID = requestID
 	if s.underlying != nil {
 		return s.underlying.LogStreamingRequest(url, method, headers, body, requestID)
@@ -855,6 +857,27 @@ func (s *spyRequestLogger) LogStreamingRequest(url, method string, headers map[s
 
 func (s *spyRequestLogger) IsEnabled() bool {
 	return true
+}
+
+func TestCompactionStreamUsesRedactedRequestBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	logger := &spyRequestLogger{}
+	router := gin.New()
+	router.Use(RequestLoggingMiddleware(logger))
+	router.POST("/v1/responses", func(c *gin.Context) {
+		CaptureAuthenticatedRequestBody(c)
+		if _, err := io.Copy(io.Discard, c.Request.Body); err != nil {
+			t.Fatal(err)
+		}
+		c.Set(logging.RequestBodyOverrideContextKey, "[REDACTED COMPACTION]")
+		c.Header("Content-Type", "text/event-stream")
+		c.String(http.StatusOK, "data: done\n\n")
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"input":[{"role":"user","content":"private-fixture"},{"type":"compaction_trigger"}]}`))
+	router.ServeHTTP(httptest.NewRecorder(), req)
+	if string(logger.lastStreamingBody) != "[REDACTED COMPACTION]" {
+		t.Fatal("stream log used the captured client body rather than its redaction")
+	}
 }
 
 func TestRequestLoggingMiddleware_PreservesFullUUIDForLoggerAndTruncatesFilename(t *testing.T) {

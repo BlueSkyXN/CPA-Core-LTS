@@ -25,7 +25,8 @@ func (e *XAIExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth
 	if xaiIsSpeechRequest(opts) {
 		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming not supported for /audio/speech"}
 	}
-	if xaiInputHasItemType(req.Payload, "compaction_trigger") {
+	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+		req.Payload = helps.ResponsesCompactionSourcePayload(req, opts)
 		return e.executeCompactionTriggerStream(ctx, auth, req, opts)
 	}
 

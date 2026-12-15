@@ -104,6 +104,32 @@ func requestLogCaptureEnabled(cfg *config.Config) bool {
 	return cfg != nil && cfg.RequestLog && !cfg.CommercialMode
 }
 
+const RedactedCompactionBody = "[REDACTED COMPACTION]"
+
+type compactionLogKey struct{}
+
+// WithCompactionLogPolicy marks a summary or replay before protocol conversion.
+// The client sent an opaque checkpoint, but upstream request and response bodies
+// can contain its plaintext. Preserve transport metadata and usage separately.
+func WithCompactionLogPolicy(ctx context.Context, alt string, payload, original []byte) context.Context {
+	if alt != "responses/compact" && !HasResponsesCompactionItem(payload) && !HasResponsesCompactionTrigger(payload) && !HasResponsesCompactionItem(original) && !HasResponsesCompactionTrigger(original) {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// The bounded error preview may end before a trailing trigger. Set the
+	// request's log override here, while the complete payload is available.
+	if c := ginContextFrom(ctx); c != nil {
+		c.Set(logging.RequestBodyOverrideContextKey, RedactedCompactionBody)
+	}
+	return context.WithValue(ctx, compactionLogKey{}, true)
+}
+
+func redactCompactionBody(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(compactionLogKey{}) == true
+}
+
 // RecordAPIRequest stores the upstream request metadata in Gin context for request logging.
 func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequestLog) {
 	if cfg == nil || cfg.CommercialMode {
@@ -111,6 +137,9 @@ func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequ
 	}
 	// LTS: redact credential-bearing Codex request metadata before any capture path.
 	info = redactCodexUpstreamRequestLog(info)
+	if redactCompactionBody(ctx) {
+		info.Body = []byte(RedactedCompactionBody)
+	}
 	// Upstream: honor the request-scoped capture and immutable policy before the
 	// pooled Gin context.
 	if !cfg.RequestLog {
@@ -585,7 +614,7 @@ func BindAPIResponseStreamLogger(ctx context.Context, cfg *config.Config) *APIRe
 
 // AppendChunk appends an upstream response chunk to the bound request attempt.
 func (l *APIResponseStreamLogger) AppendChunk(chunk []byte) {
-	if l == nil {
+	if l == nil || redactCompactionBody(l.ctx) {
 		return
 	}
 	l.mu.Lock()
@@ -647,6 +676,9 @@ func (l *APIResponseStreamLogger) RecordError(err error) {
 
 // AppendAPIResponseChunk appends an upstream response chunk to Gin context for request logging.
 func AppendAPIResponseChunk(ctx context.Context, cfg *config.Config, chunk []byte) {
+	if redactCompactionBody(ctx) {
+		return
+	}
 	if !requestLogCaptureEnabled(cfg) {
 		appendDeferredResponseChunk(ctx, cfg, chunk)
 		return
@@ -732,6 +764,9 @@ func RecordAPIWebsocketRequest(ctx context.Context, cfg *config.Config, info Ups
 		return
 	}
 	info = redactCodexUpstreamRequestLog(info)
+	if redactCompactionBody(ctx) {
+		info.Body = []byte(RedactedCompactionBody)
+	}
 
 	builder := &strings.Builder{}
 	builder.WriteString(fmt.Sprintf("Timestamp: %s\n", time.Now().Format(time.RFC3339Nano)))
@@ -801,6 +836,9 @@ func RecordAPIWebsocketUpgradeRejection(ctx context.Context, cfg *config.Config,
 		if logging.DeferredAPIRequestCaptureDisabled(ctx) {
 			return
 		}
+		if redactCompactionBody(ctx) {
+			info.Body = []byte(RedactedCompactionBody)
+		}
 		deferOrReplacePendingAPIRequest(ctx, cfg, info)
 		RecordAPIResponseMetadata(ctx, cfg, status, headers)
 		AppendAPIResponseChunk(ctx, cfg, body)
@@ -837,6 +875,9 @@ func WebsocketUpgradeRequestURL(rawURL string) string {
 
 // AppendAPIWebsocketResponse stores an upstream websocket response frame in Gin context.
 func AppendAPIWebsocketResponse(ctx context.Context, cfg *config.Config, payload []byte) {
+	if redactCompactionBody(ctx) {
+		return
+	}
 	if !requestLogCaptureEnabled(cfg) {
 		appendDeferredResponseChunk(ctx, cfg, payload)
 		return

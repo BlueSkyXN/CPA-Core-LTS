@@ -21,7 +21,7 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const requestBodyOverrideContextKey = "REQUEST_BODY_OVERRIDE"
+const requestBodyOverrideContextKey = logging.RequestBodyOverrideContextKey
 const responseBodyOverrideContextKey = "RESPONSE_BODY_OVERRIDE"
 const websocketTimelineOverrideContextKey = "WEBSOCKET_TIMELINE_OVERRIDE"
 
@@ -243,11 +243,15 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
 			if !w.panicked && isUnroutedNotFound(w.ginContext, statusCode, extractAPIResponseErrors(w.ginContext)) {
 				w.isStreaming = false
 			} else {
+				capturedBody := extractBodyOverride(w.ginContext, requestBodyOverrideContextKey)
+				if len(capturedBody) == 0 {
+					capturedBody = w.currentCapturedRequestBody()
+				}
 				streamWriter, err := w.logger.LogStreamingRequest(
 					w.requestInfo.URL,
 					w.requestInfo.Method,
 					w.requestInfo.Headers,
-					w.currentCapturedRequestBody(),
+					capturedBody,
 					w.requestInfo.RequestID,
 				)
 				if err == nil {

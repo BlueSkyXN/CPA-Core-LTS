@@ -21,9 +21,6 @@ import (
 )
 
 const (
-	// DefaultCompactionSummaryPrompt is the built-in user prompt appended when summarizing a conversation for local compaction.
-	DefaultCompactionSummaryPrompt = "Please provide a concise and comprehensive summary of the preceding conversation and task progress so far, including user goals, key findings, actions taken, and current status, so that work can continue smoothly."
-
 	antigravityCompactionCapsulePrefix    = "cpa-ag-compact-v1:"
 	antigravityCompactionItemIDPrefix     = "cmp_ag_compact_"
 	pluginCompactionItemIDPrefix          = "cmp_plugin_compact_"
@@ -59,8 +56,13 @@ func HasResponsesCompactionConversationInput(payload []byte) bool {
 	}
 	for _, item := range input.Array() {
 		switch strings.TrimSpace(item.Get("type").String()) {
-		case "compaction_trigger", "additional_tools", "configuration_update":
+		case "compaction_trigger", "additional_tools", "configuration_update", "reasoning":
 			continue
+		case "", "message":
+			content := item.Get("content")
+			if content.IsArray() && len(content.Array()) > 0 || content.Type == ojson.String && strings.TrimSpace(content.Str) != "" {
+				return true
+			}
 		default:
 			return true
 		}
@@ -92,28 +94,28 @@ func HasRecognizedResponsesCompactionItem(payload []byte) bool {
 	return false
 }
 
-// HasResponsesCompactionTrigger checks whether input contains a compaction_trigger item.
+// HasResponsesCompactionTrigger checks whether input contains a compaction trigger.
 func HasResponsesCompactionTrigger(payload []byte) bool {
-	input := ojson.GetBytesNoCopy(payload, "input")
-	if !input.IsArray() {
-		return false
-	}
-	for _, item := range input.Array() {
-		if item.Get("type").String() == "compaction_trigger" {
-			return true
-		}
-	}
-	return false
+	return hasResponsesInputItem(payload, "compaction_trigger")
 }
 
 // HasResponsesCompactionItem checks whether input contains a compaction item.
 func HasResponsesCompactionItem(payload []byte) bool {
+	return hasResponsesInputItem(payload, "compaction")
+}
+
+func hasResponsesInputItem(payload []byte, kind string) bool {
+	// Ordinary turns can be large. Skip array materialization when no marker
+	// is present, while still accepting JSON-escaped type names.
+	if !bytes.Contains(payload, []byte(`"`+kind+`"`)) && !bytes.Contains(payload, []byte(`\u`)) {
+		return false
+	}
 	input := ojson.GetBytesNoCopy(payload, "input")
 	if !input.IsArray() {
 		return false
 	}
 	for _, item := range input.Array() {
-		if item.Get("type").String() == "compaction" {
+		if item.Get("type").Str == kind {
 			return true
 		}
 	}
@@ -256,14 +258,18 @@ func PrepareAntigravityPublicCompactionSummaryPayload(payload []byte, modelName 
 // PrepareAntigravityPublicCompactionSummaryPayloadWithPrompt excludes private reasoning
 // items from the transcript used to generate portable summary text with an optional custom prompt.
 func PrepareAntigravityPublicCompactionSummaryPayloadWithPrompt(payload []byte, modelName, summaryPrompt string) []byte {
+	return preparePublicSummary(payload, modelName, summaryPrompt, false)
+}
+
+func preparePublicSummary(payload []byte, modelName, summaryPrompt string, routed bool) []byte {
 	doc := ojson.NewDoc(payload)
 	input := doc.Get("input")
 	if input.IsArray() {
 		items := input.Array()
 		retained := make([]string, 0, len(items))
 		for _, item := range items {
-			switch strings.TrimSpace(item.Get("type").String()) {
-			case "reasoning", "compaction":
+			kind := strings.TrimSpace(item.Get("type").String())
+			if kind == "reasoning" || (kind == "compaction" && !routed) {
 				continue
 			}
 			retained = append(retained, item.Raw)
@@ -273,6 +279,9 @@ func PrepareAntigravityPublicCompactionSummaryPayloadWithPrompt(payload []byte, 
 		}
 	}
 	prepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc, modelName, true, summaryPrompt)
+	if routed {
+		restrictPublicSummaryTools(doc)
+	}
 	return doc.Bytes()
 }
 
@@ -524,7 +533,7 @@ func ExpandAntigravityCompactionCapsulesDoc(doc *ojson.Doc) (bool, error) {
 		if errSet := doc.SetRaw(itemPath, `{"type":"message","role":"developer","content":[{"type":"input_text"}]}`); errSet != nil {
 			return false, errSet
 		}
-		if errSet := doc.Set(itemPath+".content.0.text", "Context summary from previous turns:\n"+exp.summary); errSet != nil {
+		if errSet := doc.Set(itemPath+".content.0.text", DefaultCompactionSummaryPrefix+"\n"+exp.summary); errSet != nil {
 			return false, errSet
 		}
 	}
@@ -580,7 +589,7 @@ func ExpandRecognizedAntigravityCompactionCapsulesDoc(doc *ojson.Doc) (bool, err
 		if errSet := doc.SetRaw(itemPath, `{"type":"message","role":"developer","content":[{"type":"input_text"}]}`); errSet != nil {
 			return false, errSet
 		}
-		if errSet := doc.Set(itemPath+".content.0.text", "Context summary from previous turns:\n"+exp.summary); errSet != nil {
+		if errSet := doc.Set(itemPath+".content.0.text", DefaultCompactionSummaryPrefix+"\n"+exp.summary); errSet != nil {
 			return false, errSet
 		}
 	}
@@ -849,14 +858,57 @@ func ValidateResponsesCompactionSummaryStatus(summaryPayload []byte) error {
 	return nil
 }
 
+// ValidateSummaryOutput rejects tool calls and refusals even alongside valid text.
+func ValidateSummaryOutput(payload []byte) error {
+	for _, path := range []string{"output", "response.output"} {
+		output := ojson.GetBytesNoCopy(payload, path)
+		if !output.IsArray() {
+			continue
+		}
+		for _, item := range output.Array() {
+			switch item.Get("type").Str {
+			case "reasoning":
+				continue
+			case "message":
+				if content := item.Get("content"); content.IsArray() {
+					for _, part := range content.Array() {
+						switch part.Get("type").Str {
+						case "text", "output_text":
+						default:
+							return fmt.Errorf("unexpected content in compaction summary")
+						}
+					}
+				}
+			default:
+				return fmt.Errorf("unexpected item in compaction summary")
+			}
+		}
+	}
+	return nil
+}
+
+func validatedSummaryText(payload []byte) (string, error) {
+	if err := ValidateResponsesCompactionSummaryStatus(payload); err != nil {
+		return "", err
+	}
+	if err := ValidateSummaryOutput(payload); err != nil {
+		return "", err
+	}
+	text, err := ExtractAntigravitySummaryText(payload)
+	if err != nil {
+		return "", fmt.Errorf("extract summary: %w", err)
+	}
+	if strings.TrimSpace(text) == "" {
+		return "", fmt.Errorf("empty compaction summary")
+	}
+	return text, nil
+}
+
 // BuildResponsesCompactionResponseFromSummary seals summary text from an OpenAI Responses payload into a response.compaction payload.
 func BuildResponsesCompactionResponseFromSummary(modelName string, summaryPayload []byte) ([]byte, error) {
-	if errStatus := ValidateResponsesCompactionSummaryStatus(summaryPayload); errStatus != nil {
-		return nil, errStatus
-	}
-	summaryText, errExtract := ExtractAntigravitySummaryText(summaryPayload)
+	summaryText, errExtract := validatedSummaryText(summaryPayload)
 	if errExtract != nil {
-		return nil, fmt.Errorf("extract summary: %w", errExtract)
+		return nil, errExtract
 	}
 	capsule, errSeal := SealAntigravityCompaction(summaryText, modelName)
 	if errSeal != nil {

@@ -22,6 +22,19 @@ func (e *XAIExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req 
 	if opts.Alt == "responses/compact" {
 		return e.executeCompact(ctx, auth, req, opts)
 	}
+	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+		req.Payload = helps.ResponsesCompactionSourcePayload(req, opts)
+		prepared, data, headers, reporter, errCompact := e.executeCompactRequest(ctx, auth, req, opts)
+		if errCompact != nil {
+			return resp, errCompact
+		}
+		id := xaiCompactionResponseID(data)
+		item := xaiCompactionOutputItem(data, id)
+		reporter.Publish(ctx, helps.ParseOpenAIUsage(data))
+		created, completed := xaiCompactionTimes(data)
+		payload := xaiCompletedCompaction(prepared, data, id, item, created, completed)
+		return cliproxyexecutor.Response{Payload: helps.EnsureResponsesUsageDetails(payload), Headers: headers}, nil
+	}
 	if endpointPath := xaiImageEndpointPath(opts); endpointPath != "" {
 		return e.executeImages(ctx, auth, req, opts, endpointPath)
 	}
@@ -351,6 +364,14 @@ func (e *XAIExecutor) executeCompactRequest(ctx context.Context, auth *cliproxya
 	}
 
 	reporter.ObserveResponseModel(data)
+	// Explicit /compact retains its native response shape. A V2 trigger
+	// requires a single valid checkpoint before discarding replay history.
+	if opts.Alt != "responses/compact" {
+		if _, _, errValidate := validateXAICompactionResponse(data); errValidate != nil {
+			reporter.PublishFailureWithDetail(ctx, helps.ParseOpenAIUsage(data), errValidate)
+			return nil, nil, nil, nil, errValidate
+		}
+	}
 	clearXAIReasoningReplayAfterCompaction(ctx, prepared.replayScope)
 	return prepared, data, httpResp.Header.Clone(), reporter, nil
 }
@@ -425,8 +446,39 @@ func xaiRemoveInputItemsByTypeDoc(doc *ojson.Doc, itemType string) bool {
 	return doc.SetRawBytes("input", buf.Bytes()) == nil
 }
 
-func xaiBuildCompactionTriggerStreamChunks(prepared *xaiPreparedRequest, compactData []byte) [][]byte {
-	responseID := xaiCompactionResponseID(compactData)
+func validateXAICompactionResponse(data []byte) (string, []byte, error) {
+	if len(data) == 0 || !ojson.ValidBytes(data) {
+		return "", nil, statusErr{code: http.StatusBadGateway, msg: "xai compaction returned invalid JSON"}
+	}
+	responseIDResult := ojson.GetBytesNoCopy(data, "id")
+	output := ojson.GetBytesNoCopy(data, "output")
+	if responseIDResult.Type != ojson.String || strings.TrimSpace(responseIDResult.String()) == "" || !output.Exists() || !output.IsArray() {
+		return "", nil, statusErr{code: http.StatusBadGateway, msg: "xai compaction response is missing compacted state"}
+	}
+	items := output.Array()
+	if len(items) != 1 || (ojson.GetBytesNoCopy(data, "status").Exists() && helps.ValidateResponsesCompactionSummaryStatus(data) != nil) {
+		return "", nil, statusErr{code: http.StatusBadGateway, msg: "xai compaction response is missing compacted state"}
+	}
+	for _, key := range []string{"error", "incomplete_details"} {
+		if value := ojson.GetBytesNoCopy(data, key); value.Exists() && value.Type != ojson.Null {
+			return "", nil, invalidSummary()
+		}
+	}
+	item := items[0]
+	if status := item.Get("status"); status.Exists() && status.Str != "completed" {
+		return "", nil, invalidSummary()
+	}
+	itemType := item.Get("type")
+	encryptedContent := item.Get("encrypted_content")
+	if item.Type != ojson.JSON || itemType.Type != ojson.String || strings.TrimSpace(itemType.String()) != "compaction" ||
+		encryptedContent.Type != ojson.String || strings.TrimSpace(encryptedContent.String()) == "" {
+		return "", nil, statusErr{code: http.StatusBadGateway, msg: "xai compaction response is missing compacted state"}
+	}
+	normalizedResponseID := xaiCompactionResponseID(data)
+	return normalizedResponseID, xaiCompactionOutputItem(data, normalizedResponseID), nil
+}
+
+func xaiCompactionTimes(compactData []byte) (int64, int64) {
 	now := time.Now().Unix()
 	createdAt := ojson.GetBytesNoCopy(compactData, "created_at").Int()
 	if createdAt == 0 {
@@ -437,15 +489,32 @@ func xaiBuildCompactionTriggerStreamChunks(prepared *xaiPreparedRequest, compact
 		completedAt = now
 	}
 
-	item := xaiCompactionOutputItem(compactData, responseID)
+	return createdAt, completedAt
+}
+
+func xaiCompletedCompaction(prepared *xaiPreparedRequest, compactData []byte, responseID string, item []byte, createdAt, completedAt int64) []byte {
 	output := make([]byte, 0, len(item)+2)
 	output = append(output, '[')
 	output = append(output, item...)
 	output = append(output, ']')
 
+	completedResponse := xaiBuildCompactionBaseResponse(prepared, compactData, responseID, createdAt, "completed")
+	completedDoc := ojson.NewDoc(completedResponse)
+	_ = completedDoc.Set("completed_at", completedAt)
+	_ = completedDoc.SetRawBytes("output", output)
+	if usage := ojson.GetBytesNoCopy(compactData, "usage"); usage.Exists() {
+		_ = completedDoc.SetRawBytes("usage", []byte(usage.Raw))
+	}
+	return completedDoc.Bytes()
+}
+
+func xaiBuildCompactionTriggerStreamChunks(prepared *xaiPreparedRequest, compactData []byte) [][]byte {
+	responseID := xaiCompactionResponseID(compactData)
+	createdAt, completedAt := xaiCompactionTimes(compactData)
+	item := xaiCompactionOutputItem(compactData, responseID)
 	createdResponse := xaiBuildCompactionBaseResponse(prepared, compactData, responseID, createdAt, "in_progress")
 	inProgressResponse := xaiBuildCompactionBaseResponse(prepared, compactData, responseID, createdAt, "in_progress")
-	completedResponse := xaiBuildCompactionBaseResponse(prepared, compactData, responseID, createdAt, "completed")
+	completedResponse := xaiCompletedCompaction(prepared, compactData, responseID, item, createdAt, completedAt)
 	requestModelName := ""
 	if prepared != nil {
 		requestModelName = ojson.GetBytesNoCopy(prepared.originalPayload, "model").String()
@@ -460,14 +529,6 @@ func xaiBuildCompactionTriggerStreamChunks(prepared *xaiPreparedRequest, compact
 		createdResponse, _ = ojson.SetBytes(createdResponse, "model", requestModelName)
 		inProgressResponse, _ = ojson.SetBytes(inProgressResponse, "model", requestModelName)
 	}
-	completedDoc := ojson.NewDoc(completedResponse)
-	_ = completedDoc.Set("completed_at", completedAt)
-	_ = completedDoc.SetRawBytes("output", output)
-	if usage := ojson.GetBytesNoCopy(compactData, "usage"); usage.Exists() {
-		_ = completedDoc.SetRawBytes("usage", []byte(usage.Raw))
-	}
-	completedResponse = completedDoc.Bytes()
-
 	createdPayload := []byte(`{"type":"response.created","sequence_number":0}`)
 	createdPayload, _ = ojson.SetRawBytes(createdPayload, "response", createdResponse)
 	inProgressPayload := []byte(`{"type":"response.in_progress","sequence_number":1}`)

@@ -27,7 +27,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming not supported for /responses/compact"}
 	}
 	if helps.HasResponsesCompactionItem(req.Payload) || helps.HasResponsesCompactionItem(opts.OriginalRequest) {
-		if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
+		if errExpand := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
 			return nil, compactionExpandError(errExpand)
 		}
 	}
@@ -1396,26 +1396,11 @@ func (e *AntigravityExecutor) executeCompactionStream(ctx context.Context, auth 
 	if errCompact != nil {
 		return nil, errCompact
 	}
-	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, compactionResp.Payload)
+	stream, errChunks := helps.LocalCompactionStream(ctx, baseModel, compactionResp)
 	if errChunks != nil {
 		errCompaction := statusErr{code: http.StatusBadGateway, msg: errChunks.Error()}
 		helps.RecordAPIResponseError(ctx, e.cfg, errCompaction)
 		return nil, errCompaction
 	}
-	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
-	for _, chunk := range chunks {
-		out <- cliproxyexecutor.StreamChunk{Payload: chunk}
-	}
-	close(out)
-
-	headers := compactionResp.Headers.Clone()
-	if headers == nil {
-		headers = make(http.Header)
-	}
-	headers.Set("Content-Type", "text/event-stream")
-
-	return &cliproxyexecutor.StreamResult{
-		Headers: headers,
-		Chunks:  out,
-	}, nil
+	return stream, nil
 }

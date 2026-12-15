@@ -3,6 +3,8 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +20,7 @@ import (
 )
 
 const (
-	claudeCompactionSummaryPrompt = "Please provide a concise and comprehensive summary"
+	claudeCompactionSummaryPrompt = "You are performing a CONTEXT CHECKPOINT COMPACTION."
 	claudeCompactionSummaryText   = "Sealed summary of the build."
 )
 
@@ -487,4 +489,39 @@ func claudeCompactionCompletedResponse(t *testing.T, stream string) ojson.Result
 	}
 	t.Fatalf("response.completed missing from stream: %s", stream)
 	return ojson.Result{}
+}
+
+func TestClaudeExecutor_CompactionRejectsTruncatedOrNonEndTurnSummary(t *testing.T) {
+	for _, tc := range []struct{ reason, content string }{
+		{"max_tokens", `{"type":"text","text":"short"}`}, {"tool_use", `{"type":"text","text":"partial"}`},
+		{"refusal", `{"type":"text","text":"no"}`}, {"", `{"type":"text","text":"partial"}`},
+		{"end_turn", `{"type":"text","text":"  "}`}, {"end_turn", `{"type":"text","text":"partial"},{"type":"tool_use","name":"search"}`},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"type":"message","role":"assistant","content":[%s],"stop_reason":%q,"usage":{"input_tokens":4,"output_tokens":3}}`, tc.content, tc.reason)
+			}))
+			defer srv.Close()
+			auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test", "base_url": srv.URL}}
+			req := cliproxyexecutor.Request{Model: "claude-haiku-4-5", Payload: []byte(`{"input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`)}
+			ex := NewClaudeExecutor(&config.Config{})
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
+			for _, stream := range []bool{false, true} {
+				var err error
+				if stream {
+					var result *cliproxyexecutor.StreamResult
+					result, err = ex.ExecuteStream(t.Context(), auth, req, opts)
+					if result != nil {
+						t.Fatal("partial stream")
+					}
+				} else {
+					_, err = ex.Execute(t.Context(), auth, req, opts)
+				}
+				var status interface{ StatusCode() int }
+				if !errors.As(err, &status) || status.StatusCode() != 502 {
+					t.Fatalf("stream=%v: %v", stream, err)
+				}
+			}
+		})
+	}
 }

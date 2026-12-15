@@ -17,7 +17,7 @@ import (
 // into a CPA compaction capsule, mirroring the Kimi/Meta/OpenAI-compat routes.
 func (e *DevinExecutor) executeDevinResponsesCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	decision := helps.EvaluatePluginCompaction(ctx, "devin", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+	decision := helps.ResolveCompactionPromptSpec(e.cfg).EvaluatePluginCompaction(ctx, "devin", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
 	return e.executeDevinResponsesCompactionWithDecision(ctx, auth, req, opts, decision)
 }
 
@@ -30,7 +30,12 @@ func (e *DevinExecutor) executeDevinResponsesCompactionWithDecision(ctx context.
 	if helps.PluginCompactionHasTakeover(decision) {
 		return helps.BuildPluginCompactionResponse(ctx, nil, auth, "devin", req, opts, baseModel, decision)
 	}
-	summaryPayload, errPrep := helps.PreparePluginOrDefaultCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel, decision, false)
+	if !decision.Handled || len(decision.SummaryBody) == 0 {
+		if err := validateCodexLocalCompactionSource(ctx, helps.ResponsesCompactionSourcePayload(req, opts)); err != nil {
+			return resp, err
+		}
+	}
+	summaryPayload, errPrep := helps.ResolveCompactionPromptSpec(e.cfg).PreparePluginOrDefaultCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel, decision, false)
 	if errPrep != nil {
 		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
 	}
@@ -47,7 +52,7 @@ func (e *DevinExecutor) executeDevinResponsesCompactionWithDecision(ctx context.
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.CompactionHooks = nil
 
-	summaryResp, errSummary := e.Execute(ctx, auth, summaryReq, summaryOpts)
+	summaryResp, errSummary := e.Execute(context.WithValue(ctx, summaryTurnKey{}, true), auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary
 	}
@@ -69,20 +74,9 @@ func (e *DevinExecutor) executeDevinResponsesCompactionStream(ctx context.Contex
 	if errSummary != nil {
 		return nil, errSummary
 	}
-	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, summaryResp.Payload)
+	stream, errChunks := helps.LocalCompactionStream(ctx, baseModel, summaryResp)
 	if errChunks != nil {
 		return nil, statusErr{code: http.StatusBadGateway, msg: errChunks.Error()}
 	}
-	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
-	for _, chunk := range chunks {
-		out <- cliproxyexecutor.StreamChunk{Payload: chunk}
-	}
-	close(out)
-
-	headers := summaryResp.Headers.Clone()
-	if headers == nil {
-		headers = make(http.Header)
-	}
-	headers.Set("Content-Type", "text/event-stream")
-	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}, nil
+	return stream, nil
 }

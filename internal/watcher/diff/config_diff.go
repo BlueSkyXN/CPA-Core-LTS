@@ -20,6 +20,16 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	}
 
 	// Simple scalars
+	oldCompact, newCompact := oldCfg.Client.Codex.Compaction, newCfg.Client.Codex.Compaction
+	if oldCompact.PromptProfile != newCompact.PromptProfile {
+		changes = append(changes, "client.codex.compaction.prompt-profile changed")
+	}
+	if oldCompact.SummaryPrompt != newCompact.SummaryPrompt {
+		changes = append(changes, "client.codex.compaction.summary-prompt changed")
+	}
+	if oldCompact.SummaryPrefix != newCompact.SummaryPrefix {
+		changes = append(changes, "client.codex.compaction.summary-prefix changed")
+	}
 	if oldCfg.Client.Codex.EnableApplyPatch != newCfg.Client.Codex.EnableApplyPatch {
 		changes = append(changes, fmt.Sprintf("client.codex.enable-apply-patch: %t -> %t", oldCfg.Client.Codex.EnableApplyPatch, newCfg.Client.Codex.EnableApplyPatch))
 	}

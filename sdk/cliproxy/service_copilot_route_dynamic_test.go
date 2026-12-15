@@ -47,7 +47,7 @@ func TestCopilotPluginAccountRoutes(t *testing.T) {
 		t.Fatalf("build Copilot: %v\n%s", err, output)
 	}
 	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
-	child.Env = append(os.Environ(), "CPA_TEST_COPILOT_ROUTE_LIBRARY="+library)
+	child.Env = append(os.Environ(), "CPA_TEST_COPILOT_ROUTE_LIBRARY="+library, "CPA_TEST_COPILOT_COMPACTION=1")
 	child.Stdout = t.Output()
 	child.Stderr = child.Stdout
 	if err := child.Run(); err != nil {
@@ -70,6 +70,7 @@ func testCopilotPluginAccountRoutes(t *testing.T, library string) {
 	const dynamic = "new-account-model"
 	const claude = "claude-opus-5.5"
 	catalogs := map[string]map[string][]string{
+		"compact-fusion":    {"gpt-5.3-codex": {"/responses"}},
 		"plugin-features":   {"gpt-4.1": {"/chat/completions"}, "writer": {"/chat/completions"}, "reviewer": {"/chat/completions"}, "editor": {"/chat/completions"}, "grok-4.6": {"/responses"}, "grok-4.7": {"/responses"}, "ticket-judge": {"/v1/decisions", "/chat/completions"}},
 		"sse-messages":      {shared: {"/v1/messages"}},
 		"sse-responses":     {shared: {"/responses"}},
@@ -98,6 +99,17 @@ func testCopilotPluginAccountRoutes(t *testing.T, library string) {
 		if strings.HasPrefix(account, "parity-") && parity.serve(w, r, account) {
 			return
 		}
+		if account == "compact-fusion" {
+			switch r.URL.Path {
+			case "/meta", "/copilot_internal/user":
+				serveCopilotPluginFeature(w, r)
+				return
+			case "/auto", "/model/fusion":
+				t.Error("summary invoked the multi-stage planner")
+				http.Error(w, "unexpected planner", http.StatusBadRequest)
+				return
+			}
+		}
 		if account == "plugin-features" && serveCopilotPluginFeature(w, r) {
 			return
 		}
@@ -117,6 +129,15 @@ func testCopilotPluginAccountRoutes(t *testing.T, library string) {
 			calls = append(calls, copilotWireCall{path: r.URL.Path, account: account, previous: root.Get("previous_response_id").String(), limit: root.Get("max_tokens").Int(), hasToolOutput: root.Get(`input.#(type=="function_call_output").call_id`).String() == "call_fixture"})
 			id := fmt.Sprintf("resp_fixture_%d", len(calls))
 			mu.Unlock()
+			if bytes.Contains(body, []byte("CONTEXT CHECKPOINT COMPACTION")) {
+				if root.Get("stream").Bool() || bytes.Contains(body, []byte("compaction_trigger")) {
+					t.Error("invalid summary request")
+				}
+				if r.URL.Path == "/chat/completions" {
+					fmt.Fprint(w, `{"id":"c1","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"route-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`)
+					return
+				}
+			}
 			switch account {
 			case "sse-messages":
 				if r.URL.Path != "/v1/messages" || !strings.Contains(root.Get("messages").Raw, `"hi"`) {
@@ -255,6 +276,43 @@ data: {"type":"error","error":{"message":"fixture-private-detail"}}
 		ctx.Request.Header.Set("Session-Id", "route-session")
 		api.Responses(ctx)
 		return out
+	}
+	// Only run the new compaction contract against a locally built candidate.
+	// The same harness is reused to check published pre-compaction libraries.
+	if os.Getenv("CPA_TEST_COPILOT_COMPACTION") == "1" {
+		for _, tc := range []struct{ account, model, path string }{
+			{"chat", shared, "/chat/completions"}, {"messages", claude, "/v1/messages"}, {"responses", shared, "/responses"},
+			{"compact-fusion", "copilot/fusion-standard", "/responses"}, {"compact-fusion", "copilot/fusion-high", "/responses"}, {"compact-fusion", "copilot/fusion-max", "/responses"},
+		} {
+			t.Run("Compaction/"+tc.account+"/"+tc.model, func(t *testing.T) {
+				api := client(t, tc.account)
+				for _, mode := range []string{"trigger", "sse", "compact"} {
+					before := len(wire())
+					stream := mode == "sse"
+					var out *httptest.ResponseRecorder
+					if mode == "compact" {
+						out = httptest.NewRecorder()
+						c, _ := gin.CreateTestContext(out)
+						c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/compact", strings.NewReader(fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"remember this"}]}`, tc.model)))
+						api.Compact(c)
+					} else {
+						out = post(api, map[string]any{"model": tc.model, "input": []any{map[string]string{"role": "user", "content": "remember this"}, map[string]string{"type": "compaction_trigger"}}, "stream": stream})
+					}
+					calls := wire()[before:]
+					if out.Code != 200 || len(calls) != 1 || calls[0].path != tc.path || calls[0].account != tc.account || !strings.Contains(out.Body.String(), "cpa-ag-compact-v1:") || strings.Contains(out.Body.String(), "route-ok") {
+						t.Fatalf("stream=%t: HTTP %d, calls=%v, body=%s", stream, out.Code, calls, out.Body)
+					}
+					select {
+					case rec := <-sink:
+						if rec.Failed || rec.AuthIndex != tc.account+"-index" || rec.Model != tc.model || rec.Detail.TotalTokens != 5 {
+							t.Fatalf("unexpected summary usage: model=%s index=%s failed=%t tokens=%d", rec.Model, rec.AuthIndex, rec.Failed, rec.Detail.TotalTokens)
+						}
+					case <-time.After(3 * time.Second):
+						t.Fatal("missing summary usage")
+					}
+				}
+			})
+		}
 	}
 	loaded := host.RegisteredPlugins()
 	legacyRoutes := len(loaded) == 1 && (loaded[0].Metadata.Version == "0.1.4" || loaded[0].Metadata.Version == "0.2.1")

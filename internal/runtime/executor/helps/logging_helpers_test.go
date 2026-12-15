@@ -837,3 +837,59 @@ func TestSummarizeErrorBodyRedactsInlineSecrets(t *testing.T) {
 		})
 	}
 }
+
+func TestCompactionUpstreamLogRedaction(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		for _, mode := range []string{"trigger", "compact", "replay", "original", "regular"} {
+			t.Run(fmt.Sprintf("%s/log=%t", mode, enabled), func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				parent := context.WithValue(t.Context(), "gin", c)
+				cfg := &config.Config{SDKConfig: config.SDKConfig{RequestLog: enabled}}
+				alt := ""
+				var req, orig []byte
+				switch mode {
+				case "compact":
+					alt = "responses/compact"
+				case "trigger":
+					req = []byte(`{"input":[{"type":"compaction_trigger"}]}`)
+				case "original":
+					orig = []byte(`{"input":[{"type":"compact\u0069on_trigger"}]}`)
+				case "replay":
+					req = []byte(`{"input":[{"type":"compaction","encrypted_content":"opaque"}]}`)
+				}
+				ctx := WithCompactionLogPolicy(parent, alt, req, orig)
+				if (c.GetString(logging.RequestBodyOverrideContextKey) == RedactedCompactionBody) != (mode != "regular") {
+					t.Fatal("unexpected client request body capture policy")
+				}
+				body := []byte("private-summary-fixture")
+				info := UpstreamRequestLog{URL: "https://fixture.invalid", Method: "POST", Body: body, Provider: "gemini"}
+				RecordAPIRequest(ctx, cfg, info)
+				RecordAPIResponseMetadata(ctx, cfg, 502, nil)
+				AppendAPIResponseChunk(ctx, cfg, body)
+				BindAPIResponseStreamLogger(ctx, cfg).AppendChunk(body)
+				var captured string
+				if enabled {
+					RecordAPIWebsocketRequest(ctx, cfg, info)
+					AppendAPIWebsocketResponse(ctx, cfg, body)
+					for _, key := range []string{apiRequestKey, apiResponseKey, apiWebsocketTimelineKey} {
+						value, _ := c.Get(key)
+						b, _ := value.([]byte)
+						captured += string(b)
+					}
+				} else {
+					value, _ := c.Get(logging.DeferredAPIRequestContextKey)
+					for _, f := range snapshotDeferredAPIRequests(t, value) {
+						captured += string(f())
+					}
+					value, _ = c.Get(logging.DeferredAPIResponseContextKey)
+					if d, ok := value.(logging.DeferredAPIResponse); ok {
+						captured += string(d.RenderAPIResponse())
+					}
+				}
+				if !strings.Contains(captured, "Status: 502") || strings.Contains(captured, "private-summary-fixture") != (mode == "regular") || redactCompactionBody(parent) || string(body) != "private-summary-fixture" {
+					t.Fatalf("capture did not preserve metadata or isolate the sensitive body, mode %s", mode)
+				}
+			})
+		}
+	}
+}

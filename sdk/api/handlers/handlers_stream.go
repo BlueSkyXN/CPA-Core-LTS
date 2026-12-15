@@ -513,6 +513,9 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	if err := h.AuthManager.CheckResourceModelAccess(ctx, modelName); err != nil {
 		return nil, nil, resourceAccessStreamError(err)
 	}
+	if entryProtocol == sdktranslator.FormatOpenAIResponse.String() || entryProtocol == sdktranslator.FormatCodex.String() {
+		ctx = helps.WithCompactionLogPolicy(ctx, alt, rawJSON, originalRequestFromContext(ctx))
+	}
 	originalRequestedModel := modelName
 	// Speech-only models are reachable solely through the speech entry protocol.
 	execOptions.AllowSpeechModel = isModelExecutionSpeechProtocol(entryProtocol)
