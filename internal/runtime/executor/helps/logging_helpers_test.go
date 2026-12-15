@@ -858,6 +858,9 @@ func TestCompactionUpstreamLogRedaction(t *testing.T) {
 					req = []byte(`{"input":[{"type":"compaction","encrypted_content":"opaque"}]}`)
 				}
 				ctx := WithCompactionLogPolicy(parent, alt, req, orig)
+				if (c.GetString(logging.RequestBodyOverrideContextKey) == RedactedCompactionBody) != (mode != "regular") {
+					t.Fatal("unexpected client request body capture policy")
+				}
 				body := []byte("private-summary-fixture")
 				info := UpstreamRequestLog{URL: "https://fixture.invalid", Method: "POST", Body: body, Provider: "gemini"}
 				RecordAPIRequest(ctx, cfg, info)

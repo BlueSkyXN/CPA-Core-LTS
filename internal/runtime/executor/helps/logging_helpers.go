@@ -104,6 +104,8 @@ func requestLogCaptureEnabled(cfg *config.Config) bool {
 	return cfg != nil && cfg.RequestLog && !cfg.CommercialMode
 }
 
+const RedactedCompactionBody = "[REDACTED COMPACTION]"
+
 type compactionLogKey struct{}
 
 // WithCompactionLogPolicy marks a summary or replay before protocol conversion.
@@ -115,6 +117,11 @@ func WithCompactionLogPolicy(ctx context.Context, alt string, payload, original 
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	// The bounded error preview may end before a trailing trigger. Set the
+	// request's log override here, while the complete payload is available.
+	if c := ginContextFrom(ctx); c != nil {
+		c.Set(logging.RequestBodyOverrideContextKey, RedactedCompactionBody)
 	}
 	return context.WithValue(ctx, compactionLogKey{}, true)
 }
@@ -131,7 +138,7 @@ func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequ
 	// LTS: redact credential-bearing Codex request metadata before any capture path.
 	info = redactCodexUpstreamRequestLog(info)
 	if redactCompactionBody(ctx) {
-		info.Body = []byte("[REDACTED COMPACTION]")
+		info.Body = []byte(RedactedCompactionBody)
 	}
 	// Upstream: honor the request-scoped capture and immutable policy before the
 	// pooled Gin context.
@@ -758,7 +765,7 @@ func RecordAPIWebsocketRequest(ctx context.Context, cfg *config.Config, info Ups
 	}
 	info = redactCodexUpstreamRequestLog(info)
 	if redactCompactionBody(ctx) {
-		info.Body = []byte("[REDACTED COMPACTION]")
+		info.Body = []byte(RedactedCompactionBody)
 	}
 
 	builder := &strings.Builder{}
@@ -830,7 +837,7 @@ func RecordAPIWebsocketUpgradeRejection(ctx context.Context, cfg *config.Config,
 			return
 		}
 		if redactCompactionBody(ctx) {
-			info.Body = []byte("[REDACTED COMPACTION]")
+			info.Body = []byte(RedactedCompactionBody)
 		}
 		deferOrReplacePendingAPIRequest(ctx, cfg, info)
 		RecordAPIResponseMetadata(ctx, cfg, status, headers)

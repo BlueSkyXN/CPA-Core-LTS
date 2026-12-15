@@ -1511,11 +1511,14 @@ patches:
     files:
       - config.example.yaml
       - internal/api/handlers/management/config_v8_compaction_test.go
+      - internal/api/middleware/request_logging_test.go
+      - internal/api/middleware/response_writer.go
       - internal/auth/copilot/fusion.go
       - internal/config/codex_compaction_test.go
       - internal/config/config_v8.go
       - internal/config/parse.go
       - internal/config/sdk_config.go
+      - internal/logging/requestmeta.go
       - internal/pluginhost/adapters_executors.go
       - internal/pluginhost/adapters_executors_compaction.go
       - internal/pluginhost/adapters_executors_compaction_test.go
@@ -1570,6 +1573,8 @@ patches:
       - sdk/api/handlers/handlers_execution.go
       - sdk/api/handlers/handlers_stream.go
       - sdk/api/handlers/openai/openai_responses_steering_integration_test.go
+      - sdk/api/handlers/openai/openai_responses_websocket_test.go
+      - sdk/api/handlers/openai/openai_responses_websocket_timeline.go
       - sdk/cliproxy/service_copilot_route_dynamic_test.go
       - sdk/config/config.go
     regression_tests:
@@ -1594,6 +1599,8 @@ patches:
       - TestCodexCompactionPromptMatchesCodexTemplates
       - TestCompactionPromptProfileLegacyAndCustomOverride
       - TestExpandCompactionCapsulesKeepsDeveloperRoleAndUnsealsLegacyCapsule
+      - TestCompactionStreamUsesRedactedRequestBody
+      - TestWebsocketTimelineCompactionRedactsHistory
       - TestCompactionUpstreamLogRedaction
       - TestStandardCompactionRejectsMissingHistory
       - TestXAICompactionOriginalRequestAndReplay
