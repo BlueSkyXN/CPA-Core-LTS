@@ -1,6 +1,6 @@
 # Qoder / CodeBuddy / Copilot / Coding Plan 原生插件
 
-三家保持原有 Provider 身份 `qoder`、`codebuddy`、`copilot`，通过 CPA 的账号选择、模型注册、协议转换和 usage 链路执行。CodeBuddy 已经是原生 Go HTTP Provider；Qoder 从插件 0.3.0 起只支持 PAT 认证和原生 Go HTTP，不再包含 runner、Node、Qoder CLI/SDK 或 `sdk_cli` 兼容路径。中国区默认使用 COSY 签名推理；显式配置的 OpenAI 兼容 `direct_endpoint` 保留原有 Bearer 请求格式。Copilot（0.3.1）支持 GitHub OAuth device 登录与自备 `github_token` 两种认证，同为纯 Go 原生动态库。
+三家保持原有 Provider 身份 `qoder`、`codebuddy`、`copilot`，通过 CPA 的账号选择、模型注册、协议转换和 usage 链路执行。CodeBuddy（`0.2.3`）已经是原生 Go HTTP Provider；Qoder（`0.3.2`）从插件 0.3.0 起只支持 PAT 认证和原生 Go HTTP，不再包含 runner、Node、Qoder CLI/SDK 或 `sdk_cli` 兼容路径。中国区默认使用 COSY 签名推理；显式配置的 OpenAI 兼容 `direct_endpoint` 保留原有 Bearer 请求格式。Copilot（`0.3.2`）支持 GitHub OAuth device 登录与自备 `github_token` 两种认证，同为纯 Go 原生动态库。
 
 [Ollama Cloud](../../examples/plugin/ollama-cloud/README.md) 使用独立账号凭据和 Core 的 OpenAI 兼容执行器。
 
@@ -39,7 +39,7 @@ SSE 必须读到 `[DONE]`；finish 后的 usage 仍会被读取。`usage` / `raw
 
 ## Copilot（GitHub Copilot provider）
 
-Copilot 插件（`cpa-provider-copilot`，0.3.1）以 Provider 身份 `copilot` 接入，纯 Go 原生动态库，无 Node、GitHub CLI 或 runner。认证两种模式：`oauth` 走 GitHub OAuth device flow（发起后经插件 Management 路由 `GET /v0/management/plugins/copilot/login-info` 查询 user_code 与状态，`device_code` 不外发到日志或响应）；`github_token` 直接使用用户自备的 GitHub PAT。两种模式的 auth 文件 `type` 均为 `copilot`。
+Copilot 插件（`cpa-provider-copilot`，0.3.2）以 Provider 身份 `copilot` 接入，纯 Go 原生动态库，无 Node、GitHub CLI 或 runner。认证两种模式：`oauth` 走 GitHub OAuth device flow（发起后经插件 Management 路由 `GET /v0/management/plugins/copilot/login-info` 查询 user_code 与状态，`device_code` 不外发到日志或响应）；`github_token` 直接使用用户自备的 GitHub PAT。两种模式的 auth 文件 `type` 均为 `copilot`。
 
 Core 在请求日志中隐藏以下端点的请求和响应正文。GitHub 登录使用 `POST /login/oauth/access_token` 和 `POST /login/device/code`，短时票据交换使用 `GET /copilot_internal/v2/token`，Fusion 路由票据通过 `POST /auto` 和 `POST /model/fusion` 传递。路径按后缀匹配，适用于 GHES。日志中的 `Copilot-Session-Token` 请求头也会脱敏。
 
@@ -51,7 +51,25 @@ Core 在请求日志中隐藏以下端点的请求和响应正文。GitHub 登�
 
 从 0.3.1 起，Fusion 续接在轮询前定位原账号，计划与每个推理阶段分别执行宿主的 payload 规则。已产生部分用量的终止错误按原状态结算。输入 token 计数可用本地估算，冷启动计数不会发起 Fusion 计划。Home 显式指定 Copilot 插件时，插件只按该次分派的账号、域名和有效模型目录执行。账号目录刷新遇到临时 `/meta` 故障时，已发现的 Fusion 档位保留到原授权截止时间。
 
-`previous_response_id` 需要原账号、原会话和 Responses 端点。切换账号、协议或丢失续接记录时，请移除该字段并重发完整历史。Copilot 插件从 0.2.0 起使用 schema 11。升级前请备份现用的插件动态库。回退到 `v1-lts-0.2.10` 时，恢复与旧 Core 配套的 Copilot 0.1.4 动态库，继续使用原账号文件。如果一并更新了 Qoder 0.3.1 或 CodeBuddy 0.2.2，也须恢复升级前的对应动态库。这两个插件在新旧包中的版本号相同，新构建的注册 schema 为 11，旧宿主支持到 10。
+`previous_response_id` 需要原账号、原会话和 Responses 端点。切换账号、协议或丢失续接记录时，请移除该字段并重发完整历史。
+
+### 插件版本、Schema 与升级/回滚兼容边界
+
+本仓库随 Core 同步发布的五款原生插件当前版本与注册 Schema 如下：
+
+| 插件 | 当前版本 | 注册 Schema | 最低 Core 宿主要求 |
+| --- | --- | ---: | --- |
+| `cpa-provider-copilot` | `0.3.2` | 13 | 支持 Schema 13 的 Core（`v8.1.27` 同步及之后版本） |
+| `cpa-provider-qoder` | `0.3.2` | 13 | 支持 Schema 13 的 Core（`v8.1.27` 同步及之后版本） |
+| `cpa-provider-codebuddy` | `0.2.3` | 13 | 支持 Schema 13 的 Core（`v8.1.27` 同步及之后版本） |
+| `cpa-provider-ollama-cloud` | `0.1.0` | 13 | 支持 Schema 13 的 Core（`v8.1.27` 同步及之后版本） |
+| `zcode-coding-plan` | `0.6.4` | 6 | 兼容 Schema ≥ 6 宿主（新增 `thinking.display=updates`） |
+
+升级与回滚规则：
+- 支持 Schema 13 的新 Core 宿主向下兼容已发布旧版插件（如 Copilot `0.1.4`/`0.3.1`、Qoder `0.3.1`、CodeBuddy `0.2.2`、ZCode `0.6.3`）。
+- 上述 Schema 13 插件（Copilot `0.3.2`、Qoder `0.3.2`、CodeBuddy `0.2.3`、Ollama Cloud `0.1.0`）**不能**加载到旧宿主 `v1-lts-0.2.13`（最高支持 Schema 11）或 `v1-lts-0.2.10`（最高支持 Schema 10），旧宿主会按契约拒绝注册。
+- 生产升级必须先切换新 Core 宿主，或按同一 Release 将 Core 与全套插件动态库原子切换；升级前须完整备份现用插件动态库。
+- 回退到 `v1-lts-0.2.13` 时，须恢复升级前配套的旧 Core 与对应旧插件全集（如 Copilot `0.3.1`、Qoder `0.3.1`、CodeBuddy `0.2.2`、ZCode `0.6.3`）；回退到 `v1-lts-0.2.10` 时恢复 Copilot `0.1.4` 及同期插件，原有账号文件均可继续使用。
 
 Chat 路径上，上游结束或读尽但没有正文、推理或工具片段时，插件在同一账号内补试一次，两次尝试的 usage 合并到该请求。已有输出的截断流直接报错；`length` 和 `content_filter` 保留原终结语义。客户端的 `reasoning_effort` 与 `tool_choice` 沿用 Core 转换和配置规则。
 
