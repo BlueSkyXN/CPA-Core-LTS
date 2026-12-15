@@ -1504,6 +1504,109 @@ patches:
     state: required
     retire_when: Upstream preserves canonical and parent session identity across all three dispatch paths and unauthorized refresh, and the regression passes without this ordering correction.
 
+  - id: codex-standard-compaction-v2
+    reason: Codex requires a single checkpoint across provider switches. Keep official GPT native, proxy xAI compact and seal one complete, tool-disabled local summary on other supported routes, including plugin-owned Copilot.
+    introduced_in: 668b3e51acfc46f36c83420535ba5699d636b2e5
+    affected_upstream_range: LTS v8.1.27 integration at 5923774d3 and later syncs touching Responses, provider execution, plugin routing or config loading.
+    files:
+      - config.example.yaml
+      - internal/api/handlers/management/config_v8_compaction_test.go
+      - internal/auth/copilot/fusion.go
+      - internal/config/codex_compaction_test.go
+      - internal/config/config_v8.go
+      - internal/config/parse.go
+      - internal/config/sdk_config.go
+      - internal/pluginhost/adapters_executors.go
+      - internal/pluginhost/adapters_executors_compaction.go
+      - internal/pluginhost/adapters_executors_compaction_test.go
+      - internal/pluginhost/copilot_execution.go
+      - internal/runtime/executor/aistudio_executor.go
+      - internal/runtime/executor/aistudio_executor_compaction_test.go
+      - internal/runtime/executor/antigravity_executor_compaction_test.go
+      - internal/runtime/executor/antigravity_executor_execute.go
+      - internal/runtime/executor/antigravity_executor_stream.go
+      - internal/runtime/executor/antigravity_executor_tokens.go
+      - internal/runtime/executor/claude_executor_compaction.go
+      - internal/runtime/executor/claude_executor_compaction_test.go
+      - internal/runtime/executor/claude_executor_execute.go
+      - internal/runtime/executor/claude_executor_stream.go
+      - internal/runtime/executor/claude_executor_tokens.go
+      - internal/runtime/executor/codex_executor_compact_test.go
+      - internal/runtime/executor/codex_executor_execute.go
+      - internal/runtime/executor/codex_executor_stream.go
+      - internal/runtime/executor/compaction_plugin_executor_test.go
+      - internal/runtime/executor/copilot_executor.go
+      - internal/runtime/executor/copilot_executor_compaction.go
+      - internal/runtime/executor/copilot_executor_compaction_test.go
+      - internal/runtime/executor/copilot_executor_response.go
+      - internal/runtime/executor/devin_executor.go
+      - internal/runtime/executor/devin_executor_compaction.go
+      - internal/runtime/executor/devin_executor_compaction_test.go
+      - internal/runtime/executor/gemini_executor.go
+      - internal/runtime/executor/gemini_executor_compaction.go
+      - internal/runtime/executor/gemini_executor_compaction_test.go
+      - internal/runtime/executor/gemini_vertex_executor.go
+      - internal/runtime/executor/helps/antigravity_compaction.go
+      - internal/runtime/executor/helps/codex_compaction_prompt.go
+      - internal/runtime/executor/helps/codex_compaction_prompt_test.go
+      - internal/runtime/executor/helps/compaction_plugin.go
+      - internal/runtime/executor/helps/logging_helpers.go
+      - internal/runtime/executor/helps/logging_helpers_test.go
+      - internal/runtime/executor/kimi_executor.go
+      - internal/runtime/executor/meta_executor_execute.go
+      - internal/runtime/executor/meta_executor_stream.go
+      - internal/runtime/executor/openai_compat_executor.go
+      - internal/runtime/executor/standard_compaction.go
+      - internal/runtime/executor/standard_compaction_test.go
+      - internal/runtime/executor/xai_executor_compaction_test.go
+      - internal/runtime/executor/xai_executor_execute.go
+      - internal/runtime/executor/xai_executor_request.go
+      - internal/runtime/executor/xai_executor_stream.go
+      - internal/runtime/executor/xai_websockets_executor.go
+      - internal/runtime/executor/xai_websockets_executor_test.go
+      - internal/watcher/codex_compaction_test.go
+      - internal/watcher/diff/codex_compaction_test.go
+      - internal/watcher/diff/config_diff.go
+      - sdk/api/handlers/handlers_execution.go
+      - sdk/api/handlers/handlers_stream.go
+      - sdk/api/handlers/openai/openai_responses_steering_integration_test.go
+      - sdk/cliproxy/service_copilot_route_dynamic_test.go
+      - sdk/config/config.go
+    regression_tests:
+      - TestConfigV8CodexCompaction
+      - TestCodexCompactionConfig
+      - TestExecutorAdapterCompactionReplayExpandsCapsulesBeforeTranslation
+      - TestAIStudioCompactionRelay
+      - TestAntigravityCompactionSequentialCompactionPreservesContext
+      - TestClaudeExecutor_CompactionTriggerKeepsToolsForToolHistory
+      - TestClaudeExecutor_CompactionRejectsTruncatedOrNonEndTurnSummary
+      - TestCodexExecutor_IsCompatCompactionValidationAndUsage_Issue7406
+      - TestClaudeExecutor_CompactionPluginPromptOverrideSealAndReplay
+      - TestCopilotCompactionSingleSummary
+      - TestCopilotCompactionRejectsIncompleteSummary
+      - TestCopilotCompactionClaudeWithoutTools
+      - TestCopilotCompactionReplayIntoAuto
+      - TestDevinExecutorExplicitCompaction
+      - TestGeminiVertexCompactionRoutes
+      - TestGeminiCompactionRejectsIncompleteSummary
+      - TestGeminiCompactionRejectsToolOverride
+      - TestGeminiCompactionUsageAndCount
+      - TestCodexCompactionPromptMatchesCodexTemplates
+      - TestCompactionPromptProfileLegacyAndCustomOverride
+      - TestExpandCompactionCapsulesKeepsDeveloperRoleAndUnsealsLegacyCapsule
+      - TestCompactionUpstreamLogRedaction
+      - TestStandardCompactionRejectsMissingHistory
+      - TestXAICompactionOriginalRequestAndReplay
+      - TestXAICompactionRejectsInvalidOutput
+      - TestValidateXAIWebsocketCompactionResponse
+      - TestReloadCodexCompactionKeepsLastGood
+      - TestCodexCompactionDiffRedactsText
+      - TestResponsesWebsocketGeminiLocalCompactionReplay
+      - TestCopilotPluginAccountRoutes
+    upstream_issue_or_pr: downstream-only
+    state: required
+    retire_when: Upstream preserves configurable Codex and legacy templates, old capsule replay, native routing, single-call Copilot summaries, terminal validation, websocket boundaries and one usage record per operation across the same provider matrix.
+
   - id: antigravity-compaction-completion-validation
     reason: A translated completed response does not prove the upstream summary completed. Preserve the original finish reason and reject truncated, blocked, missing-terminal or empty summaries before sealing a compaction capsule.
     introduced_in: d3f275eb
