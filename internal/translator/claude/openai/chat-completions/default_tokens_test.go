@@ -1,10 +1,11 @@
 package chat_completions
 
 import (
+	"context"
 	"fmt"
-	"github.com/MoeForge/moego/ojson"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
@@ -28,7 +29,7 @@ func TestChatDefaultOutputBudget(t *testing.T) {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
 				body := []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hello"}]%s}`, tc.model, tc.control))
-				out, _ := convertOpenAIRequestToClaude(tc.model, body, stream, false, tc.info)
+				out, _ := convertOpenAIRequestToClaude(context.Background(), tc.model, body, stream, false, tc.info)
 				if got := ojson.GetBytes(out, "max_tokens").Int(); got != tc.want {
 					t.Fatalf("max_tokens = %d, want %d", got, tc.want)
 				}

@@ -485,8 +485,14 @@ func TestNormalizeXAIImageRefsDocArbitraryNestedExtensionPath(t *testing.T) {
 }
 
 func TestClaudeCacheControlDocChecksDoNotMaterializeLargeMessagesArray(t *testing.T) {
+	// Warm up ojson WriteTo buffer pool before measuring allocations.
+	warmDoc := ojson.NewDoc([]byte(`{"model":"claude-sonnet-4-5","system":[{"type":"text","text":"sys"}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`))
+	ensureCacheControlDoc(warmDoc)
+	countCacheControlsDoc(warmDoc)
+
 	// A busy runner can pause one traversal. Keep the allocation cap on each
-	// fresh document and compare the median duration against the latency budget.
+	// fresh document (256 KiB per upstream 29d894c63; regression materializes ~1 MiB)
+	// and compare the median duration against the latency budget.
 	checkTraversal := func(t *testing.T, prepare func() *ojson.Doc, run func(*ojson.Doc)) {
 		t.Helper()
 		var durations [5]time.Duration
@@ -498,8 +504,8 @@ func TestClaudeCacheControlDocChecksDoNotMaterializeLargeMessagesArray(t *testin
 			run(doc)
 			durations[i] = time.Since(start)
 			runtime.ReadMemStats(&after)
-			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 64*1024 {
-				t.Fatalf("cache control traversal allocated %d bytes (> 64 KiB)", allocated)
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 256*1024 {
+				t.Fatalf("cache control traversal allocated %d bytes (> 256 KiB)", allocated)
 			}
 		}
 		slices.Sort(durations[:])
@@ -541,7 +547,7 @@ func TestClaudeCacheControlDocChecksDoNotMaterializeLargeMessagesArray(t *testin
 		})
 	})
 
-	t.Run("unsplit 1024 messages runs in single-pass O(N) time and <64KiB allocs", func(t *testing.T) {
+	t.Run("unsplit 1024 messages runs in single-pass O(N) time and <256KiB allocs", func(t *testing.T) {
 		chunk := strings.Repeat("b", 1024)
 		var b strings.Builder
 		b.Grow(1024*(len(chunk)+64) + 256)

@@ -250,10 +250,6 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		}
 	}
 	data = normalized
-	if errArchive := config.ValidateV8ConfigArchives(data, commentedSections); errArchive != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errArchive.Error()})
-		return
-	}
 	// Runtime-only ownership state is never sourced from an uploaded YAML document.
 	if h.cfg != nil {
 		next.Home = h.cfg.Home
