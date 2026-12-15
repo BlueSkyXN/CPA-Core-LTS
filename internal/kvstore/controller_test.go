@@ -342,3 +342,46 @@ func TestControllerConfigureLocalSamePathReconfigureFailureRestoresPrevious(t *t
 		t.Fatalf("CurrentKVClient(after retry) = %v, %v; want periodic", cPeriodic, errPeriodic)
 	}
 }
+
+func TestControllerHomeKVClientForContext(t *testing.T) {
+	dir := t.TempDir()
+	resetControllerForTest(t)
+
+	storeA, errA := OpenBoltStore(filepath.Join(dir, "a.db"))
+	if errA != nil {
+		t.Fatalf("OpenBoltStore(a) = %v", errA)
+	}
+	t.Cleanup(func() { _ = storeA.Close() })
+
+	storeB, errB := OpenBoltStore(filepath.Join(dir, "b.db"))
+	if errB != nil {
+		t.Fatalf("OpenBoltStore(b) = %v", errB)
+	}
+	t.Cleanup(func() { _ = storeB.Close() })
+
+	RegisterHomeProvider(func() (KVClient, bool, error) { return storeA, true, nil })
+
+	// Default context falls back to process-global Home provider.
+	got, active, err := CurrentHomeKVClientForContext(context.Background())
+	if err != nil || !active || got != storeA {
+		t.Fatalf("CurrentHomeKVClientForContext(default) = (%v, %v, %v), want storeA", got, active, err)
+	}
+
+	// Context-scoped client overrides without mutating global provider.
+	ctxB := WithHomeKVClient(context.Background(), storeB)
+	gotB, activeB, errB := CurrentHomeKVClientForContext(ctxB)
+	if errB != nil || !activeB || gotB != storeB {
+		t.Fatalf("CurrentHomeKVClientForContext(ctxB) = (%v, %v, %v), want storeB", gotB, activeB, errB)
+	}
+	gotGlobal, _, _ := CurrentHomeKVClient()
+	if gotGlobal != storeA {
+		t.Fatalf("global Home provider mutated: got %v, want storeA", gotGlobal)
+	}
+
+	// Explicit nil client on context fails closed instead of falling back.
+	ctxNil := WithHomeKVClient(context.Background(), nil)
+	gotNil, activeNil, errNil := CurrentHomeKVClientForContext(ctxNil)
+	if errNil == nil || !activeNil || gotNil != nil {
+		t.Fatalf("CurrentHomeKVClientForContext(nil) = (%v, %v, %v), want (nil, true, err)", gotNil, activeNil, errNil)
+	}
+}

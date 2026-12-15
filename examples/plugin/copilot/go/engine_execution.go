@@ -12,10 +12,21 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
-	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/gemini"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/chat-completions"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/codex/claude"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/codex/gemini"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/codex/openai/chat-completions"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/codex/openai/responses"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/openai/claude"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/openai/gemini"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/openai/openai/chat-completions"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/openai/openai/responses"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	x "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -117,6 +128,8 @@ func (r *pluginRuntime) prepareEngine(req rpcExecutorRequest, model string) (*co
 	transport := engineTransport{caller: r.caller, callback: req.HostCallbackID, cfg: cfg, exec: exec}
 	if home {
 		transport.cfg.CopilotAPIEndpoint = req.Copilot.BaseURL
+		transport.homeOrigin = strings.TrimRight(req.Copilot.BaseURL, "/")
+		ctx = kvstore.WithHomeKVClient(ctx, r.homeKVClient(req.HostCallbackID))
 	} else {
 		catalog, err := r.nativeCatalog(stored.forCatalog(req.AuthID, req.AuthIndex), req.HostCallbackID, cfg)
 		if err != nil {
@@ -146,7 +159,25 @@ func (r *pluginRuntime) prepareEngine(req rpcExecutorRequest, model string) (*co
 	ctx = context.WithValue(ctx, "cliproxy.roundtripper", http.RoundTripper(transport))
 	meter := x.NewUsageAccumulator(usage.Detail{})
 	ctx = helps.WithExecutionUsageSink(ctx, func(record usage.Record) { meter.Add(record.Detail) })
-	auth := &coreauth.Auth{ID: exec.replayAccount, Index: req.AuthIndex, Provider: copilot.Provider, Status: coreauth.StatusActive, CopilotCatalog: account, Metadata: map[string]any{"access_token": token, "base_url": sharedCopilotOrigin}}
+	authID := exec.replayAccount
+	authBaseURL := sharedCopilotOrigin
+	var registrationEpoch, credentialVersion uint64
+	if home {
+		authID = req.AuthID
+		authBaseURL = strings.TrimRight(req.Copilot.BaseURL, "/")
+		registrationEpoch = req.Copilot.RegistrationEpoch
+		credentialVersion = req.Copilot.CredentialVersion
+	}
+	auth := &coreauth.Auth{
+		ID:                authID,
+		Index:             req.AuthIndex,
+		Provider:          copilot.Provider,
+		Status:            coreauth.StatusActive,
+		RegistrationEpoch: registrationEpoch,
+		CredentialVersion: credentialVersion,
+		CopilotCatalog:    account,
+		Metadata:          map[string]any{"access_token": token, "base_url": authBaseURL},
+	}
 	opts := x.Options{SourceFormat: wire, ResponseFormat: wire, OriginalRequest: req.Payload, Stream: req.Stream, Alt: req.Alt, Headers: req.Headers.Clone(), Metadata: maps.Clone(req.Metadata)}
 	session := exec.identity.executionSessionID
 	var policy runtimeexecutor.CopilotPhasePolicy
@@ -161,7 +192,7 @@ func (r *pluginRuntime) prepareEngine(req rpcExecutorRequest, model string) (*co
 		}
 	}
 	bindEngineNamespace(&opts, req, session)
-	exec.engine = exec.engine.WithPluginRequest(policy, session)
+	exec.engine = exec.engine.WithPluginRequest(policy, session).WithPluginHome(home)
 	executionModel := model
 	if suffix, ok := strings.CutPrefix(req.Model, thinking.ParseSuffix(req.Model).ModelName); ok {
 		executionModel += suffix
@@ -195,13 +226,36 @@ func engineFailure(err error, detail usage.Detail) *pluginCallError {
 				code = status.StatusCode()
 			}
 			mapped = copilotUpstreamError(code, nil)
-			if code == http.StatusBadRequest {
+			switch code {
+			case http.StatusBadRequest:
 				// Return only fixed explanations. Upstream error text may contain request data.
-				for _, why := range []string{"needs a user message or a known continuation", "unsupported Fusion request protocol", "unsupported request or response protocol", "payload rules cannot change", "invalid Responses input", "unknown response", "unsupported request format", "cannot identify the originating tool turn", "Decisions requires the non-streaming Decisions protocol"} {
+				for _, why := range []string{
+					"needs a user message or a known continuation",
+					"unsupported Fusion request protocol",
+					"unsupported request or response protocol",
+					"payload rules cannot change",
+					"invalid Responses input",
+					"unknown response",
+					"unsupported request format",
+					"cannot identify the originating tool turn",
+					"found conflicting originating turns",
+					"tool turn token expired",
+					"turn token expired",
+					"cannot recover the full conversation on this route",
+					"Decisions requires the non-streaming Decisions protocol",
+				} {
 					if strings.Contains(err.Error(), why) {
 						mapped = newPluginCallError("invalid_request", "Copilot: "+why, code, false)
 						break
 					}
+				}
+			case http.StatusConflict:
+				if strings.Contains(err.Error(), "the original tool-result reply is no longer available for replay") {
+					mapped = newPluginCallError("continuation_conflict", "Copilot: the original tool-result reply is no longer available for replay", code, false)
+				}
+			case http.StatusServiceUnavailable:
+				if strings.Contains(err.Error(), "continuation state is temporarily unavailable") {
+					mapped = newPluginCallError("continuation_unavailable", "Copilot: continuation state is temporarily unavailable", code, false)
 				}
 			}
 		}

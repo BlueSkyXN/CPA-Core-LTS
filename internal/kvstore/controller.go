@@ -1,12 +1,18 @@
 package kvstore
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
 
 	log "github.com/sirupsen/logrus"
 )
+
+type homeKVContextKey struct{}
+type homeKVContextBinding struct {
+	client KVClient
+}
 
 var (
 	controllerMu      sync.RWMutex
@@ -153,6 +159,29 @@ func CurrentKVClient() (KVClient, bool, error) {
 		return nil, true, fmt.Errorf("local kv store unavailable: %w", errStoreClosed)
 	}
 	return localStore, true, nil
+}
+
+// WithHomeKVClient attaches a request-scoped Home KV client to ctx without
+// mutating process-global Home provider state.
+func WithHomeKVClient(ctx context.Context, client KVClient) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, homeKVContextKey{}, homeKVContextBinding{client: client})
+}
+
+// CurrentHomeKVClientForContext returns the request-scoped Home KV client when
+// present on ctx, otherwise falling back to the process-global Home provider.
+func CurrentHomeKVClientForContext(ctx context.Context) (KVClient, bool, error) {
+	if ctx != nil {
+		if binding, ok := ctx.Value(homeKVContextKey{}).(homeKVContextBinding); ok {
+			if binding.client == nil {
+				return nil, true, errors.New("home kv store unavailable")
+			}
+			return binding.client, true, nil
+		}
+	}
+	return CurrentHomeKVClient()
 }
 
 // CurrentHomeKVClient returns the Home backend without using a process-local store.

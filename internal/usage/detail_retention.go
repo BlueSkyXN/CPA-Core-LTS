@@ -103,7 +103,18 @@ func (r *detailRetention) trim() {
 // ExportSnapshot returns a restorable v3 snapshot. Once details have been
 // pruned, its aggregates describe exactly the rows a fresh import will recover.
 func (s *RequestStatistics) ExportSnapshot() (StatisticsSnapshot, uint64) {
-	snap, evicted := s.snapshotWithEvictions()
+	return s.exportSnapshot(true)
+}
+
+// ExportSnapshotReadOnly returns a consistent point-in-time v3 snapshot for
+// read-only serialization. Callers must not mutate pointer subfields of the
+// returned RequestDetail elements.
+func (s *RequestStatistics) ExportSnapshotReadOnly() (StatisticsSnapshot, uint64) {
+	return s.exportSnapshot(false)
+}
+
+func (s *RequestStatistics) exportSnapshot(deepClone bool) (StatisticsSnapshot, uint64) {
+	snap, evicted := s.snapshotWithEvictions(deepClone)
 	if evicted == 0 {
 		return snap, 0
 	}
@@ -112,6 +123,7 @@ func (s *RequestStatistics) ExportSnapshot() (StatisticsSnapshot, uint64) {
 	clear(snap.RequestsByHour)
 	clear(snap.TokensByDay)
 	clear(snap.TokensByHour)
+	var cachedDay dayStringCache
 	for key, api := range snap.APIs {
 		api.TotalRequests, api.TotalTokens = 0, 0
 		for name, m := range api.Models {
@@ -121,9 +133,10 @@ func (s *RequestStatistics) ExportSnapshot() (StatisticsSnapshot, uint64) {
 			}
 			m.TotalRequests = int64(len(m.Details))
 			m.TotalTokens = 0
-			for _, d := range m.Details {
+			for i := range m.Details {
+				d := &m.Details[i]
 				n := d.Tokens.TotalTokens
-				day := d.Timestamp.Format("2006-01-02")
+				day := cachedDay.format(d.Timestamp)
 				hour := formatHour(d.Timestamp.Hour())
 				if d.Failed {
 					snap.FailureCount++

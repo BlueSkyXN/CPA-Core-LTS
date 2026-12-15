@@ -2,6 +2,7 @@ package management
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/usage"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	log "github.com/sirupsen/logrus"
 )
 
 type usageExportPayload struct {
@@ -55,17 +57,44 @@ func (h *Handler) GetUsageStatistics(c *gin.Context) {
 
 // ExportUsageStatistics returns all retained details and their matching aggregates.
 func (h *Handler) ExportUsageStatistics(c *gin.Context) {
+	ctx := context.Background()
+	if c.Request != nil {
+		ctx = c.Request.Context()
+		if err := ctx.Err(); err != nil {
+			_ = c.Error(err)
+			c.Abort()
+			return
+		}
+	}
+
 	var snapshot usage.StatisticsSnapshot
 	var evicted uint64
 	if h != nil && h.usageStats != nil {
-		snapshot, evicted = h.usageStats.ExportSnapshot()
+		snapshot, evicted = h.usageStats.ExportSnapshotReadOnly()
 	}
-	c.JSON(http.StatusOK, usageExportPayload{
+
+	payload := usageExportPayload{
 		EvictedDetails: evicted,
 		Version:        usage.CanonicalExportVersion,
 		ExportedAt:     time.Now().UTC(),
 		Usage:          snapshot,
-	})
+	}
+
+	c.Header("Content-Type", "application/json; charset=utf-8")
+	c.Status(http.StatusOK)
+	if err := writeUsageExportJSONContext(ctx, c.Writer, payload); err != nil {
+		_ = c.Error(err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			log.WithError(err).Debug("usage export aborted: client disconnected")
+		} else {
+			log.WithError(err).Warn("failed to stream usage export")
+		}
+		if !c.Writer.Written() {
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "failed to export usage statistics"})
+			return
+		}
+		c.Abort()
+	}
 }
 
 // ImportUsageStatistics merges a previously exported usage snapshot into memory.
@@ -74,51 +103,22 @@ func (h *Handler) ImportUsageStatistics(c *gin.Context) {
 		writeUsageImportError(c, usageCodeShapeInvalid, "usage statistics unavailable")
 		return
 	}
-
-	data, err := c.GetRawData()
-	if err != nil {
+	if c.Request == nil || c.Request.Body == nil {
 		writeUsageImportError(c, usageCodeShapeInvalid, "failed to read request body")
 		return
 	}
 
-	version, err := usageImportVersion(data)
+	payload, err := decodeAndValidateUsageImportStream(c.Request.Body)
 	if err != nil {
-		writeUsageImportError(c, usageCodeShapeInvalid, "invalid json")
-		return
-	}
-	if version != 1 && version != 2 && version != usage.CanonicalExportVersion {
-		writeUsageImportError(c, usageCodeVersionUnsupported, "unsupported version")
-		return
-	}
-	if err := validateUsageImportRawShape(data, version); err != nil {
-		switch {
-		case errors.Is(err, errUsageV1TimingSemanticsAmbiguous):
-			writeUsageImportError(c, usageCodeV1TimingAmbiguous, err.Error())
-		case errors.Is(err, errUsageV2TimingSemanticsAmbiguous):
-			writeUsageImportError(c, usageCodeV2TimingAmbiguous, err.Error())
-		case errors.Is(err, usage.ErrInvalidCanonicalTokenStats):
-			writeUsageImportTokenContractError(c, version)
-		case errors.Is(err, errUsageV3TimingContractInvalid):
-			writeUsageImportError(c, usageCodeV3TimingInvalid, err.Error())
-		default:
-			writeUsageImportError(c, usageCodeShapeInvalid, "invalid usage shape")
-		}
-		return
-	}
-
-	var payload usageImportPayload
-	if err := json.Unmarshal(data, &payload); err != nil {
-		if errors.Is(err, usage.ErrInvalidLegacyTokenStats) || errors.Is(err, usage.ErrInvalidCanonicalTokenStats) {
-			writeUsageImportTokenContractError(c, version)
+		var streamErr *usageImportStreamError
+		if errors.As(err, &streamErr) {
+			writeUsageImportError(c, streamErr.code, streamErr.message)
 			return
 		}
 		writeUsageImportError(c, usageCodeShapeInvalid, "invalid json")
 		return
 	}
-	if payload.Usage.APIs == nil {
-		writeUsageImportError(c, usageCodeShapeInvalid, "invalid usage.apis")
-		return
-	}
+	version := payload.Version
 
 	migratedFromVersion := 0
 	payload.Version = version

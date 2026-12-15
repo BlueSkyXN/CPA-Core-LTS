@@ -227,7 +227,9 @@ func (a *UsageAccumulator) Snapshot() coreusage.Detail {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.detail
+	out := a.detail
+	out.CacheObservation = a.detail.CacheObservation.Clone()
+	return out
 }
 
 // RetryWithoutPenaltySnapshot returns the field-sum and folded discarded usage
@@ -245,6 +247,8 @@ func (a *UsageAccumulator) RetryWithoutPenaltySnapshot() RetryWithoutPenaltyUsag
 }
 
 func addUsageAccumulatorDetail(a, b coreusage.Detail) coreusage.Detail {
+	aEmpty := !hasUsageAccumulatorDetail(a)
+	bEmpty := !hasUsageAccumulatorDetail(b)
 	a = normalizeUsageAccumulatorDetail(a)
 	b = normalizeUsageAccumulatorDetail(b)
 	return coreusage.Detail{
@@ -255,7 +259,63 @@ func addUsageAccumulatorDetail(a, b coreusage.Detail) coreusage.Detail {
 		CacheReadTokens:     addNonNegativeUsageAccumulatorTokens(a.CacheReadTokens, b.CacheReadTokens),
 		CacheCreationTokens: addNonNegativeUsageAccumulatorTokens(a.CacheCreationTokens, b.CacheCreationTokens),
 		TotalTokens:         addNonNegativeUsageAccumulatorTokens(a.TotalTokens, b.TotalTokens),
+		CacheObservation:    accumulateCacheObservation(a.CacheObservation, aEmpty, b.CacheObservation, bEmpty),
 	}
+}
+
+func accumulateCacheObservation(a *coreusage.CacheObservation, aEmpty bool, b *coreusage.CacheObservation, bEmpty bool) *coreusage.CacheObservation {
+	if aEmpty {
+		return b.Clone()
+	}
+	if bEmpty {
+		return a.Clone()
+	}
+	if a == nil && b == nil {
+		return nil
+	}
+	aObs := a
+	if aObs == nil {
+		aObs = &coreusage.CacheObservation{Version: 1, Read: coreusage.CacheTokenObservation{State: "absent"}, Write: coreusage.CacheTokenObservation{State: "absent"}}
+	}
+	bObs := b
+	if bObs == nil {
+		bObs = &coreusage.CacheObservation{Version: 1, Read: coreusage.CacheTokenObservation{State: "absent"}, Write: coreusage.CacheTokenObservation{State: "absent"}}
+	}
+	return &coreusage.CacheObservation{
+		Version: 1,
+		Read:    accumulateCacheTokenObservation(aObs.Read, bObs.Read),
+		Write:   accumulateCacheTokenObservation(aObs.Write, bObs.Write),
+	}
+}
+
+func accumulateCacheTokenObservation(a, b coreusage.CacheTokenObservation) coreusage.CacheTokenObservation {
+	if a.State == "invalid" || b.State == "invalid" {
+		src := b.Source
+		if src == "" {
+			src = a.Source
+		}
+		return coreusage.CacheTokenObservation{State: "invalid", Source: src}
+	}
+	if a.State == "present" && b.State == "present" && a.Value != nil && b.Value != nil {
+		sum, ok := sumNonNegativeUsageAccumulatorTokens(*a.Value, *b.Value)
+		if !ok {
+			return coreusage.CacheTokenObservation{State: "invalid", Source: b.Source}
+		}
+		src := b.Source
+		if src == "" {
+			src = a.Source
+		}
+		return coreusage.CacheTokenObservation{State: "present", Value: &sum, Source: src}
+	}
+	if a.State == "present" && a.Value != nil && *a.Value > 0 {
+		v := *a.Value
+		return coreusage.CacheTokenObservation{State: "present", Value: &v, Source: a.Source}
+	}
+	if b.State == "present" && b.Value != nil && *b.Value > 0 {
+		v := *b.Value
+		return coreusage.CacheTokenObservation{State: "present", Value: &v, Source: b.Source}
+	}
+	return coreusage.CacheTokenObservation{State: "absent"}
 }
 
 func foldedUsageAccumulatorOutputTokens(detail coreusage.Detail) int64 {
@@ -315,7 +375,8 @@ func hasUsageAccumulatorDetail(detail coreusage.Detail) bool {
 		detail.CachedTokens != 0 ||
 		detail.CacheReadTokens != 0 ||
 		detail.CacheCreationTokens != 0 ||
-		detail.TotalTokens != 0
+		detail.TotalTokens != 0 ||
+		detail.CacheObservation != nil
 }
 
 // Request encapsulates the translated payload that will be sent to a provider executor.

@@ -644,6 +644,15 @@ func (r *CopilotAutoRouter) ReferencedOwner(caller, sessionID string, refs *plug
 	return owner
 }
 
+// ReferencedOwnerContext resolves opaque continuation references using either
+// in-process state or, when homeMode is true, the context-bound Home KV store.
+func (r *CopilotAutoRouter) ReferencedOwnerContext(ctx context.Context, caller, sessionID string, refs *pluginapi.CopilotContinuationRequest, homeMode bool, now func() time.Time) (string, error) {
+	if now == nil {
+		now = time.Now
+	}
+	return r.referencedOwner(ctx, caller, sessionID, refs, homeMode, now)
+}
+
 func (r *CopilotAutoRouter) referencedOwner(ctx context.Context, caller, sessionID string, refs *pluginapi.CopilotContinuationRequest, homeMode bool, now func() time.Time) (string, error) {
 	if refs == nil {
 		return "", nil

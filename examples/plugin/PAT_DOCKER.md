@@ -1,11 +1,12 @@
-# CodeBuddy / Copilot / Qoder / Coding Plan 完整插件发行版
+# CodeBuddy / Copilot / Ollama Cloud / Qoder / Coding Plan 完整插件发行版
 
 本发行版保持认证文件登记和动态插件架构：CodeBuddy/Qoder 走 PAT，Copilot 走 GitHub OAuth device 登录或自备 `github_token`，Coding Plan 走用户手动维护的私有配置和账号引用。沿用 `pat-providers` 镜像/tag/workflow 名称以保持现有部署兼容；标准 Dockerfile、标准镜像和默认插件源不变。
 这是独立的部署组合，不是对现有容器的自动升级脚本。不要将示例配置覆盖到已有生产配置。
 
 ## 提供什么
 
-- 同一 Core 源码版本构建的 Core、CodeBuddy/Copilot/Qoder/Coding Plan 四个 Linux 动态库，覆盖 amd64/arm64。
+- 同一 Core 源码版本构建的 Core、CodeBuddy/Copilot/Ollama Cloud/Qoder/Coding Plan 五个 Linux 动态库，覆盖 amd64/arm64。
+- [Ollama Cloud](ollama-cloud/README.md) 使用账号 API Key，支持模型发现、Chat 推理和账号额度查询。
 - Coding Plan 库名/插件 ID 保持 `zcode-coding-plan.so` / `zcode-coding-plan`，不改成 `cpa-provider-*` 身份。镜像内使用说明和占位配置位于 `/opt/cpa-plugin-examples/zcode-coding-plan/`，不含真实个人值。
 - 镜像不含 Node、Qoder CLI、Qoder SDK 或 runner；插件为原生 Go 动态库。
 - Qoder 默认原生 `direct_openai` 并内置中国区 endpoints：不安装 Qoder CLI、不启动原生 Agent 工具、不在模式之间自动兜底；国际区实例显式覆盖 endpoint。

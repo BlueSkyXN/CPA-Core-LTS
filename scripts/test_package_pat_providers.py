@@ -17,7 +17,7 @@ class PackageTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.native, self.output = [self.root / name for name in ("native", "out")]
         self.native.mkdir()
-        for name in ("cpa-provider-codebuddy", "cpa-provider-copilot", "cpa-provider-qoder", "zcode-coding-plan"):
+        for name in ("cpa-provider-codebuddy", "cpa-provider-copilot", "cpa-provider-ollama-cloud", "cpa-provider-qoder", "zcode-coding-plan"):
             (self.native / f"{name}.so").write_bytes(b"fixture-not-executable")
 
     def package(self, arch: str = "amd64"):
@@ -25,8 +25,8 @@ class PackageTests(unittest.TestCase):
 
     def test_layout_hashes_and_repeatability(self):
         manifest = self.package()
-        self.assertEqual(len(manifest["assets"]), 4)
-        self.assertEqual(set(manifest["plugins"]), {"codebuddy", "copilot", "qoder", "zcode-coding-plan"})
+        self.assertEqual(len(manifest["assets"]), 5)
+        self.assertEqual(set(manifest["plugins"]), {"codebuddy", "copilot", "ollama-cloud", "qoder", "zcode-coding-plan"})
         for name, sha in manifest["assets"].items():
             self.assertEqual(packager.hashlib.sha256((self.output / name).read_bytes()).hexdigest(), sha)
             with zipfile.ZipFile(self.output / name) as archive:
@@ -45,7 +45,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(manifest["runtime"], "native-go")
         self.assertEqual(manifest["transport"], "mixed")
         self.assertEqual(manifest["plugin_transports"], {
-            "codebuddy": "direct_openai", "copilot": "direct_openai", "qoder": "direct_openai",
+            "codebuddy": "direct_openai", "copilot": "direct_openai", "ollama-cloud": "direct_openai", "qoder": "direct_openai",
             "zcode-coding-plan": "direct_anthropic",
         })
 

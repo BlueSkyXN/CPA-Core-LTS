@@ -40,7 +40,7 @@ func copilotKVError(ctx context.Context) error {
 }
 
 func copilotKVClient(ctx context.Context) (kvstore.KVClient, error) {
-	client, active, err := kvstore.CurrentHomeKVClient()
+	client, active, err := kvstore.CurrentHomeKVClientForContext(ctx)
 	if !active || client == nil || err != nil {
 		return nil, copilotKVError(ctx)
 	}

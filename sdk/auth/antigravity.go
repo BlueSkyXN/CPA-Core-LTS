@@ -185,7 +185,11 @@ func startAntigravityCallbackServer(port int, expectedState string) (*http.Serve
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	port = listener.Addr().(*net.TCPAddr).Port
+	return startAntigravityCallbackServerOnListener(listener, expectedState)
+}
+
+func startAntigravityCallbackServerOnListener(listener net.Listener, expectedState string) (*http.Server, int, <-chan callbackResult, error) {
+	port := listener.Addr().(*net.TCPAddr).Port
 	resultCh := make(chan callbackResult, 1)
 
 	mux := http.NewServeMux()
@@ -200,21 +204,27 @@ func startAntigravityCallbackServer(port int, expectedState string) (*http.Serve
 			http.Error(w, "Invalid OAuth callback", http.StatusBadRequest)
 			return
 		}
+		// Record the first callback non-blockingly before flushing the response so
+		// callers observing HTTP 200 never race with result delivery or server shutdown.
+		select {
+		case resultCh <- res:
+		default:
+		}
 		body := "<h1>Login failed</h1><p>Please check the CLI output.</p>"
 		if res.Code != "" && res.Error == "" {
 			body = "<h1>Login successful</h1><p>You can close this window.</p>"
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.Header().Set("Connection", "close")
 		_, _ = w.Write([]byte(body))
 		_ = http.NewResponseController(w).Flush()
-		select {
-		case resultCh <- res:
-		default:
-		}
 	})
 
 	srv := &http.Server{Handler: mux}
+	// One-shot OAuth loopback callbacks never benefit from persistent connections;
+	// disabling keep-alives avoids idle/active connection handoff races during Shutdown.
+	srv.SetKeepAlivesEnabled(false)
 	go func() {
 		if errServe := srv.Serve(listener); errServe != nil && !errors.Is(errServe, http.ErrServerClosed) {
 			log.Warnf("antigravity callback server error: %v", errServe)

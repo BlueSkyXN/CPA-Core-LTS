@@ -19,6 +19,7 @@ func TestThreeProtocolReasoningDisplay(t *testing.T) {
 				{"/v1/responses", `"input":"hello","reasoning":{"effort":"max","summary":"auto"},"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`, "output.0.summary.0.text"},
 				{"/v1/chat/completions", `"messages":[{"role":"user","content":"hello"}],"reasoning_effort":"max","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]`, "choices.0.message.reasoning_content"},
 				{"/v1/messages", `"messages":[{"role":"user","content":"hello"}],"max_tokens":1000,"thinking":{"type":"enabled","display":"summarized"},"reasoning_effort":"max","tools":[{"name":"lookup","input_schema":{"type":"object"}}]`, "content.0.thinking"},
+				{"/v1/messages", `"messages":[{"role":"user","content":"hello"}],"max_tokens":1000,"thinking":{"type":"adaptive","display":"updates"},"output_config":{"effort":"max"},"tools":[{"name":"lookup","input_schema":{"type":"object"}}]`, "content.0.thinking"},
 			} {
 				rec := httptest.NewRecorder()
 				body := fmt.Sprintf(`{"model":%q,"stream":%v,%s}`, model, stream, tc.fields)

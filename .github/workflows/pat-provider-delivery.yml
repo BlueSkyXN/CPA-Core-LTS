@@ -7,6 +7,7 @@ on:
       - 'docker-compose.pat-providers.yml'
       - 'examples/plugin/codebuddy/**'
       - 'examples/plugin/copilot/**'
+      - 'examples/plugin/ollama-cloud/**'
       - 'examples/plugin/qoder/**'
       - 'examples/plugin/zcode-coding-plan/**'
       - '.dockerignore'
@@ -75,6 +76,10 @@ jobs:
           node-version: '24.14.0'
       - name: Native provider regression tests
         run: |
+          if test -f examples/plugin/ollama-cloud/go/go.mod; then
+            (cd examples/plugin/ollama-cloud/go && go test -race ./... && go vet ./...)
+            python3 examples/plugin/ollama-cloud/test_cpa.py
+          fi
           (cd examples/plugin/qoder/go && go test -count=1 ./... && go test -race -count=1 ./... && go vet ./...)
           (cd examples/plugin/copilot/go && go test -count=1 ./... && go test -race -count=1 ./... && go vet ./...)
           (cd examples/plugin/codebuddy/go && go test -race -count=1 ./... && go vet ./...)
@@ -118,6 +123,8 @@ jobs:
             BUILD_DATE=${{ env.BUILD_DATE }}
           cache-from: type=gha,scope=pat-${{ matrix.arch }}
       - name: Verify installable archives
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           set -eu
           cd provider-artifacts
@@ -125,17 +132,76 @@ jobs:
           for archive in *.zip; do unzip -t "$archive"; done
           python3 - <<'PY'
           import json
+          import os
           import zipfile
           from pathlib import Path
+
           bundle = json.loads(Path("pat-provider-bundle.json").read_text())
-          assert set(bundle["plugins"]) == {"codebuddy", "copilot", "qoder", "zcode-coding-plan"}
+          expected = {"codebuddy", "copilot", "qoder", "zcode-coding-plan"}
+          if Path("../examples/plugin/ollama-cloud/go/go.mod").is_file():
+              expected.add("ollama-cloud")
+          assert set(bundle["plugins"]) == expected
           assert set(bundle["assets"]) == {path.name for path in Path(".").glob("*.zip")}
-          for asset in bundle["assets"]:
-              if asset.startswith("zcode-coding-plan_"):
-                  with zipfile.ZipFile(asset) as package:
-                      assert "zcode-coding-plan.so" in package.namelist()
-                      assert package.read("zcode-coding-plan.so")[:4] == bytes.fromhex("7f454c46")
+
+          rows = []
+          for asset in sorted(bundle["assets"]):
+              zip_path = Path(asset)
+              zip_bytes = zip_path.stat().st_size
+              with zipfile.ZipFile(zip_path) as package:
+                  so_infos = [info for info in package.infolist() if info.filename.endswith(".so")]
+                  assert len(so_infos) == 1, f"{asset}: expected 1 .so, found {[i.filename for i in so_infos]}"
+                  so_info = so_infos[0]
+                  assert package.read(so_info.filename)[:4] == bytes.fromhex("7f454c46"), f"{asset}: {so_info.filename} is not ELF"
+                  if asset.startswith("zcode-coding-plan_"):
+                      assert so_info.filename == "zcode-coding-plan.so"
                       assert "api_key" in json.loads(package.read("auth.example.json"))
+              plugin_id = next(
+                  (name for name in bundle["plugins"] if asset.startswith((name if name == "zcode-coding-plan" else f"cpa-provider-{name}") + "_")),
+                  "unknown",
+              )
+              rows.append({
+                  "plugin": plugin_id,
+                  "version": bundle["plugins"].get(plugin_id, "unknown"),
+                  "so_name": so_info.filename,
+                  "so_bytes": so_info.file_size,
+                  "zip_name": asset,
+                  "zip_bytes": zip_bytes,
+              })
+
+          platform = bundle["platform"]
+          core_ver = bundle["core_version"]
+          core_sha = bundle["core_commit"]
+          print(f"=== PAT Provider Sizes ({platform} | core_version={core_ver} | core_commit={core_sha}) ===")
+          for r in rows:
+              ratio = (r["zip_bytes"] / r["so_bytes"] * 100.0) if r["so_bytes"] else 0.0
+              print(
+                  f"  {r['plugin']:18s} v{r['version']:8s} | "
+                  f".so={r['so_bytes']:10d} B ({r['so_bytes'] / (1024 * 1024):6.2f} MiB) | "
+                  f".zip={r['zip_bytes']:10d} B ({r['zip_bytes'] / (1024 * 1024):6.2f} MiB) | "
+                  f"ratio={ratio:5.1f}% | {r['zip_name']}"
+              )
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+          if summary_path:
+              lines = [
+                  f"### PAT Provider Artifact Sizes (`{platform}`)",
+                  "",
+                  f"- **Core Version**: `{core_ver}`",
+                  f"- **Core Commit**: `{core_sha}`",
+                  f"- **Platform**: `{platform}`",
+                  "",
+                  "| Plugin | Version | `.so` Raw Bytes | `.so` MiB | `.zip` Bytes | `.zip` MiB | Ratio | Asset |",
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+              ]
+              for r in rows:
+                  ratio = (r["zip_bytes"] / r["so_bytes"] * 100.0) if r["so_bytes"] else 0.0
+                  lines.append(
+                      f"| `{r['plugin']}` | `{r['version']}` | {r['so_bytes']:,} | {r['so_bytes'] / (1024 * 1024):.2f} | "
+                      f"{r['zip_bytes']:,} | {r['zip_bytes'] / (1024 * 1024):.2f} | {ratio:.1f}% | `{r['zip_name']}` |"
+                  )
+              lines.append("")
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines))
           PY
       - name: Save image and platform metadata
         env:
@@ -179,12 +245,16 @@ jobs:
           gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null
           source_commit="$(git rev-parse HEAD)"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          expected_plugins='["codebuddy","copilot","qoder","zcode-coding-plan"]'
+          if test -f examples/plugin/ollama-cloud/go/go.mod; then
+            expected_plugins='["codebuddy","copilot","ollama-cloud","qoder","zcode-coding-plan"]'
+          fi
           for arch in amd64 arm64; do
             dir="artifacts/pat-provider-${arch}"
             test "$(jq -r .core_commit "$dir/pat-provider-bundle-${arch}.json")" = "$source_commit"
             test "$(jq -r .core_version "$dir/pat-provider-bundle-${arch}.json")" = "$RELEASE_TAG"
             test "$(jq -r .platform "$dir/pat-provider-bundle-${arch}.json")" = "linux/${arch}"
-            jq -e '.plugins | keys == ["codebuddy", "copilot", "qoder", "zcode-coding-plan"]' "$dir/pat-provider-bundle-${arch}.json" >/dev/null
+            jq -e --argjson expected "$expected_plugins" '.plugins | keys == $expected' "$dir/pat-provider-bundle-${arch}.json" >/dev/null
             coding_plan_version="$(jq -r '.plugins["zcode-coding-plan"]' "$dir/pat-provider-bundle-${arch}.json")"
             test -f "$dir/zcode-coding-plan_${coding_plan_version}_linux_${arch}.zip"
             (cd "$dir" && sha256sum -c "provider-checksums-${arch}.txt")

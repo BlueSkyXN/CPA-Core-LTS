@@ -85,6 +85,9 @@ func usageCompression() gin.HandlerFunc {
 		c.Writer = writer
 		defer func() { c.Writer = original }()
 		c.Next()
+		if writer.err != nil || (writer.started && c.IsAborted() && len(c.Errors) > 0) {
+			return
+		}
 		writer.start(false)
 		if writer.compressor != nil {
 			if err := writer.compressor.Close(); err != nil {

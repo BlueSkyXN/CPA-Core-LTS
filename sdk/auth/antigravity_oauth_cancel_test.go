@@ -18,7 +18,7 @@ import (
 
 func allocateFreeCallbackPort(t *testing.T) int {
 	t.Helper()
-	ln, errListen := net.Listen("tcp", ":0")
+	ln, errListen := net.Listen("tcp4", "127.0.0.1:0")
 	if errListen != nil {
 		t.Fatalf("failed to allocate free port: %v", errListen)
 	}
@@ -30,9 +30,14 @@ func allocateFreeCallbackPort(t *testing.T) int {
 }
 
 func TestAntigravityCallbackServerDuplicateRequestDoesNotBlock(t *testing.T) {
-	freePort := allocateFreeCallbackPort(t)
-	srv, port, cbChan, errServer := startAntigravityCallbackServer(freePort, "state-1")
+	// Bind an ephemeral loopback listener directly to eliminate close-then-rebind port TOCTOU races.
+	ln, errListen := net.Listen("tcp4", "127.0.0.1:0")
+	if errListen != nil {
+		t.Fatalf("failed to bind loopback callback listener: %v", errListen)
+	}
+	srv, port, cbChan, errServer := startAntigravityCallbackServerOnListener(ln, "state-1")
 	if errServer != nil {
+		_ = ln.Close()
 		t.Fatalf("failed to start callback server: %v", errServer)
 	}
 	defer func() {
@@ -41,7 +46,9 @@ func TestAntigravityCallbackServerDuplicateRequestDoesNotBlock(t *testing.T) {
 		}
 	}()
 
-	client := &http.Client{Timeout: 500 * time.Millisecond}
+	transport := &http.Transport{DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: 500 * time.Millisecond, Transport: transport}
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d/oauth-callback", port)
 
 	wrongState, errWrongState := client.Get(baseURL + "?code=unused-code&state=other-state")

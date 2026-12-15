@@ -783,11 +783,11 @@ func (s *RequestStatistics) Counts() (total, failed int64) {
 
 // Snapshot returns a copy of the aggregated metrics for external consumption.
 func (s *RequestStatistics) Snapshot() StatisticsSnapshot {
-	snapshot, _ := s.snapshotWithEvictions()
+	snapshot, _ := s.snapshotWithEvictions(true)
 	return snapshot
 }
 
-func (s *RequestStatistics) snapshotWithEvictions() (StatisticsSnapshot, uint64) {
+func (s *RequestStatistics) snapshotWithEvictions(deepClone bool) (StatisticsSnapshot, uint64) {
 	result := StatisticsSnapshot{}
 	if s == nil {
 		return result, 0
@@ -809,10 +809,19 @@ func (s *RequestStatistics) snapshotWithEvictions() (StatisticsSnapshot, uint64)
 			Models:        make(map[string]ModelSnapshot, len(stats.Models)),
 		}
 		for modelName, modelStatsValue := range stats.Models {
-			requestDetails := make([]RequestDetail, len(modelStatsValue.Details))
-			for i := range modelStatsValue.Details {
-				requestDetails[i] = cloneRequestDetail(modelStatsValue.Details[i])
-				requestDetails[i].querySequence = 0
+			var requestDetails []RequestDetail
+			if deepClone {
+				requestDetails = make([]RequestDetail, len(modelStatsValue.Details))
+				for i := range modelStatsValue.Details {
+					requestDetails[i] = cloneRequestDetail(modelStatsValue.Details[i])
+					requestDetails[i].querySequence = 0
+				}
+			} else {
+				requestDetails = make([]RequestDetail, len(modelStatsValue.Details))
+				copy(requestDetails, modelStatsValue.Details)
+				for i := range requestDetails {
+					requestDetails[i].querySequence = 0
+				}
 			}
 			apiSnapshot.Models[modelName] = ModelSnapshot{
 				TotalRequests: modelStatsValue.TotalRequests,
@@ -881,7 +890,28 @@ func (s *RequestStatistics) MergeSnapshot(snapshot StatisticsSnapshot) (MergeRes
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	seen := make(map[string]struct{})
+	existingCount := 0
+	for _, stats := range s.apis {
+		if stats == nil {
+			continue
+		}
+		for _, modelStatsValue := range stats.Models {
+			if modelStatsValue != nil {
+				existingCount += len(modelStatsValue.Details)
+			}
+		}
+	}
+	incomingCount := 0
+	for apiName, apiSnapshot := range snapshot.APIs {
+		if strings.TrimSpace(apiName) == "" {
+			continue
+		}
+		for _, modelSnapshot := range apiSnapshot.Models {
+			incomingCount += len(modelSnapshot.Details)
+		}
+	}
+
+	seen := make(map[usageDedupKey]struct{}, existingCount+incomingCount)
 	for apiName, stats := range s.apis {
 		if stats == nil {
 			continue
@@ -890,13 +920,13 @@ func (s *RequestStatistics) MergeSnapshot(snapshot StatisticsSnapshot) (MergeRes
 			if modelStatsValue == nil {
 				continue
 			}
-			for _, detail := range modelStatsValue.Details {
-				seen[dedupKey(apiName, modelName, detail)] = struct{}{}
+			for i := range modelStatsValue.Details {
+				seen[makeUsageDedupKey(apiName, modelName, modelStatsValue.Details[i])] = struct{}{}
 			}
 		}
 	}
 
-	candidates := make([]mergeCandidate, 0)
+	candidates := make([]mergeCandidate, 0, incomingCount)
 	for apiName, apiSnapshot := range snapshot.APIs {
 		apiName = strings.TrimSpace(apiName)
 		if apiName == "" {
@@ -907,7 +937,8 @@ func (s *RequestStatistics) MergeSnapshot(snapshot StatisticsSnapshot) (MergeRes
 			if modelName == "" {
 				modelName = "unknown"
 			}
-			for _, detail := range modelSnapshot.Details {
+			for i := range modelSnapshot.Details {
+				detail := modelSnapshot.Details[i]
 				detail.Tokens = normaliseTokenStats(detail.Tokens)
 				detail = normaliseServiceTierAliases(detail)
 				detail = normaliseRequestSizeFields(detail)
@@ -918,7 +949,7 @@ func (s *RequestStatistics) MergeSnapshot(snapshot StatisticsSnapshot) (MergeRes
 				if !validTokenBreakdownDetail(detail) {
 					return MergeResult{}, ErrInvalidCanonicalTokenStats
 				}
-				key := dedupKey(apiName, modelName, detail)
+				key := makeUsageDedupKey(apiName, modelName, detail)
 				if _, exists := seen[key]; exists {
 					result.Skipped++
 					continue
@@ -928,6 +959,7 @@ func (s *RequestStatistics) MergeSnapshot(snapshot StatisticsSnapshot) (MergeRes
 			}
 		}
 	}
+	seen = nil
 
 	if err := s.retention.prepareImport(candidates); err != nil {
 		return MergeResult{}, err
@@ -961,7 +993,9 @@ func (s *RequestStatistics) validateMergeCandidates(candidates []mergeCandidate)
 	tokensByDay := make(map[string]int64)
 	tokensByHour := make(map[int]int64)
 
-	for _, candidate := range candidates {
+	var cachedDay dayStringCache
+	for i := range candidates {
+		candidate := &candidates[i]
 		var ok bool
 		global, ok = addMergeAggregateDelta(global, candidate.detail.Tokens.TotalTokens)
 		if !ok {
@@ -991,7 +1025,7 @@ func (s *RequestStatistics) validateMergeCandidates(candidates []mergeCandidate)
 		}
 		modelDeltas[modelKey] = modelDelta
 
-		dayKey := candidate.detail.Timestamp.Format("2006-01-02")
+		dayKey := cachedDay.format(candidate.detail.Timestamp)
 		hourKey := candidate.detail.Timestamp.Hour()
 		requestsByDay[dayKey], ok = sumNonNegativeTokenCounts(requestsByDay[dayKey], 1)
 		if !ok {
@@ -1163,6 +1197,67 @@ func (s *RequestStatistics) recordImported(apiName, modelName string, stats *api
 	s.requestsByHour[hourKey]++
 	s.tokensByDay[dayKey] = addNonNegativeTokenCounts(s.tokensByDay[dayKey], totalTokens)
 	s.tokensByHour[hourKey] = addNonNegativeTokenCounts(s.tokensByHour[hourKey], totalTokens)
+}
+
+// usageDedupKey is a zero-allocation comparable value key equivalent to dedupKey.
+type usageDedupKey struct {
+	apiName             string
+	modelName           string
+	unixSec             int64
+	unixNsec            int32
+	source              string
+	authIndex           string
+	failed              bool
+	failureReason       string
+	failureStatus       int
+	inputTokens         int64
+	outputTokens        int64
+	reasoningTokens     int64
+	cachedTokens        int64
+	cacheReadTokens     int64
+	cacheCreationTokens int64
+	totalTokens         int64
+}
+
+func makeUsageDedupKey(apiName, modelName string, detail RequestDetail) usageDedupKey {
+	tokens := detail.Tokens
+	return usageDedupKey{
+		apiName:             apiName,
+		modelName:           modelName,
+		unixSec:             detail.Timestamp.Unix(),
+		unixNsec:            int32(detail.Timestamp.Nanosecond()),
+		source:              detail.Source,
+		authIndex:           detail.AuthIndex,
+		failed:              detail.Failed,
+		failureReason:       detail.FailureReason,
+		failureStatus:       detail.FailureStatus,
+		inputTokens:         tokens.InputTokens,
+		outputTokens:        tokens.OutputTokens,
+		reasoningTokens:     tokens.ReasoningTokens,
+		cachedTokens:        tokens.CachedTokens,
+		cacheReadTokens:     tokens.CacheReadTokens,
+		cacheCreationTokens: tokens.CacheCreationTokens,
+		totalTokens:         tokens.TotalTokens,
+	}
+}
+
+type dayStringCache struct {
+	valid bool
+	year  int
+	month time.Month
+	day   int
+	str   string
+}
+
+func (c *dayStringCache) format(t time.Time) string {
+	y, m, d := t.Date()
+	if c.valid && c.year == y && c.month == m && c.day == d {
+		return c.str
+	}
+	c.year, c.month, c.day = y, m, d
+	c.str = t.Format("2006-01-02")
+	c.valid = true
+	return c.str
 }
 
 func dedupKey(apiName, modelName string, detail RequestDetail) string {
