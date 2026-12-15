@@ -890,16 +890,8 @@ func validateAntigravityCompactionTools(doc *ojson.Doc) error {
 }
 
 func validateAntigravityCompactionSummaryOutput(payload []byte) error {
-	for _, path := range []string{"output", "response.output"} {
-		if output := ojson.GetBytesNoCopy(payload, path); output.IsArray() {
-			for _, item := range output.Array() {
-				switch item.Get("type").Str {
-				case "message", "reasoning":
-				default:
-					return statusErr{code: http.StatusBadGateway, msg: "antigravity compaction returned a non-summary output item", requestStop: true}
-				}
-			}
-		}
+	if err := helps.ValidateSummaryOutput(payload); err != nil {
+		return statusErr{code: http.StatusBadGateway, msg: err.Error(), requestStop: true}
 	}
 	return nil
 }

@@ -1203,22 +1203,11 @@ func (e *KimiExecutor) executeKimiResponsesCompactionStream(ctx context.Context,
 	if errSummary != nil {
 		return nil, errSummary
 	}
-	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, summaryResp.Payload)
+	stream, errChunks := helps.LocalCompactionStream(ctx, baseModel, summaryResp)
 	if errChunks != nil {
 		return nil, statusErr{code: http.StatusBadGateway, msg: errChunks.Error()}
 	}
-	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
-	for _, chunk := range chunks {
-		out <- cliproxyexecutor.StreamChunk{Payload: chunk}
-	}
-	close(out)
-
-	headers := summaryResp.Headers.Clone()
-	if headers == nil {
-		headers = make(http.Header)
-	}
-	headers.Set("Content-Type", "text/event-stream")
-	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}, nil
+	return stream, nil
 }
 
 // CountTokens estimates token count for Kimi requests.

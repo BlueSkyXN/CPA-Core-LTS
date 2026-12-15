@@ -1396,26 +1396,11 @@ func (e *AntigravityExecutor) executeCompactionStream(ctx context.Context, auth 
 	if errCompact != nil {
 		return nil, errCompact
 	}
-	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, compactionResp.Payload)
+	stream, errChunks := helps.LocalCompactionStream(ctx, baseModel, compactionResp)
 	if errChunks != nil {
 		errCompaction := statusErr{code: http.StatusBadGateway, msg: errChunks.Error()}
 		helps.RecordAPIResponseError(ctx, e.cfg, errCompaction)
 		return nil, errCompaction
 	}
-	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
-	for _, chunk := range chunks {
-		out <- cliproxyexecutor.StreamChunk{Payload: chunk}
-	}
-	close(out)
-
-	headers := compactionResp.Headers.Clone()
-	if headers == nil {
-		headers = make(http.Header)
-	}
-	headers.Set("Content-Type", "text/event-stream")
-
-	return &cliproxyexecutor.StreamResult{
-		Headers: headers,
-		Chunks:  out,
-	}, nil
+	return stream, nil
 }

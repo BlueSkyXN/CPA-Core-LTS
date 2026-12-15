@@ -427,3 +427,20 @@ func TestDevinExecutor_ResponsesCompactionTriggerAndReplay_Issue7291(t *testing.
 		t.Fatalf("expected OriginalRequest tool history in Devin summary request")
 	}
 }
+
+func TestDevinExecutorExplicitCompaction(t *testing.T) {
+	ex := NewDevinExecutor(&config.Config{})
+	a := &cliproxyauth.Auth{ID: t.Name(), Provider: "devin", Attributes: map[string]string{"api_key": "fixture"}}
+	req, o := compactTestRequest("devin/swe-2", "compact")
+	var sent [][]byte
+	ctx := devinCompactionContext(devinCompactionTextFrames("checkpoint"), &sent)
+	checkCompactionCapsule(t, compactTestRun(t, ctx, ex, a, req, o, 200), false)
+	o.Stream = true
+	compactTestRun(t, ctx, ex, a, req, o, 400)
+	if len(sent) != 1 || !bytes.Contains(sent[0], []byte("fixture result")) {
+		t.Fatalf("wrong Devin summary request count or history: calls=%d", len(sent))
+	}
+	ctx = devinCompactionContext(devinCompactionTextFrames("   "), &sent)
+	o.Stream = false
+	compactTestRun(t, ctx, ex, a, req, o, 502)
+}

@@ -228,7 +228,10 @@ func (e *DevinExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*
 }
 
 // CountTokens provides token counting for Devin requests.
-func (e *DevinExecutor) CountTokens(_ context.Context, _ *cliproxyauth.Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+func (e *DevinExecutor) CountTokens(ctx context.Context, _ *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if err := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); err != nil {
+		return cliproxyexecutor.Response{}, compactionExpandError(err)
+	}
 	// Devin has no standalone token count endpoint; estimate via length heuristic.
 	promptTokens := int64(len(req.Payload) / 4)
 	out := []byte(fmt.Sprintf(`{"total_tokens":%d,"input_tokens":%d}`, promptTokens, promptTokens))
@@ -241,13 +244,7 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	if errExpand := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "devin"); errExpand != nil {
 		return resp, compactionExpandError(errExpand)
 	}
-	if opts.Alt == "responses/compact" && opts.CompactionHooks != nil {
-		baseModel := thinking.ParseSuffix(req.Model).ModelName
-		decision := helps.ResolveCompactionPromptSpec(e.cfg).EvaluatePluginCompaction(ctx, "devin", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
-		if decision.Handled || helps.HasResponsesCompactionTriggerRequest(req, opts) {
-			return e.executeDevinResponsesCompactionWithDecision(ctx, auth, req, opts, decision)
-		}
-	} else if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+	if requestsCompaction(req, opts) {
 		return e.executeDevinResponsesCompaction(ctx, auth, req, opts)
 	}
 	targetModel := thinking.ParseSuffix(req.Model).ModelName
@@ -362,6 +359,12 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		}
 		return cliproxyexecutor.Response{}, patchErr
 	}
+	if isSummaryTurn(ctx) {
+		if errSummary := validateResponsesSummary(out); errSummary != nil {
+			reporter.PublishFailureWithDetail(ctx, helps.ParseInteractionsUsage(interactionsJSON), errSummary)
+			return resp, errSummary
+		}
+	}
 	reporter.Publish(ctx, helps.ParseInteractionsUsage(interactionsJSON))
 	if targetFormat == sdktranslator.FormatOpenAIResponse {
 		out = helps.EnsureResponsesUsageDetails(out)
@@ -371,6 +374,9 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 
 // ExecuteStream performs streaming execution against the Devin backend.
 func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
+	if opts.Alt == "responses/compact" {
+		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming not supported for /responses/compact"}
+	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if errExpand := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "devin"); errExpand != nil {
 		return nil, compactionExpandError(errExpand)

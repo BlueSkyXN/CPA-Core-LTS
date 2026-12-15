@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -17,6 +18,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
+
+type copilotSummaryKey struct{}
 
 type pluginCompactionStatusError struct {
 	code int
@@ -75,12 +78,23 @@ func validatePluginLocalCompactionSource(ctx context.Context, payload []byte) er
 	return nil
 }
 
+func (a *executorAdapter) compactionPromptSpec() helps.CompactionPromptSpec {
+	if !a.hasCopilotEngine() {
+		return helps.LegacyCompactionPromptSpec()
+	}
+	return helps.ResolveCompactionPromptSpec(a.host.currentRuntimeConfig())
+}
+
 func (a *executorAdapter) expandResponsesCompactionCapsules(ctx context.Context, req *coreexecutor.Request, opts *coreexecutor.Options, inputFormat sdktranslator.Format) error {
 	var errExpand error
+	if a.hasCopilotEngine() && copilot.ModelTier(copilot.ModelPrefix+strings.TrimPrefix(thinking.ParseSuffix(req.Model).ModelName, copilot.ModelPrefix)) != "" {
+		// Virtual models may switch protocol between turns.
+		inputFormat = sdktranslator.FormatOpenAI
+	}
 	if inputFormat == sdktranslator.FormatOpenAIResponse {
-		errExpand = helps.ResolveCompactionPromptSpec(a.host.currentRuntimeConfig()).ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, req, opts, a.Identifier())
+		errExpand = a.compactionPromptSpec().ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, req, opts, a.Identifier())
 	} else {
-		errExpand = helps.ResolveCompactionPromptSpec(a.host.currentRuntimeConfig()).ExpandResponsesCompactionCapsulesWithContext(ctx, req, opts, a.Identifier())
+		errExpand = a.compactionPromptSpec().ExpandResponsesCompactionCapsulesWithContext(ctx, req, opts, a.Identifier())
 	}
 	return pluginCompactionExpandError(errExpand)
 }
@@ -99,7 +113,7 @@ func (a *executorAdapter) usesHostResponsesCompaction(req coreexecutor.Request, 
 	if errOutput != nil {
 		return false, errOutput
 	}
-	if inputFormat == sdktranslator.FormatOpenAIResponse && outputFormat == sdktranslator.FormatOpenAIResponse {
+	if !a.hasCopilotEngine() && inputFormat == sdktranslator.FormatOpenAIResponse && outputFormat == sdktranslator.FormatOpenAIResponse {
 		return false, nil
 	}
 	if requestedFormat != "" && requestedFormat != sdktranslator.FormatOpenAIResponse {
@@ -136,13 +150,24 @@ func (a *executorAdapter) executeHostResponsesCompaction(ctx context.Context, au
 	if opts.SourceFormat == "" {
 		opts.SourceFormat = executorInputFormat(req, opts)
 	}
-	if errExpand := a.expandResponsesCompactionCapsules(ctx, &req, &opts, sdktranslator.FormatOpenAI); errExpand != nil {
+	wire := sdktranslator.FormatOpenAI
+	if a.hasCopilotEngine() {
+		if plan, ok := copilotPluginRoutePlan(opts); ok {
+			wire = plan.route.Format
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		ctx = context.WithValue(ctx, copilotSummaryKey{}, true)
+	}
+	if errExpand := a.expandResponsesCompactionCapsules(ctx, &req, &opts, wire); errExpand != nil {
 		return coreexecutor.Response{}, nil, errExpand
 	}
 
 	baseModel := a.resolveCompactionBaseModel(ctx, req.Model)
 	sourcePayload := helps.ResponsesCompactionSourcePayload(req, opts)
-	decision := helps.ResolveCompactionPromptSpec(a.host.currentRuntimeConfig()).EvaluatePluginCompaction(ctx, a.Identifier(), req, opts, baseModel, sourcePayload)
+	spec := a.compactionPromptSpec()
+	decision := spec.EvaluatePluginCompaction(ctx, a.Identifier(), req, opts, baseModel, sourcePayload)
 	if errReject := helps.PluginCompactionRejectionError(decision); errReject != nil {
 		return coreexecutor.Response{}, nil, errReject
 	}
@@ -156,7 +181,13 @@ func (a *executorAdapter) executeHostResponsesCompaction(ctx context.Context, au
 		}
 	}
 
-	summaryPayload, errPrep := helps.ResolveCompactionPromptSpec(a.host.currentRuntimeConfig()).PreparePluginOrDefaultCompactionSummaryPayload(sourcePayload, baseModel, decision, false)
+	var summaryPayload []byte
+	var errPrep error
+	if a.hasCopilotEngine() {
+		summaryPayload, errPrep = spec.PrepareRoutedSummary(sourcePayload, baseModel, decision)
+	} else {
+		summaryPayload, errPrep = spec.PreparePluginOrDefaultCompactionSummaryPayload(sourcePayload, baseModel, decision, false)
+	}
 	if errPrep != nil {
 		return coreexecutor.Response{}, nil, &pluginCompactionStatusError{
 			code: http.StatusBadRequest,
@@ -199,28 +230,12 @@ func (a *executorAdapter) executeHostResponsesCompactionStream(ctx context.Conte
 		return nil, attribution, errSummary
 	}
 
-	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, summaryResp.Payload)
+	stream, errChunks := helps.LocalCompactionStream(ctx, baseModel, summaryResp)
 	if errChunks != nil {
 		return nil, attribution, &pluginCompactionStatusError{
 			code: http.StatusBadGateway,
 			msg:  errChunks.Error(),
 		}
 	}
-
-	out := make(chan coreexecutor.StreamChunk, len(chunks))
-	for _, chunk := range chunks {
-		out <- coreexecutor.StreamChunk{Payload: chunk}
-	}
-	close(out)
-
-	headers := cloneHeader(summaryResp.Headers)
-	if headers == nil {
-		headers = make(http.Header)
-	}
-	headers.Set("Content-Type", "text/event-stream")
-
-	return &coreexecutor.StreamResult{
-		Headers: headers,
-		Chunks:  out,
-	}, attribution, nil
+	return stream, attribution, nil
 }

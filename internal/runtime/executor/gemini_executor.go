@@ -130,10 +130,13 @@ func (e *GeminiExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Aut
 //   - cliproxyexecutor.Response: The response from the API
 //   - error: An error if the request fails
 func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
-	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if opts.Alt == "responses/compact" {
-		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	if err := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); err != nil {
+		return cliproxyexecutor.Response{}, compactionExpandError(err)
 	}
+	if requestsCompaction(req, opts) {
+		return executeStandardCompaction(ctx, e.cfg, e, auth, req, opts)
+	}
+	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if shouldExecuteNativeInteractions(auth, opts) {
 		return e.executeInteractions(ctx, auth, req, opts)
 	}
@@ -203,8 +206,14 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 
 	_ = doc.Delete("session_id")
 
+	if isSummaryTurn(ctx) {
+		disableGeminiSummaryTools(doc, false)
+	}
 	policyPayload := doc.Bytes()
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers, auth.AuthKind())
+	if isSummaryTurn(ctx) && !geminiSummaryToolsSafe(doc, false) {
+		return cliproxyexecutor.Response{}, unsafeSummaryTools()
+	}
 	body = doc.Bytes()
 	body = helps.ProtectConfiguredEffort(e.cfg, policyPayload, body, to.String(), e.Identifier(), req, opts)
 	reporter.SetTranslatedReasoningEffort(body, to.String())
@@ -267,6 +276,12 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
 	}
+	if isSummaryTurn(ctx) {
+		if errSummary := validateGeminiSummary(data, false); errSummary != nil {
+			reporter.PublishFailureWithDetail(ctx, helps.ParseGeminiUsage(data), errSummary)
+			return cliproxyexecutor.Response{}, errSummary
+		}
+	}
 	if action != "countTokens" {
 		if _, zeroErrMsg, zeroOutput := helps.CheckGeminiZeroOutputNonStream(responseFormat, data, false); zeroOutput {
 			gemDetail := helps.ParseGeminiUsage(data)
@@ -307,10 +322,13 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 
 // ExecuteStream performs a streaming request to the Gemini API.
 func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
-	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if opts.Alt == "responses/compact" {
-		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	if err := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); err != nil {
+		return nil, compactionExpandError(err)
 	}
+	if requestsCompaction(req, opts) {
+		return streamStandardCompaction(ctx, e.cfg, e, auth, req, opts)
+	}
+	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if shouldExecuteNativeInteractions(auth, opts) {
 		return e.executeInteractionsStream(ctx, auth, req, opts)
 	}
@@ -884,8 +902,14 @@ func (e *GeminiExecutor) executeInteractions(ctx context.Context, auth *cliproxy
 
 	baseURL := resolveGeminiBaseURL(auth)
 	url := fmt.Sprintf("%s/%s/interactions", baseURL, glAPIVersion)
+	if isSummaryTurn(ctx) {
+		disableGeminiSummaryTools(doc, true)
+	}
 	policyPayload := doc.Bytes()
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, targetName, "interactions", fromProtocol, "", doc, originalTranslated, requestedModel, requestPath, opts.Headers, auth.AuthKind())
+	if isSummaryTurn(ctx) && !geminiSummaryToolsSafe(doc, true) {
+		return cliproxyexecutor.Response{}, unsafeSummaryTools()
+	}
 	body = doc.Bytes()
 	body = helps.ProtectConfiguredEffort(e.cfg, policyPayload, body, "interactions", e.Identifier(), req, opts)
 	reporter.SetTranslatedRequestMetadata(body, "interactions")
@@ -937,9 +961,17 @@ func (e *GeminiExecutor) executeInteractions(ctx context.Context, auth *cliproxy
 		err = newGeminiStatusErr(httpResp.StatusCode, httpResp.Header, data)
 		return resp, err
 	}
-	continuation.Observe(data)
 	reporter.ObserveResponseModel(data)
 	targetFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
+	if isSummaryTurn(ctx) {
+		if errSummary := validateGeminiSummary(data, true); errSummary != nil {
+			reporter.PublishFailureWithDetail(ctx, helps.ParseInteractionsUsage(data), errSummary)
+			return cliproxyexecutor.Response{}, errSummary
+		}
+		data = normalizeInteractionsSummary(data)
+	} else {
+		continuation.Observe(data)
+	}
 	var param any
 	out := sdktranslator.TranslateNonStream(ctx, sdktranslator.FormatInteractions, targetFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, data, &param)
 	if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
@@ -1149,6 +1181,9 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 
 // CountTokens counts tokens for the given request using the Gemini API.
 func (e *GeminiExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if err := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); err != nil {
+		return cliproxyexecutor.Response{}, compactionExpandError(err)
+	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
 	apiKey := geminiAPIKey(auth)

@@ -54,6 +54,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	if err := h.AuthManager.CheckResourceModelAccess(ctx, modelName); err != nil {
 		return nil, nil, executionErrorMessage(err)
 	}
+	if entryProtocol == sdktranslator.FormatOpenAIResponse.String() || entryProtocol == sdktranslator.FormatCodex.String() {
+		ctx = helps.WithCompactionLogPolicy(ctx, alt, rawJSON, originalRequestFromContext(ctx))
+	}
 	originalRequestedModel := modelName
 	// Speech-only models are reachable solely through the speech entry protocol.
 	execOptions.AllowSpeechModel = isModelExecutionSpeechProtocol(entryProtocol)
@@ -166,6 +169,9 @@ func (h *BaseAPIHandler) ExecuteCountWithAuthManager(ctx context.Context, handle
 func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handlerType, modelName string, rawJSON []byte, alt string, execOptions modelExecutionOptions) ([]byte, http.Header, *interfaces.ErrorMessage) {
 	if err := h.AuthManager.CheckResourceModelAccess(ctx, modelName); err != nil {
 		return nil, nil, executionErrorMessage(err)
+	}
+	if handlerType == sdktranslator.FormatOpenAIResponse.String() || handlerType == sdktranslator.FormatCodex.String() {
+		ctx = helps.WithCompactionLogPolicy(ctx, alt, rawJSON, originalRequestFromContext(ctx))
 	}
 	originalRequestedModel := modelName
 	var routeDecision modelRouteDecision

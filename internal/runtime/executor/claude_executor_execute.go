@@ -456,6 +456,12 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		}
 		data = bytes.Join(lines, []byte("\n"))
 	} else {
+		if claudeCompactionSummaryFromContext(ctx) {
+			if errSummary := validateClaudeCompactionCompletion(data); errSummary != nil {
+				reporter.PublishFailureWithDetail(ctx, helps.ParseClaudeUsage(data), errSummary)
+				return resp, errSummary
+			}
+		}
 		messageID := claudeMessageIDFromResponse(data)
 		threadMessageID = messageID
 		commitClaudeContinuity(diagnosticsState, messageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"))

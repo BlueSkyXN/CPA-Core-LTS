@@ -203,6 +203,19 @@ func (e FusionPlanError) Error() string       { return "copilot: /model/fusion "
 func (e FusionPlanError) StatusCode() int     { return http.StatusBadGateway }
 func (e FusionPlanError) IsRequestStop() bool { return true }
 
+// CompactionRoute selects one eligible generation route without starting or
+// advancing an Auto/Fusion plan. Reuse the credential's existing solo policy.
+func (c *Catalog) CompactionRoute(tier string) (Route, error) {
+	if !c.HasTier(tier) {
+		return Route{}, HTTPError{http.StatusNotFound}
+	}
+	selection, err := c.fusionFallback(tier)
+	return selection.Route, err
+}
+
+// HostSummaryMetadataKey is set only by the host for a prepared, non-streaming summary.
+const HostSummaryMetadataKey = "copilot.host_compaction_summary"
+
 // CLI 1.0.117 tries the mode's policy preferences, then its legacy preferences,
 // then the executable catalog in CLI picker order. A fallback has no plan token.
 func (c *Catalog) fusionFallback(mode string) (AutoSelection, error) {

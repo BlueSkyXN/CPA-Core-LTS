@@ -225,7 +225,7 @@ func TestExecutorAdapterResponsesCompactForChatCompletionsPlugin(t *testing.T) {
 	if !strings.Contains(string(seenReq.Payload), "Earlier compacted context") {
 		t.Fatalf("summary call payload missing expanded prior capsule: %s", string(seenReq.Payload))
 	}
-	if ojson.GetBytes(seenReq.Payload, "messages.2.content.0.text").String() != helps.DefaultCompactionSummaryPrompt {
+	if ojson.GetBytes(seenReq.Payload, "messages.2.content.0.text").String() != helps.LegacyCompactionPromptSpec().Prompt {
 		t.Fatalf("summary call payload missing default compaction summary prompt: %s", string(seenReq.Payload))
 	}
 	if gotObj := ojson.GetBytesNoCopy(resp.Payload, "object").String(); gotObj != "response.compaction" {

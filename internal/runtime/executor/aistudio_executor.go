@@ -124,8 +124,11 @@ func (e *AIStudioExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.A
 
 // Execute performs a non-streaming request to the AI Studio API.
 func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
-	if opts.Alt == "responses/compact" {
-		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	if err := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); err != nil {
+		return cliproxyexecutor.Response{}, compactionExpandError(err)
+	}
+	if requestsCompaction(req, opts) {
+		return executeStandardCompaction(ctx, e.cfg, e, auth, req, opts)
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
@@ -221,6 +224,12 @@ func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 	}
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	reporter.ObserveResponseModel(wsResp.Body)
+	if isSummaryTurn(ctx) {
+		if errSummary := validateGeminiSummary(wsResp.Body, false); errSummary != nil {
+			reporter.PublishFailureWithDetail(ctx, helps.ParseGeminiUsage(wsResp.Body), errSummary)
+			return cliproxyexecutor.Response{}, errSummary
+		}
+	}
 	if body.action != "countTokens" {
 		if _, zeroErrMsg, zeroOutput := helps.CheckGeminiZeroOutputNonStream(responseFormat, wsResp.Body, false); zeroOutput {
 			gemDetail := helps.ParseGeminiUsage(wsResp.Body)
@@ -254,8 +263,11 @@ func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 
 // ExecuteStream performs a streaming request to the AI Studio API.
 func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
-	if opts.Alt == "responses/compact" {
-		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	if err := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); err != nil {
+		return nil, compactionExpandError(err)
+	}
+	if requestsCompaction(req, opts) {
+		return streamStandardCompaction(ctx, e.cfg, e, auth, req, opts)
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
@@ -756,6 +768,9 @@ func (e *AIStudioExecutor) consumeStream(
 
 // CountTokens counts tokens for the given request using the AI Studio API.
 func (e *AIStudioExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if err := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); err != nil {
+		return cliproxyexecutor.Response{}, compactionExpandError(err)
+	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	countReq := req
 	countMetadata := make(map[string]any, len(req.Metadata)+1)
@@ -896,8 +911,14 @@ func (e *AIStudioExecutor) translateRequest(ctx context.Context, req cliproxyexe
 		_ = doc.Delete("tools")
 		_ = doc.Delete("safetySettings")
 	}
+	if isSummaryTurn(ctx) {
+		disableGeminiSummaryTools(doc, false)
+	}
 	policyPayload := doc.Bytes()
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers, selectedAuthKind...)
+	if isSummaryTurn(ctx) && !geminiSummaryToolsSafe(doc, false) {
+		return nil, translatedPayload{}, unsafeSummaryTools()
+	}
 	payload = doc.Bytes()
 	payload = helps.ProtectConfiguredEffort(e.cfg, policyPayload, payload, to.String(), e.Identifier(), req, opts)
 	return payload, translatedPayload{

@@ -197,9 +197,15 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 		sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLDoc(ctx, "openai compat executor", doc, true, resolveResponsesSignatureTargetModel(baseModel, req, opts), baseURL)
 	}
 	url := strings.TrimSuffix(baseURL, "/") + endpoint
+	if isSummaryTurn(ctx) {
+		_ = doc.Set("tool_choice", "none")
+	}
 	policyPayload := doc.Bytes()
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers, auth.AuthKind())
 	translated = doc.Bytes()
+	if isSummaryTurn(ctx) && !chatSummaryToolsSafe(doc, false) {
+		return resp, unsafeSummaryTools()
+	}
 	translated = helps.ProtectConfiguredEffort(e.cfg, policyPayload, translated, to.String(), e.Identifier(), req, opts)
 	reporter.SetTranslatedReasoningEffort(translated, to.String())
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(translated))
@@ -262,6 +268,12 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
+	}
+	if isSummaryTurn(ctx) {
+		if errSummary := validateChatSummary(body); errSummary != nil {
+			reporter.PublishFailureWithDetail(ctx, helps.ParseOpenAIUsage(body), errSummary)
+			return resp, errSummary
+		}
 	}
 	reporter.ObserveResponseModel(body)
 	// Ensure we at least record the request even if upstream doesn't return usage
@@ -1037,7 +1049,7 @@ func (e *OpenAICompatExecutor) executeOpenAICompatResponsesCompaction(ctx contex
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.CompactionHooks = nil
 
-	summaryResp, errSummary := e.executeWithCredentials(ctx, auth, summaryReq, summaryOpts, baseURL, apiKey, compat)
+	summaryResp, errSummary := e.executeWithCredentials(context.WithValue(ctx, summaryTurnKey{}, true), auth, summaryReq, summaryOpts, baseURL, apiKey, compat)
 	if errSummary != nil {
 		return resp, errSummary
 	}
@@ -1057,22 +1069,11 @@ func (e *OpenAICompatExecutor) executeOpenAICompatResponsesCompactionStream(ctx 
 	if errSummary != nil {
 		return nil, errSummary
 	}
-	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, summaryResp.Payload)
+	stream, errChunks := helps.LocalCompactionStream(ctx, baseModel, summaryResp)
 	if errChunks != nil {
 		return nil, statusErr{code: http.StatusBadGateway, msg: errChunks.Error()}
 	}
-	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
-	for _, chunk := range chunks {
-		out <- cliproxyexecutor.StreamChunk{Payload: chunk}
-	}
-	close(out)
-
-	headers := summaryResp.Headers.Clone()
-	if headers == nil {
-		headers = make(http.Header)
-	}
-	headers.Set("Content-Type", "text/event-stream")
-	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}, nil
+	return stream, nil
 }
 
 func (e *OpenAICompatExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {

@@ -167,6 +167,18 @@ func (spec CompactionPromptSpec) PreparePluginOrDefaultCompactionSummaryPayload(
 	return PrepareAntigravityCompactionSummaryPayloadWithPrompt(sourcePayload, baseModel, customPrompt), nil
 }
 
+// PrepareRoutedSummary preserves native checkpoints only when the route's
+// expansion step accepted them. Private reasoning never enters this transcript.
+func (spec CompactionPromptSpec) PrepareRoutedSummary(source []byte, model string, decision cliproxyexecutor.CompactionHookResponse) ([]byte, error) {
+	if decision.Handled && len(bytes.TrimSpace(decision.SummaryBody)) > 0 {
+		return SanitizePluginCompactionSummaryBody(decision.SummaryBody, model)
+	}
+	if decision.Handled && strings.TrimSpace(decision.SummaryPrompt) != "" {
+		spec.Prompt = decision.SummaryPrompt
+	}
+	return preparePublicSummary(source, model, spec.Prompt, true), nil
+}
+
 // SealResponsesCompactionSummary seals summary text via the configured plugin hook when handled, falling back to core AES-GCM sealing.
 func SealResponsesCompactionSummary(ctx context.Context, provider, modelName, baseModel string, opts cliproxyexecutor.Options, summary string) (capsule, responseID, itemID string, err error) {
 	resolvedBaseModel := resolveCompactionBaseModel(modelName, baseModel)
@@ -271,6 +283,22 @@ func BuildPluginCompactionResponse(ctx context.Context, reporter *UsageReporter,
 	}, nil
 }
 
+// LocalCompactionStream marks a successful checkpoint as a new websocket
+// transcript boundary. Replaying the previous request would duplicate history.
+func LocalCompactionStream(ctx context.Context, model string, resp cliproxyexecutor.Response) (*cliproxyexecutor.StreamResult, error) {
+	resp.Headers = resp.Headers.Clone()
+	if resp.Headers == nil {
+		resp.Headers = make(http.Header)
+	}
+	resp.Headers.Del("Content-Length")
+	resp.Headers.Set("Content-Type", "text/event-stream")
+	stream, err := BuildPluginCompactionStreamResult(model, resp)
+	if err == nil {
+		cliproxyexecutor.MarkLocalWebsocketTurn(ctx)
+	}
+	return stream, err
+}
+
 // BuildPluginCompactionStreamResult converts a sealed compaction Response into a StreamResult.
 func BuildPluginCompactionStreamResult(modelName string, resp cliproxyexecutor.Response) (*cliproxyexecutor.StreamResult, error) {
 	chunks, errChunks := BuildResponsesCompactionStreamChunksFromResponse(modelName, resp.Payload)
@@ -308,12 +336,9 @@ func ResolveCompactionIDs(decision cliproxyexecutor.CompactionHookResponse, seal
 
 // BuildResponsesCompactionResponseFromSummaryWithHooks seals summary text from an OpenAI Responses payload using plugin sealing hooks when present and preserving explicit IDs from decision.
 func BuildResponsesCompactionResponseFromSummaryWithHooks(ctx context.Context, provider, modelName, baseModel string, opts cliproxyexecutor.Options, decision cliproxyexecutor.CompactionHookResponse, summaryPayload []byte) ([]byte, error) {
-	if errStatus := ValidateResponsesCompactionSummaryStatus(summaryPayload); errStatus != nil {
-		return nil, errStatus
-	}
-	summaryText, errExtract := ExtractAntigravitySummaryText(summaryPayload)
+	summaryText, errExtract := validatedSummaryText(summaryPayload)
 	if errExtract != nil {
-		return nil, fmt.Errorf("extract summary: %w", errExtract)
+		return nil, errExtract
 	}
 	resolvedBaseModel := resolveCompactionBaseModel(modelName, baseModel)
 	capsule, sealedResponseID, sealedItemID, errSeal := SealResponsesCompactionSummary(ctx, provider, modelName, resolvedBaseModel, opts, summaryText)

@@ -18,6 +18,16 @@ import (
 )
 
 func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result cliproxyexecutor.Response, err error) {
+	if err := e.expandCompaction(ctx, auth, &req, &opts); err != nil {
+		return result, err
+	}
+	if e.pluginDirectory && opts.Alt == "responses/compact" && opts.Metadata[copilot.HostSummaryMetadataKey] == true {
+		// The host supplied the summary prompt and owns sealing and usage.
+		opts.Alt = ""
+		ctx = context.WithValue(ctx, summaryTurnKey{}, true)
+	} else if requestsCompaction(req, opts) {
+		return executeStandardCompaction(ctx, e.cfg, e, auth, req, opts)
+	}
 	prepared, err := e.prepare(ctx, auth, req, opts, false, false)
 	if err != nil {
 		return result, err
@@ -67,6 +77,16 @@ func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, 
 	if failure := copilotResponseError(body); failure != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, failure)
 		return cliproxyexecutor.Response{}, failure
+	}
+	if isSummaryTurn(ctx) {
+		if err := validateCopilotSummary(prepared.route.Format, body); err != nil {
+			detail := helps.ParseOpenAIUsage(body)
+			if prepared.route.Format == sdktranslator.FormatClaude {
+				detail = helps.ParseClaudeUsage(body)
+			}
+			reporter.PublishFailureWithDetail(ctx, detail, err)
+			return cliproxyexecutor.Response{}, err
+		}
 	}
 	upstreamComplete = true
 	if prepared.route.Format == sdktranslator.FormatOpenAIDecisions {
@@ -141,6 +161,12 @@ func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, 
 }
 
 func (e *CopilotExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
+	if err := e.expandCompaction(ctx, auth, &req, &opts); err != nil {
+		return nil, err
+	}
+	if requestsCompaction(req, opts) {
+		return streamStandardCompaction(ctx, e.cfg, e, auth, req, opts)
+	}
 	prepared, err := e.prepare(ctx, auth, req, opts, true, false)
 	if err != nil {
 		return nil, err

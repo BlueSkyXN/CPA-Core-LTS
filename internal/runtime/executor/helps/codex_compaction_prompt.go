@@ -1,8 +1,10 @@
 package helps
 
 import (
+	"strconv"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
@@ -25,6 +27,11 @@ Be concise, structured, and focused on helping the next LLM seamlessly continue 
 // CompactionPromptSpec keeps the per-executor configuration independent of other instances.
 type CompactionPromptSpec struct{ Prompt, Prefix string }
 
+// LegacyCompactionPromptSpec keeps third-party plugin defaults unchanged.
+func LegacyCompactionPromptSpec() CompactionPromptSpec {
+	return CompactionPromptSpec{legacyCompactionSummaryPrompt, legacyCompactionSummaryPrefix}
+}
+
 func ResolveCompactionPromptSpec(cfg *config.Config) CompactionPromptSpec {
 	spec := CompactionPromptSpec{DefaultCompactionSummaryPrompt, DefaultCompactionSummaryPrefix}
 	if cfg == nil {
@@ -32,7 +39,7 @@ func ResolveCompactionPromptSpec(cfg *config.Config) CompactionPromptSpec {
 	}
 	c := cfg.Client.Codex.Compaction
 	if c.PromptProfile == "legacy" {
-		spec = CompactionPromptSpec{legacyCompactionSummaryPrompt, legacyCompactionSummaryPrefix}
+		spec = LegacyCompactionPromptSpec()
 	}
 	if strings.TrimSpace(c.SummaryPrompt) != "" {
 		spec.Prompt = c.SummaryPrompt
@@ -41,4 +48,53 @@ func ResolveCompactionPromptSpec(cfg *config.Config) CompactionPromptSpec {
 		spec.Prefix = c.SummaryPrefix
 	}
 	return spec
+}
+
+// Some translators do not enforce allowed_tools before disabling calls.
+func restrictPublicSummaryTools(doc *ojson.Doc) {
+	choice := doc.Get("tool_choice")
+	var allowed map[string]bool
+	if choice.Get("type").Str == "allowed_tools" && choice.Get("mode").Str != "none" {
+		allowed = make(map[string]bool)
+		entries := choice.Get("tools")
+		if !entries.IsArray() {
+			entries = choice.Get("allowed_tools.tools")
+		}
+		for _, entry := range entries.Array() {
+			if name := entry.Get("name").Str; name != "" {
+				allowed[name] = true
+			}
+		}
+	}
+	filter := func(path string) {
+		tools := doc.Get(path)
+		if !tools.IsArray() {
+			return
+		}
+		var keep []string
+		for _, tool := range tools.Array() {
+			switch tool.Get("type").Str {
+			case "function", "custom":
+				if allowed != nil && !allowed[tool.Get("name").Str] {
+					continue
+				}
+			case "namespace":
+				// Translation resolves the namespace and its member identities.
+			default:
+				continue
+			}
+			keep = append(keep, tool.Raw)
+		}
+		if len(keep) == 0 {
+			_ = doc.Delete(path)
+		} else if len(keep) != len(tools.Array()) {
+			_ = doc.SetRaw(path, "["+strings.Join(keep, ",")+"]")
+		}
+	}
+	filter("tools")
+	for i, item := range doc.Get("input").Array() {
+		if item.Get("type").Str == "additional_tools" {
+			filter("input." + strconv.Itoa(i) + ".tools")
+		}
+	}
 }

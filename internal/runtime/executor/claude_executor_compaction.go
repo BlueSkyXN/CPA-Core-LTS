@@ -18,7 +18,7 @@ import (
 type claudeCompactionSummaryContextKey struct{}
 
 // expandClaudeResponsesCompaction rewrites sealed compaction items into context
-// before translation. Unrecognized capsules fail the request instead of being dropped.
+// before translation. Discard foreign items and reject corrupt CPA capsules.
 func (e *ClaudeExecutor) expandClaudeResponsesCompaction(ctx context.Context, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options) error {
 	return helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, req, opts, "claude")
 }
@@ -78,9 +78,6 @@ func (e *ClaudeExecutor) executeClaudeCompaction(ctx context.Context, auth *clip
 	if errSummary != nil {
 		return resp, errSummary
 	}
-	if err := validateClaudeCompactionCompletion(summaryResp.Payload); err != nil {
-		return resp, err
-	}
 	summaryText, errExtract := helps.ExtractAntigravitySummaryText(summaryResp.Payload)
 	if errExtract != nil || strings.TrimSpace(summaryText) == "" {
 		return resp, statusErr{code: http.StatusBadGateway, msg: "empty Claude compaction summary", requestStop: true}
@@ -107,34 +104,29 @@ func (e *ClaudeExecutor) executeClaudeCompactionStream(ctx context.Context, auth
 	if errSummary != nil {
 		return nil, errSummary
 	}
-	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, summaryResp.Payload)
+	stream, errChunks := helps.LocalCompactionStream(ctx, baseModel, summaryResp)
 	if errChunks != nil {
 		return nil, errChunks
 	}
-	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
-	for _, chunk := range chunks {
-		out <- cliproxyexecutor.StreamChunk{Payload: chunk}
-	}
-	close(out)
-
-	headers := summaryResp.Headers.Clone()
-	if headers == nil {
-		headers = make(http.Header)
-	}
-	headers.Set("Content-Type", "text/event-stream")
-	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}, nil
+	return stream, nil
 }
 
 func validateClaudeCompactionCompletion(body []byte) error {
-	if ojson.GetBytesNoCopy(body, "stop_reason").String() != "end_turn" {
+	if !ojson.ValidBytes(body) || ojson.GetBytesNoCopy(body, "stop_reason").String() != "end_turn" {
 		return statusErr{code: http.StatusBadGateway, msg: "Claude compaction did not finish normally", requestStop: true}
 	}
+	haveText := false
 	for _, block := range ojson.GetBytesNoCopy(body, "content").Array() {
 		switch block.Get("type").String() {
-		case "text", "thinking", "redacted_thinking":
+		case "text":
+			haveText = haveText || strings.TrimSpace(block.Get("text").Str) != ""
+		case "thinking", "redacted_thinking":
 		default:
 			return statusErr{code: http.StatusBadGateway, msg: "unexpected Claude compaction output", requestStop: true}
 		}
+	}
+	if !haveText {
+		return invalidSummary()
 	}
 	return nil
 }
@@ -191,6 +183,10 @@ func finalizeClaudeCompactionSummaryBodyDoc(doc *ojson.Doc) bool {
 		return doc.SetRawBytes("tool_choice", []byte(`{"type":"none"}`)) == nil
 	}
 	return flattenClaudeToolBlocksForCompactionDoc(doc)
+}
+
+func claudeSummaryToolsSafe(doc *ojson.Doc) bool {
+	return (!claudeDocHasToolDefinitions(doc) && !doc.Get("tool_choice").Exists()) || doc.Get("tool_choice.type").Str == "none"
 }
 
 func claudeBodyHasToolDefinitions(body []byte) bool {

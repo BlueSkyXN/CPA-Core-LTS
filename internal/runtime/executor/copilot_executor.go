@@ -113,6 +113,9 @@ func (e *CopilotExecutor) PlanRequestRoute(ctx context.Context, auth *cliproxyau
 	if auth == nil {
 		return opts, nil
 	}
+	if err := e.expandCompaction(ctx, auth, &req, &opts); err != nil {
+		return opts, err
+	}
 	plan, err := e.planRoute(ctx, auth, req, opts, countOnly, nil)
 	if err != nil {
 		return opts, err
@@ -133,12 +136,20 @@ func (e *CopilotExecutor) planRoute(ctx context.Context, auth *cliproxyauth.Auth
 	if err, ok := opts.Metadata[copilot.ContinuationErrorMetadataKey].(error); ok {
 		return copilotAttemptRoute{}, err
 	}
-	if opts.Alt == "responses/compact" {
-		return copilotAttemptRoute{}, statusErr{code: http.StatusBadRequest, msg: "copilot: unsupported Fusion request protocol"}
-	}
 	catalog := auth.ActiveCopilotCatalog(time.Now())
 	if !catalog.HasTier(tier) {
 		return copilotAttemptRoute{}, statusErr{code: http.StatusNotFound, msg: "copilot: Fusion tier is unavailable for this account"}
+	}
+	if requestsCompaction(req, opts) || isSummaryTurn(ctx) {
+		route, err := catalog.CompactionRoute(tier)
+		if err != nil {
+			return copilotAttemptRoute{}, err
+		}
+		resolved := copilotAttemptRoute{route: route, catalog: catalog, expiresAt: catalog.ExpiresAt()}
+		if prepare != nil {
+			err = prepare(resolved)
+		}
+		return resolved, err
 	}
 	credential := copilotAutoCredential(auth)
 	base, _ := auth.Metadata["base_url"].(string)
@@ -566,8 +577,14 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		_ = doc.Delete("top_p")
 		_ = doc.Delete("top_k")
 	}
+	if isSummaryTurn(ctx) {
+		prepareCopilotSummaryTools(doc, route)
+	}
 	if err := e.applyPhase(baseModel, to.String(), doc, originalTo, requestedModel, opts, sourceModelIDs, grok); err != nil {
 		return copilotPreparedRequest{}, err
+	}
+	if isSummaryTurn(ctx) && (!copilotSummaryToolsSafe(doc, route) || doc.Get("model").Str != baseModel) {
+		return copilotPreparedRequest{}, unsafeSummaryTools()
 	}
 	if grok != nil && grok.MissingRequiredTool(doc) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Grok tool_choice requires a tool that is unavailable on this route"}
@@ -680,6 +697,9 @@ func closeCopilotResponse(body io.Closer) {
 }
 
 func (e *CopilotExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if err := e.expandCompaction(ctx, auth, &req, &opts); err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
 	prepared, err := e.prepare(ctx, auth, req, opts, false, true)
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
