@@ -19,7 +19,7 @@ import (
 
 func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if errExpand := expandClaudeResponsesCompaction(ctx, &req, &opts); errExpand != nil {
+	if errExpand := e.expandClaudeResponsesCompaction(ctx, &req, &opts); errExpand != nil {
 		return resp, compactionExpandError(errExpand)
 	}
 	if claudeResponsesCompactionRequested(req, opts) {

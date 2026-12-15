@@ -216,7 +216,7 @@ func (a *antigravityCitationMetadataAccumulator) merge(cv ojson.Result) {
 // Execute performs a non-streaming request to the Antigravity API.
 func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	if helps.HasResponsesCompactionItem(req.Payload) || helps.HasResponsesCompactionItem(opts.OriginalRequest) {
-		if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
+		if errExpand := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
 			return resp, compactionExpandError(errExpand)
 		}
 	}
@@ -920,7 +920,7 @@ func validateAntigravityPublicCompactionSummary(payload []byte) error {
 func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	payload := helps.ResponsesCompactionSourcePayload(req, opts)
-	decision := helps.EvaluatePluginCompaction(ctx, e.Identifier(), req, opts, baseModel, payload)
+	decision := helps.ResolveCompactionPromptSpec(e.cfg).EvaluatePluginCompaction(ctx, e.Identifier(), req, opts, baseModel, payload)
 	if errReject := helps.PluginCompactionRejectionError(decision); errReject != nil {
 		return resp, errReject
 	}
@@ -929,7 +929,7 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 	}
 
 	replaySessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts)
-	summaryPayload, errPrep := helps.PreparePluginOrDefaultCompactionSummaryPayload(payload, baseModel, decision, true)
+	summaryPayload, errPrep := helps.ResolveCompactionPromptSpec(e.cfg).PreparePluginOrDefaultCompactionSummaryPayload(payload, baseModel, decision, true)
 	if errPrep != nil {
 		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
 	}

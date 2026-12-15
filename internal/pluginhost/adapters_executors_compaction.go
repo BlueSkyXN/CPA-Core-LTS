@@ -78,9 +78,9 @@ func validatePluginLocalCompactionSource(ctx context.Context, payload []byte) er
 func (a *executorAdapter) expandResponsesCompactionCapsules(ctx context.Context, req *coreexecutor.Request, opts *coreexecutor.Options, inputFormat sdktranslator.Format) error {
 	var errExpand error
 	if inputFormat == sdktranslator.FormatOpenAIResponse {
-		errExpand = helps.ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, req, opts, a.Identifier())
+		errExpand = helps.ResolveCompactionPromptSpec(a.host.currentRuntimeConfig()).ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, req, opts, a.Identifier())
 	} else {
-		errExpand = helps.ExpandResponsesCompactionCapsulesWithContext(ctx, req, opts, a.Identifier())
+		errExpand = helps.ResolveCompactionPromptSpec(a.host.currentRuntimeConfig()).ExpandResponsesCompactionCapsulesWithContext(ctx, req, opts, a.Identifier())
 	}
 	return pluginCompactionExpandError(errExpand)
 }
@@ -142,7 +142,7 @@ func (a *executorAdapter) executeHostResponsesCompaction(ctx context.Context, au
 
 	baseModel := a.resolveCompactionBaseModel(ctx, req.Model)
 	sourcePayload := helps.ResponsesCompactionSourcePayload(req, opts)
-	decision := helps.EvaluatePluginCompaction(ctx, a.Identifier(), req, opts, baseModel, sourcePayload)
+	decision := helps.ResolveCompactionPromptSpec(a.host.currentRuntimeConfig()).EvaluatePluginCompaction(ctx, a.Identifier(), req, opts, baseModel, sourcePayload)
 	if errReject := helps.PluginCompactionRejectionError(decision); errReject != nil {
 		return coreexecutor.Response{}, nil, errReject
 	}
@@ -156,7 +156,7 @@ func (a *executorAdapter) executeHostResponsesCompaction(ctx context.Context, au
 		}
 	}
 
-	summaryPayload, errPrep := helps.PreparePluginOrDefaultCompactionSummaryPayload(sourcePayload, baseModel, decision, false)
+	summaryPayload, errPrep := helps.ResolveCompactionPromptSpec(a.host.currentRuntimeConfig()).PreparePluginOrDefaultCompactionSummaryPayload(sourcePayload, baseModel, decision, false)
 	if errPrep != nil {
 		return coreexecutor.Response{}, nil, &pluginCompactionStatusError{
 			code: http.StatusBadRequest,

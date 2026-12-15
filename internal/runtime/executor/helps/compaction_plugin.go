@@ -73,6 +73,10 @@ func resolveCompactionBaseModel(modelName, baseModel string) string {
 
 // EvaluatePluginCompaction invokes the configured plugin compaction hook if available.
 func EvaluatePluginCompaction(ctx context.Context, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel string, sourcePayload []byte) cliproxyexecutor.CompactionHookResponse {
+	return ResolveCompactionPromptSpec(nil).EvaluatePluginCompaction(ctx, provider, req, opts, baseModel, sourcePayload)
+}
+
+func (spec CompactionPromptSpec) EvaluatePluginCompaction(ctx context.Context, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel string, sourcePayload []byte) cliproxyexecutor.CompactionHookResponse {
 	if opts.CompactionHooks == nil || opts.CompactionHooks.Compact == nil {
 		return cliproxyexecutor.CompactionHookResponse{}
 	}
@@ -90,7 +94,7 @@ func EvaluatePluginCompaction(ctx context.Context, provider string, req cliproxy
 		Stream:               opts.Stream,
 		Headers:              opts.Headers,
 		Body:                 sourcePayload,
-		DefaultSummaryPrompt: DefaultCompactionSummaryPrompt,
+		DefaultSummaryPrompt: spec.Prompt,
 		Metadata:             opts.Metadata,
 	}
 	return opts.CompactionHooks.Compact(cliproxyexecutor.WithoutWebsocketTransport(ctx), hookReq)
@@ -146,11 +150,15 @@ func SanitizePluginCompactionSummaryBody(body []byte, modelName string) ([]byte,
 
 // PreparePluginOrDefaultCompactionSummaryPayload builds the summary request payload using a plugin override when present or the built-in helper otherwise.
 func PreparePluginOrDefaultCompactionSummaryPayload(sourcePayload []byte, baseModel string, decision cliproxyexecutor.CompactionHookResponse, publicMode bool) ([]byte, error) {
+	return ResolveCompactionPromptSpec(nil).PreparePluginOrDefaultCompactionSummaryPayload(sourcePayload, baseModel, decision, publicMode)
+}
+
+func (spec CompactionPromptSpec) PreparePluginOrDefaultCompactionSummaryPayload(sourcePayload []byte, baseModel string, decision cliproxyexecutor.CompactionHookResponse, publicMode bool) ([]byte, error) {
 	if decision.Handled && len(bytes.TrimSpace(decision.SummaryBody)) > 0 {
 		return SanitizePluginCompactionSummaryBody(decision.SummaryBody, baseModel)
 	}
-	customPrompt := ""
-	if decision.Handled {
+	customPrompt := spec.Prompt
+	if decision.Handled && strings.TrimSpace(decision.SummaryPrompt) != "" {
 		customPrompt = decision.SummaryPrompt
 	}
 	if publicMode {
@@ -338,23 +346,23 @@ func MergeCompactionHeaders(target, extra http.Header) http.Header {
 
 // ExpandResponsesCompactionCapsulesWithContext expands plugin and core CPA compaction capsules while dropping unrecognized foreign compaction items.
 func ExpandResponsesCompactionCapsulesWithContext(ctx context.Context, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options, provider string) error {
-	return expandResponsesCompactionCapsulesWithContext(ctx, req, opts, provider, true)
+	return ResolveCompactionPromptSpec(nil).ExpandResponsesCompactionCapsulesWithContext(ctx, req, opts, provider)
+}
+
+func (spec CompactionPromptSpec) ExpandResponsesCompactionCapsulesWithContext(ctx context.Context, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options, provider string) error {
+	return spec.expandResponsesCompactionCapsulesWithContext(ctx, req, opts, provider, true)
 }
 
 // ExpandRecognizedResponsesCompactionCapsulesWithContext expands plugin and core CPA compaction capsules while preserving unrecognized foreign compaction items.
 func ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx context.Context, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options, provider string) error {
-	return expandResponsesCompactionCapsulesWithContext(ctx, req, opts, provider, false)
+	return ResolveCompactionPromptSpec(nil).ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, req, opts, provider)
 }
 
-func expandResponsesCompactionCapsulesWithContext(ctx context.Context, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options, provider string, dropForeign bool) error {
-	hasPluginExpand := opts != nil && opts.CompactionHooks != nil && opts.CompactionHooks.Expand != nil
-	if !hasPluginExpand {
-		if dropForeign {
-			return ExpandResponsesCompactionCapsules(req, opts, provider)
-		}
-		return ExpandRecognizedResponsesCompactionCapsules(req, opts)
-	}
+func (spec CompactionPromptSpec) ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx context.Context, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options, provider string) error {
+	return spec.expandResponsesCompactionCapsulesWithContext(ctx, req, opts, provider, false)
+}
 
+func (spec CompactionPromptSpec) expandResponsesCompactionCapsulesWithContext(ctx context.Context, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options, provider string, dropForeign bool) error {
 	reqHasItem := req != nil && HasResponsesCompactionItem(req.Payload)
 	origHasItem := opts != nil && HasResponsesCompactionItem(opts.OriginalRequest)
 	if !reqHasItem && !origHasItem {
@@ -375,7 +383,7 @@ func expandResponsesCompactionCapsulesWithContext(ctx context.Context, req *clip
 	sameOriginal := req != nil && opts != nil && len(opts.OriginalRequest) > 0 && bytes.Equal(req.Payload, opts.OriginalRequest)
 	if reqHasItem {
 		doc := ojson.NewDoc(req.Payload)
-		changed, errExpand := expandCompactionCapsulesDocWithHooks(ctx, doc, provider, modelName, baseModel, hookOpts, dropForeign, cache)
+		changed, errExpand := spec.expandCompactionCapsulesDocWithHooks(ctx, doc, provider, modelName, baseModel, hookOpts, dropForeign, cache)
 		if errExpand != nil {
 			return errExpand
 		}
@@ -392,7 +400,7 @@ func expandResponsesCompactionCapsulesWithContext(ctx context.Context, req *clip
 		}
 		if origHasItem {
 			doc := ojson.NewDoc(opts.OriginalRequest)
-			changed, errExpand := expandCompactionCapsulesDocWithHooks(ctx, doc, provider, modelName, baseModel, hookOpts, dropForeign, cache)
+			changed, errExpand := spec.expandCompactionCapsulesDocWithHooks(ctx, doc, provider, modelName, baseModel, hookOpts, dropForeign, cache)
 			if errExpand != nil {
 				return errExpand
 			}
@@ -404,7 +412,7 @@ func expandResponsesCompactionCapsulesWithContext(ctx context.Context, req *clip
 	return nil
 }
 
-func expandCompactionCapsulesDocWithHooks(ctx context.Context, doc *ojson.Doc, provider, modelName, baseModel string, opts cliproxyexecutor.Options, dropForeign bool, cache map[string]cliproxyexecutor.CompactionExpandHookResponse) (bool, error) {
+func (spec CompactionPromptSpec) expandCompactionCapsulesDocWithHooks(ctx context.Context, doc *ojson.Doc, provider, modelName, baseModel string, opts cliproxyexecutor.Options, dropForeign bool, cache map[string]cliproxyexecutor.CompactionExpandHookResponse) (bool, error) {
 	if doc == nil || doc.Len() == 0 {
 		return false, nil
 	}
@@ -470,7 +478,7 @@ func expandCompactionCapsulesDocWithHooks(ctx context.Context, doc *ojson.Doc, p
 					changed = true
 					pluginHandled = true
 				} else if strings.TrimSpace(expandResp.Summary) != "" {
-					retained = append(retained, buildCompactionDeveloperMessageJSON(expandResp.Summary))
+					retained = append(retained, spec.buildCompactionDeveloperMessageJSON(expandResp.Summary))
 					changed = true
 					pluginHandled = true
 				}
@@ -485,7 +493,7 @@ func expandCompactionCapsulesDocWithHooks(ctx context.Context, doc *ojson.Doc, p
 			if errUnseal != nil {
 				return false, fmt.Errorf("invalid compaction capsule: %w", errUnseal)
 			}
-			retained = append(retained, buildCompactionDeveloperMessageJSON(summary))
+			retained = append(retained, spec.buildCompactionDeveloperMessageJSON(summary))
 			changed = true
 			continue
 		}
@@ -510,8 +518,8 @@ func expandCompactionCapsulesDocWithHooks(ctx context.Context, doc *ojson.Doc, p
 	return true, nil
 }
 
-func buildCompactionDeveloperMessageJSON(summary string) string {
+func (spec CompactionPromptSpec) buildCompactionDeveloperMessageJSON(summary string) string {
 	msgDoc := ojson.NewDocString(`{"type":"message","role":"developer","content":[{"type":"input_text"}]}`)
-	_ = msgDoc.Set("content.0.text", "Context summary from previous turns:\n"+summary)
+	_ = msgDoc.Set("content.0.text", spec.Prefix+"\n"+summary)
 	return msgDoc.String()
 }

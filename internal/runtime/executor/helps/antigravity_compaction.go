@@ -21,9 +21,6 @@ import (
 )
 
 const (
-	// DefaultCompactionSummaryPrompt is the built-in user prompt appended when summarizing a conversation for local compaction.
-	DefaultCompactionSummaryPrompt = "Please provide a concise and comprehensive summary of the preceding conversation and task progress so far, including user goals, key findings, actions taken, and current status, so that work can continue smoothly."
-
 	antigravityCompactionCapsulePrefix    = "cpa-ag-compact-v1:"
 	antigravityCompactionItemIDPrefix     = "cmp_ag_compact_"
 	pluginCompactionItemIDPrefix          = "cmp_plugin_compact_"
@@ -524,7 +521,7 @@ func ExpandAntigravityCompactionCapsulesDoc(doc *ojson.Doc) (bool, error) {
 		if errSet := doc.SetRaw(itemPath, `{"type":"message","role":"developer","content":[{"type":"input_text"}]}`); errSet != nil {
 			return false, errSet
 		}
-		if errSet := doc.Set(itemPath+".content.0.text", "Context summary from previous turns:\n"+exp.summary); errSet != nil {
+		if errSet := doc.Set(itemPath+".content.0.text", DefaultCompactionSummaryPrefix+"\n"+exp.summary); errSet != nil {
 			return false, errSet
 		}
 	}
@@ -580,7 +577,7 @@ func ExpandRecognizedAntigravityCompactionCapsulesDoc(doc *ojson.Doc) (bool, err
 		if errSet := doc.SetRaw(itemPath, `{"type":"message","role":"developer","content":[{"type":"input_text"}]}`); errSet != nil {
 			return false, errSet
 		}
-		if errSet := doc.Set(itemPath+".content.0.text", "Context summary from previous turns:\n"+exp.summary); errSet != nil {
+		if errSet := doc.Set(itemPath+".content.0.text", DefaultCompactionSummaryPrefix+"\n"+exp.summary); errSet != nil {
 			return false, errSet
 		}
 	}

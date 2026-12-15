@@ -126,7 +126,7 @@ func devinCompactionAssertSummaryRequest(t *testing.T, body []byte, label string
 	if bytes.Contains(body, []byte("compaction_trigger")) {
 		t.Fatalf("compaction_trigger reached Devin %s summary request", label)
 	}
-	if !bytes.Contains(body, []byte("summary of the preceding conversation")) {
+	if !bytes.Contains(body, []byte("CONTEXT CHECKPOINT COMPACTION")) {
 		t.Fatalf("expected summary prompt in Devin %s summary request", label)
 	}
 	if !bytes.Contains(body, []byte("Remember the exact test marker")) {
@@ -360,7 +360,7 @@ func TestDevinExecutor_ResponsesCompactionTriggerAndReplay_Issue7291(t *testing.
 	if !bytes.Contains(secondSeen, []byte("One more turn before compacting again")) {
 		t.Fatalf("expected newly added turn in second compaction request")
 	}
-	if !bytes.Contains(secondSeen, []byte("summary of the preceding conversation")) {
+	if !bytes.Contains(secondSeen, []byte("CONTEXT CHECKPOINT COMPACTION")) {
 		t.Fatalf("expected summary prompt in second compaction request")
 	}
 	if bytes.Contains(secondSeen, []byte("compaction_trigger")) {
