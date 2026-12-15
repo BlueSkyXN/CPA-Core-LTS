@@ -18,6 +18,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -50,6 +51,9 @@ type ErrorDetail struct {
 
 	// Code is a short code identifying the error, if applicable.
 	Code string `json:"code,omitempty"`
+
+	// AppealURL optionally carries an operator-facing appeal URL for terminal account suspensions.
+	AppealURL string `json:"appeal_url,omitempty"`
 
 	// Retryable optionally indicates whether a retry might fix the issue automatically.
 	Retryable *bool `json:"retryable,omitempty"`
@@ -127,6 +131,46 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 		return []byte(trimmed)
 	}
 
+	if coreauth.IsTOSViolationError(err) {
+		message := util.RedactCredentialSecrets(errText)
+		appealURL, _ := coreauth.TOSAppealMetadata(err)
+		appealURL = strings.TrimSpace(util.RedactCredentialSecrets(appealURL))
+		if appealURL != "" && !strings.Contains(message, appealURL) {
+			message = message + " (appeal: " + appealURL + ")"
+		}
+		r := false
+		payload, errMarshal := json.Marshal(ErrorResponse{
+			Error: ErrorDetail{
+				Message:   message,
+				Type:      "permission_error",
+				Code:      "tos_violation",
+				AppealURL: appealURL,
+				Retryable: &r,
+			},
+		})
+		if errMarshal != nil {
+			return []byte(fmt.Sprintf(`{"error":{"message":%q,"type":"permission_error","code":"tos_violation","retryable":false}}`, message))
+		}
+		return payload
+	}
+
+	var authErr *coreauth.Error
+	if errors.As(err, &authErr) && authErr != nil && strings.EqualFold(strings.TrimSpace(authErr.Code), "session_auth_unavailable") {
+		r := authErr.Retryable
+		payload, errMarshal := json.Marshal(ErrorResponse{
+			Error: ErrorDetail{
+				Message:   errText,
+				Type:      "server_error",
+				Code:      "session_auth_unavailable",
+				Retryable: &r,
+			},
+		})
+		if errMarshal != nil {
+			return []byte(fmt.Sprintf(`{"error":{"message":%q,"type":"server_error","code":"session_auth_unavailable","retryable":%t}}`, errText, r))
+		}
+		return payload
+	}
+
 	errType := "invalid_request_error"
 	var code string
 	switch status {
@@ -135,7 +179,11 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 		code = "invalid_api_key"
 	case http.StatusForbidden:
 		errType = "permission_error"
-		code = "insufficient_quota"
+		if clienterror.IsDevinContentPolicyError(status, err) || clienterror.IsDevinContentPolicyText(errText) {
+			code = "unauthorized_client"
+		} else {
+			code = "insufficient_quota"
+		}
 	case http.StatusTooManyRequests:
 		errType = "rate_limit_error"
 		code = "rate_limit_exceeded"
@@ -388,6 +436,12 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	}
 	if disallowFreeAuthFromContext(ctx) {
 		meta[coreexecutor.DisallowFreeAuthMetadataKey] = true
+	}
+	if requireImageGen, globalDisabledAll := imageGenerationEligibilityFromContext(ctx); requireImageGen {
+		meta[coreexecutor.RequireImageGenerationMetadataKey] = true
+		if globalDisabledAll {
+			meta[coreexecutor.GlobalDisableImageGenerationAllMetadataKey] = true
+		}
 	}
 	return meta
 }

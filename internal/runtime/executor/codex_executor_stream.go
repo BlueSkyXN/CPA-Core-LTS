@@ -27,16 +27,16 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming not supported for /responses/compact"}
 	}
 	if isCodexOpenAIImageRequest(opts) {
-		if errExpand := helps.ExpandRecognizedResponsesCompactionCapsules(&req, &opts); errExpand != nil {
-			return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+		if errExpand := helps.ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
+			return nil, compactionExpandError(errExpand)
 		}
 		return e.executeOpenAIImageStream(ctx, auth, req, opts)
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	modelHeaderProfile := resolveCodexModelHeaderProfile(baseModel)
-	isCompat, errExpand := e.expandCodexResponsesCompaction(auth, &req, &opts, baseModel)
+	isCompat, errExpand := e.expandCodexResponsesCompaction(ctx, auth, &req, &opts, baseModel)
 	if errExpand != nil {
-		return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+		return nil, compactionExpandError(errExpand)
 	}
 	if e.shouldCompactCompatResponsesTrigger(isCompat, req, opts) {
 		return e.executeCodexResponsesCompactionStream(ctx, auth, req, opts)
@@ -87,6 +87,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		originalTranslated = helps.PreserveCodexOpenAIResponsesInclude(originalTranslated, originalPayload, from)
 		helps.PreserveCodexOpenAIResponsesIncludeDoc(doc, req.Payload, from)
 	}
+	if shouldNormalizeCodexInputAudioToDataURL(ctx, auth, baseURL, opts.Headers) {
+		originalTranslated = helps.NormalizeCodexInputAudio(originalTranslated)
+		helps.NormalizeCodexInputAudioDoc(doc)
+	}
 	if !nativeAPI {
 		normalizeCodexOutputBudgetDoc(doc)
 	}
@@ -99,6 +103,11 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts, auth))
+	if !nativeAPI {
+		_ = doc.Delete("previous_response_id")
+		normalizeCodexHTTPOptionsDoc(doc, true)
+	}
+	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
 	if !nativeAPI {
 		_ = doc.Delete("previous_response_id")
@@ -121,7 +130,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		ensureWebSearchToolForHistoryDoc(doc, opts.Headers)
 		if !useSIWC {
 			normalizeCodexInstructionsDoc(doc, preserveNativeOutput)
-			if e.cfg == nil || e.cfg.DisableImageGeneration == config.DisableImageGenerationOff {
+			if helps.ResolveCodexDisableImageGenerationMode(e.cfg, auth) == config.DisableImageGenerationOff {
 				checkModel := req.Model
 				if strings.TrimSpace(checkModel) == "" {
 					checkModel = baseModel
@@ -345,11 +354,8 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				observeCodexTokenEvent(reporter, data)
 				if streamErr, terminalBody, ok := codexTerminalFailureErrWithCooling(data, e.modelLevelCooling()); ok {
 					overloadFailover := isCodexOverloadBootstrapFailure(terminalBody)
-					// Upstream (v8.1.8 #8527): a structured billing quota rejection smuggled
-					// into an HTTP 200 stream belongs to the credential and fails over the
-					// same way before anything was delivered downstream.
-					billingQuotaFailover := isCodexBillingQuotaError(terminalBody)
-					if overloadFailover || billingQuotaFailover {
+					accountQuotaFailover := isCodexAccountQuotaError(terminalBody)
+					if overloadFailover || accountQuotaFailover {
 						timeSinceStart := nowCodexBootstrap().Sub(bootstrapStart)
 						timeoutReached := bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout
 						if !timeoutReached {
@@ -359,10 +365,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 								reporter.PublishFailure(ctx, errClearReplay)
 								return nil, errClearReplay
 							}
-							if billingQuotaFailover {
+							if accountQuotaFailover {
 								helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 								reporter.PublishFailure(ctx, streamErr)
-								helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap billing quota rejection after %d buffered frames, failing over", bufferedFrames)
+								helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap account quota rejection after %d buffered lines, failing over", bufferedFrames)
 								return nil, streamErr
 							}
 							overloadErr := newCodexBootstrapOverloadErrWithRetryAfter(terminalBody, streamErr.RetryAfter())

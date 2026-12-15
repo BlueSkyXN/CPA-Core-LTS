@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -157,15 +158,17 @@ type homeErrorEnvelope struct {
 }
 
 type homeErrorDetail struct {
-	Type         string `json:"type"`
-	Message      string `json:"message"`
-	Code         string `json:"code,omitempty"`
-	Retryable    bool   `json:"retryable,omitempty"`
-	RetryAfterMS int64  `json:"retry_after_ms,omitempty"`
-	RequestRetry *int   `json:"request_retry,omitempty"`
+	BlockingReasons CredentialBlockingSummary `json:"blocking_reasons,omitempty"`
+	Type            string                    `json:"type"`
+	Message         string                    `json:"message"`
+	Code            string                    `json:"code,omitempty"`
+	Retryable       bool                      `json:"retryable,omitempty"`
+	RetryAfterMS    int64                     `json:"retry_after_ms,omitempty"`
+	RequestRetry    *int                      `json:"request_retry,omitempty"`
 }
 
 type homeDispatchRetryAfterError struct {
+	CredentialBlockingSummary
 	cause           *Error
 	retryAfter      time.Duration
 	requestRetry    int
@@ -705,7 +708,7 @@ func (m *Manager) retainedHomeSessionSelection(ctx context.Context, opts cliprox
 }
 
 func (m *Manager) predictedHomeConcurrencyModel(auth *Auth, routeModel string) (string, bool) {
-	requestedModel := rewriteModelForAuth(routeModel, auth)
+	requestedModel := RewriteModelForAuth(routeModel, auth)
 	aliasResult := m.resolveExecutionAliasResultForRequested(auth, requestedModel)
 	upstreamModel := executionAliasPoolModel(auth, requestedModel, aliasResult)
 	if pool := m.resolveOpenAICompatUpstreamModelPool(auth, upstreamModel); len(pool) != 0 {
@@ -896,7 +899,7 @@ func (m *Manager) bindHomeSelectionRuntimeAuth(ctx context.Context, opts cliprox
 		return nil
 	}
 	selectionAuth := selection.CloneAuth()
-	if selectionAuth == nil || !authWebsocketsEnabled(selectionAuth) {
+	if selectionAuth == nil || !AuthWebsocketsEnabled(selectionAuth) {
 		return nil
 	}
 	sessionID := homeExecutionSessionIDFromMetadata(opts.Metadata)
@@ -1008,7 +1011,7 @@ func (m *Manager) rememberHomeRuntimeAuth(sessionID string, auth *Auth) {
 	if auth != nil {
 		authID = strings.TrimSpace(auth.ID)
 	}
-	if m == nil || auth == nil || sessionID == "" || authID == "" || !authWebsocketsEnabled(auth) {
+	if m == nil || auth == nil || sessionID == "" || authID == "" || !AuthWebsocketsEnabled(auth) {
 		return
 	}
 	m.mu.Lock()
@@ -1034,7 +1037,7 @@ func (m *Manager) homeRuntimeAuthByID(sessionID string, authID string) (*Auth, P
 	sessionAuths := m.homeRuntimeAuths[sessionID]
 	auth := sessionAuths[authID]
 	m.mu.RUnlock()
-	if auth == nil || !authWebsocketsEnabled(auth) {
+	if auth == nil || !AuthWebsocketsEnabled(auth) {
 		return nil, nil, "", false
 	}
 	logicalProvider := strings.ToLower(strings.TrimSpace(auth.Provider))
@@ -1891,9 +1894,9 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	refusedAuths := requestRefusedAuthsFromContext(ctx)
 	attempts := requestAttemptedAuthsFromContext(ctx)
 	// When credential ownership is locked (bound request material such as
-	// thoughtSignature/continuation/keepalive, or explicit tracking without
-	// ordinary failover), a post-failure credits attempt may only reuse the
-	// sole credential already attempted by this request.
+	// continuation/keepalive, or explicit tracking without ordinary failover),
+	// a post-failure credits attempt may only reuse the sole credential already
+	// attempted by this request.
 	if attempts != nil && !attempts.ordinaryFailoverAllowed() {
 		attemptedID := attempts.soleID()
 		_, refused := refusedAuths[attemptedID]
@@ -1934,6 +1937,13 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 		if pinnedAuthID != "" && auth.ID != pinnedAuthID {
 			continue
 		}
+		// Requests carrying historical thought signatures may fail over across
+		// healthy pool credentials (where foreign signatures are scrubbed), but
+		// post-failure credits fallback must only consider credentials that
+		// actually executed a business upstream attempt for this request.
+		if attempts != nil && attempts.hasSignedRequestMaterial() && !attempts.hasExecuted(auth.ID) {
+			continue
+		}
 		if !eligibility.allows(auth, selectionModel) {
 			continue
 		}
@@ -1969,6 +1979,9 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	var unknown []creditsCandidateEntry
 	for _, candidate := range candidates {
 		if !antigravityCreditsAllowsCandidateModel(ctx, candidate.auth, routeModel, candidate.targetModel, opts, cfg, now) {
+			continue
+		}
+		if attempts != nil && attempts.hasSignedRequestMaterial() && !attempts.hasCreditsEligible(candidate.auth.ID) {
 			continue
 		}
 		if attempts != nil && attempts.ordinaryFailoverAllowed() &&
@@ -2076,6 +2089,78 @@ func isTypedTOSViolationError(err error) bool {
 // IsTOSViolationError reports whether err represents a terminal Antigravity TOS_VIOLATION.
 func IsTOSViolationError(err error) bool {
 	return isTOSViolationError(err)
+}
+
+// ParseStructuredTOSViolationBody reports whether body is valid JSON carrying a
+// typed google.rpc.ErrorInfo detail with a TOS_VIOLATION reason, returning any
+// extracted operator-facing appeal URL and link text.
+func ParseStructuredTOSViolationBody(body []byte) (bool, string, string) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return false, "", ""
+	}
+	matched := false
+	appealURL := ""
+	appealURLText := ""
+	antigravity.VisitGoogleRPCErrorInfo(trimmed, func(info antigravity.GoogleRPCErrorInfo) {
+		if info.Untyped || !antigravity.IsTOSViolationReason(info.Reason) {
+			return
+		}
+		matched = true
+		if appealURL == "" {
+			if urlVal := strings.TrimSpace(info.Metadata.Get("appeal_url").Str); urlVal != "" {
+				appealURL = strings.Clone(urlVal)
+			}
+		}
+		if appealURLText == "" {
+			if textVal := strings.TrimSpace(info.Metadata.Get("appeal_url_link_text").Str); textVal != "" {
+				appealURLText = strings.Clone(textVal)
+			}
+		}
+	})
+	return matched, appealURL, appealURLText
+}
+
+// TOSAppealMetadata extracts operator-facing TOS appeal metadata from typed
+// executor errors, core auth errors, or structured Google RPC ErrorInfo bodies.
+func TOSAppealMetadata(err error) (string, string) {
+	if err == nil {
+		return "", ""
+	}
+	appealURL := ""
+	appealURLText := ""
+	type tosMetadataProvider interface {
+		TOSAppealMetadata() map[string]string
+	}
+	var tmp tosMetadataProvider
+	if errors.As(err, &tmp) && tmp != nil {
+		if meta := tmp.TOSAppealMetadata(); len(meta) > 0 {
+			appealURL = strings.TrimSpace(meta[antigravityTOSAppealURLMetaKey])
+			appealURLText = strings.TrimSpace(meta[antigravityTOSAppealTextMetaKey])
+		}
+	}
+	var authErr *Error
+	if errors.As(err, &authErr) && authErr != nil && len(authErr.Metadata) > 0 {
+		if appealURL == "" {
+			appealURL = strings.TrimSpace(authErr.Metadata[antigravityTOSAppealURLMetaKey])
+		}
+		if appealURLText == "" {
+			appealURLText = strings.TrimSpace(authErr.Metadata[antigravityTOSAppealTextMetaKey])
+		}
+	}
+	if appealURL == "" || appealURLText == "" {
+		if body := antigravityGoogleRPCErrorBodyFromError(err); body != "" {
+			if matched, bodyURL, bodyText := ParseStructuredTOSViolationBody([]byte(body)); matched {
+				if appealURL == "" {
+					appealURL = bodyURL
+				}
+				if appealURLText == "" {
+					appealURLText = bodyText
+				}
+			}
+		}
+	}
+	return appealURL, appealURLText
 }
 
 func isTOSViolationError(err error) bool {
@@ -2199,6 +2284,12 @@ func classifyAntigravityPolicyStopFromBody(body string) antigravityPolicyStopKin
 	return kind
 }
 
+// IsAntigravityTOSPoolPauseError reports whether err represents the local
+// protective pause applied while the Antigravity pool is paused after a TOS_VIOLATION.
+func IsAntigravityTOSPoolPauseError(err error) bool {
+	return isAntigravityTOSPoolPauseError(err)
+}
+
 func isAntigravityTOSPoolPauseError(err error) bool {
 	if err == nil {
 		return false
@@ -2280,6 +2371,115 @@ func isAntigravityRequestTerminalPolicyErrorForProvider(provider string, err err
 	return isAntigravityRequestTerminalPolicyError(err)
 }
 
+// canRequestScopedContinueOverrideAntigravityStop reports whether err is an
+// Antigravity 403 VALIDATION_REQUIRED error that an operator-configured
+// request-scoped continue/continue-and-cooldown rule may override for failover.
+// Built-in policy stops (TOS_VIOLATION, UNSUPPORTED_CLIENT, AI_POLICY_*,
+// pool pause), explicit requestStopError wrappers, request-only stops, and
+// higher-priority non-validation strict denials remain non-overridable.
+func canRequestScopedContinueOverrideAntigravityStop(provider string, err error) bool {
+	if err == nil {
+		return false
+	}
+	effectiveProvider := strings.TrimSpace(provider)
+	if effectiveProvider == "" {
+		effectiveProvider = attemptProviderFromError(err)
+	}
+	if !isAntigravityProvider(effectiveProvider) {
+		return false
+	}
+	if classifyAntigravityPolicyStopForProvider(effectiveProvider, err) != antigravityPolicyStopNone ||
+		isTOSViolationErrorForProvider(effectiveProvider, err) {
+		return false
+	}
+	if !isAntigravityValidationRequiredError(err) {
+		return false
+	}
+	if (isRequestScopedError(err) && !isCredentialScopedError(err)) || isAntigravityCredentialReplayError(err) {
+		return false
+	}
+	var wrappedStop requestStopError
+	if errors.As(err, &wrappedStop) {
+		return false
+	}
+	rawErr := err
+	for {
+		var cont requestScopedContinueError
+		if errors.As(rawErr, &cont) && cont.error != nil {
+			rawErr = cont.error
+			continue
+		}
+		break
+	}
+	// When an executor attached an explicit requestStop marker (for example on a
+	// redacted OAuth 403 that also carried AI_POLICY_REQUIRED or another strict
+	// denial), only allow continue-rule override when the executor explicitly
+	// classified the error as pure validation_required.
+	if isRequestStopError(rawErr) && !strings.EqualFold(strings.TrimSpace(errorCodeFromError(rawErr)), "validation_required") {
+		return false
+	}
+	if antigravityErrorHasNonValidationStrictDenial(err) {
+		return false
+	}
+	body := antigravityGoogleRPCErrorBodyFromError(err)
+	if rpcErr, hasRPC := antigravity.ParseGoogleInBandRPCError([]byte(body)); hasRPC && rpcErr.HasStrictDenial &&
+		!strings.EqualFold(strings.TrimSpace(rpcErr.StrictDenialReason), "VALIDATION_REQUIRED") {
+		return false
+	}
+	return true
+}
+
+// antigravityErrorHasNonValidationStrictDenial scans every Google RPC ErrorInfo
+// detail across the full raw error payload (including top-level details and
+// multi-object JSON arrays) so mixed policy/TOS/account denials can never be
+// overridden by a VALIDATION_REQUIRED continue rule regardless of ordering.
+func antigravityErrorHasNonValidationStrictDenial(err error) bool {
+	if err == nil {
+		return false
+	}
+	const missingProjectPrefix = "antigravity auth missing project_id:"
+	var candidates []string
+	appendCandidate := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		candidates = append(candidates, trimmed)
+		if strings.HasPrefix(trimmed, missingProjectPrefix) {
+			if after := strings.TrimSpace(strings.TrimPrefix(trimmed, missingProjectPrefix)); after != "" {
+				candidates = append(candidates, after)
+			}
+		}
+	}
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var rbp responseBodyProvider
+	if errors.As(err, &rbp) && rbp != nil {
+		appendCandidate(string(rbp.ResponseBody()))
+	}
+	appendCandidate(extractErrorBody(err))
+	for inner := errors.Unwrap(err); inner != nil; inner = errors.Unwrap(inner) {
+		appendCandidate(inner.Error())
+	}
+	found := false
+	for _, candidate := range candidates {
+		antigravity.VisitGoogleRPCErrorInfo([]byte(candidate), func(info antigravity.GoogleRPCErrorInfo) {
+			reason := strings.ToUpper(strings.TrimSpace(info.Reason))
+			if reason == "" || reason == "VALIDATION_REQUIRED" {
+				return
+			}
+			if antigravity.IsStrictAICodeDenialReason(reason) {
+				found = true
+			}
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
 func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
 	if classifyAntigravityPolicyStopForProvider(provider, err) != antigravityPolicyStopNone {
 		return true
@@ -2288,6 +2488,9 @@ func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
 		provider = attemptProviderFromError(err)
 	}
 	if !isAntigravityProvider(provider) || err == nil || isCloudflareChallengeError(err) {
+		return false
+	}
+	if IsRequestScopedContinueError(err) && canRequestScopedContinueOverrideAntigravityStop(provider, err) {
 		return false
 	}
 	// Keep explicit upstream denials terminal without classifying an ordinary
@@ -2300,6 +2503,9 @@ func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
 	}
 	switch status {
 	case http.StatusForbidden:
+		if strings.EqualFold(strings.TrimSpace(errorCodeFromError(err)), ErrorCodeAntigravityAICodeScopeMissing) {
+			return false
+		}
 		return true
 	case http.StatusUnauthorized:
 		if isAntigravityRevokedGrantError(err) {
@@ -3036,6 +3242,9 @@ func (m *Manager) handleAntigravityCreditsPrepareError(creditsCtx context.Contex
 	}
 	action, okAction := matchRequestScopedErrorAction(c.auth, errPrepare, m.requestScopedErrorConfig(creditsCtx))
 	applyRequestScopedActionToResult(errPrepare, action, okAction, &result)
+	if shouldWrapRequestScopedContinueError(c.provider, errPrepare, action, okAction) {
+		errPrepare = wrapRequestScopedContinueError(errPrepare)
+	}
 	m.MarkResult(creditsCtx, result)
 	if isRequestTerminatedError(errPrepare) || isRequestStopError(errPrepare) || isTerminalRequestStopErrorForProvider(c.provider, errPrepare) || isTOSViolationErrorForProvider(c.provider, errPrepare) || isTOSViolationResultError(result.Error) {
 		if !isRequestStopError(errPrepare) && isAntigravityTerminalPolicyStopError(c.provider, errPrepare) {
@@ -3259,6 +3468,9 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 				}
 				action, okAction := matchRequestScopedErrorAction(c.auth, errExec, m.requestScopedErrorConfig(creditsCtx))
 				applyRequestScopedActionToResult(errExec, action, okAction, &result)
+				if shouldWrapRequestScopedContinueError(c.provider, errExec, action, okAction) {
+					errExec = wrapRequestScopedContinueError(errExec)
+				}
 				m.MarkResult(admittedCtx, result)
 				if isRequestTerminatedError(errExec) || isRequestStopError(errExec) || isTerminalRequestStopErrorForProvider(c.provider, errExec) || isTOSViolationErrorForProvider(c.provider, errExec) || isTOSViolationResultError(result.Error) {
 					if !isRequestStopError(errExec) && isAntigravityTerminalPolicyStopError(c.provider, errExec) {
@@ -3373,13 +3585,16 @@ func (m *Manager) tryAntigravityCreditsExecuteStreamCandidates(ctx context.Conte
 			if errCtx := creditsCtx.Err(); errCtx != nil {
 				return nil, false, errCtx
 			}
+			action, okAction := matchRequestScopedErrorAction(c.auth, errStream, m.requestScopedErrorConfig(creditsCtx))
+			if shouldWrapRequestScopedContinueError(c.provider, errStream, action, okAction) {
+				errStream = wrapRequestScopedContinueError(errStream)
+			}
 			if isRequestTerminatedError(errStream) || isRequestStopError(errStream) || isTerminalRequestStopErrorForProvider(c.provider, errStream) || isTOSViolationErrorForProvider(c.provider, errStream) {
 				if !isRequestStopError(errStream) && isAntigravityTerminalPolicyStopError(c.provider, errStream) {
 					return nil, false, wrapRequestStopError(errStream)
 				}
 				return nil, false, errStream
 			}
-			action, okAction := matchRequestScopedErrorAction(c.auth, errStream, m.requestScopedErrorConfig(creditsCtx))
 			if isRequestScopedStop(action, okAction) {
 				return nil, false, wrapRequestStopError(errStream)
 			}

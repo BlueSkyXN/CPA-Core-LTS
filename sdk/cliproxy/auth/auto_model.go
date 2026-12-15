@@ -112,7 +112,7 @@ func (m *Manager) hasExplicitAutoLocked(cfg *config.Config) bool {
 }
 
 func (m *Manager) ownsAutoAlias(a *Auth) bool {
-	mapped := m.resolveExecutionAliasResultForRequested(a, rewriteModelForAuth("auto", a)).UpstreamModel
+	mapped := m.resolveExecutionAliasResultForRequested(a, RewriteModelForAuth("auto", a)).UpstreamModel
 	return mapped != "" && !strings.EqualFold(mapped, "auto")
 }
 

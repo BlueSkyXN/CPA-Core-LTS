@@ -10,9 +10,13 @@ import (
 // CopilotPhasePolicy applies the host's bound request policy to a single planner or inference phase.
 type CopilotPhasePolicy func(pluginapi.CopilotPhaseRequest) (pluginapi.CopilotPhaseResponse, error)
 
-func (e *CopilotExecutor) applyPhase(model, protocol string, doc *ojson.Doc, original []byte, requested string, opts x.Options, source []string) error {
+func (e *CopilotExecutor) applyPhase(model, protocol string, doc *ojson.Doc, original []byte, requested string, opts x.Options, source []string, grok ...*helps.CopilotGrokResponses) error {
 	if e.phasePolicy == nil {
-		helps.ApplyPayloadConfigWithRequestDocSourceModels(e.cfg, model, protocol, opts.SourceFormat.String(), "", doc, original, requested, helps.PayloadRequestPath(opts), opts.Headers, nil, source)
+		var grokState *helps.CopilotGrokResponses
+		if len(grok) > 0 {
+			grokState = grok[0]
+		}
+		helps.ApplyCopilotPayloadConfigDoc(e.cfg, e.Identifier(), model, protocol, opts.SourceFormat.String(), "", doc, original, requested, helps.PayloadRequestPath(opts), opts.Headers, grokState, source...)
 		return nil
 	}
 	result, err := e.phasePolicy(pluginapi.CopilotPhaseRequest{Model: model, SourceProtocol: opts.SourceFormat.String(), Protocol: protocol, Payload: doc.Bytes(), Original: original})

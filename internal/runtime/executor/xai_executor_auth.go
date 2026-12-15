@@ -8,6 +8,7 @@ import (
 
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -20,6 +21,9 @@ func (e *XAIExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cl
 	}
 	if auth == nil {
 		return nil, statusErr{code: http.StatusInternalServerError, msg: "xai executor: auth is nil"}
+	}
+	if e.userIDFetcher == nil {
+		return sdkauth.RefreshXAI(ctx, e.cfg, auth, nil)
 	}
 	refreshToken := xaiMetadataString(auth.Metadata, "refresh_token")
 	if refreshToken == "" {
@@ -35,13 +39,7 @@ func (e *XAIExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cl
 	// official client also refreshes /user-derived fields after rotation; a
 	// stale user_id must not survive an account change. Enrichment remains
 	// best-effort so a valid token refresh never depends on /user availability.
-	fetchUserID := svc.FetchUserID
-	if e.userIDFetcher != nil {
-		fetchUserID = func(ctx context.Context, accessToken string) (string, error) {
-			return e.userIDFetcher(ctx, accessToken, auth.ProxyURL)
-		}
-	}
-	if userID, errUserID := fetchUserID(ctx, td.AccessToken); errUserID == nil {
+	if userID, errUserID := e.userIDFetcher(ctx, td.AccessToken, auth.ProxyURL); errUserID == nil {
 		td.UserID = userID
 	} else {
 		log.WithError(errUserID).Debug("xai user identity enrichment unavailable after refresh")

@@ -636,7 +636,7 @@ func geminiRoot(body map[string]any) ([]string, []canonicalPart) {
 	contents, _ := body["contents"].([]any)
 	for _, rawContent := range contents {
 		content, okContent := rawContent.(map[string]any)
-		if !okContent || normalizedString(content["role"]) != "user" {
+		if !okContent || !isGeminiUserRole(content) {
 			continue
 		}
 		parts := canonicalParts(contentValue(content))
@@ -645,6 +645,19 @@ func geminiRoot(body map[string]any) ([]string, []canonicalPart) {
 		}
 	}
 	return instructions, nil
+}
+
+func isGeminiUserRole(content map[string]any) bool {
+	rawRole, exists := content["role"]
+	if !exists || rawRole == nil {
+		return true
+	}
+	role, ok := rawRole.(string)
+	if !ok {
+		return false
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(role))
+	return trimmed == "" || trimmed == "user"
 }
 
 func interactionsRoot(body map[string]any) ([]string, []canonicalPart) {
@@ -758,15 +771,15 @@ func appendCanonicalParts(parts *[]canonicalPart, value any) {
 			appendCanonicalParts(parts, text)
 			return
 		}
-		if nested, ok := typed["content"]; ok {
+		if nested, ok := typed["content"]; ok && nested != nil {
 			appendCanonicalParts(parts, nested)
 			return
 		}
-		if nested, ok := typed["parts"]; ok {
+		if nested, ok := typed["parts"]; ok && nested != nil {
 			appendCanonicalParts(parts, nested)
 			return
 		}
-		if imageURL, ok := typed["image_url"]; ok {
+		if imageURL, ok := typed["image_url"]; ok && imageURL != nil {
 			appendMediaPart(parts, "image", imageURL, "")
 			return
 		}
@@ -778,8 +791,11 @@ func appendCanonicalParts(parts *[]canonicalPart, value any) {
 			appendMediaPart(parts, "file", fileData, "")
 			return
 		}
-		if source, ok := typed["source"]; ok {
+		if source, ok := typed["source"]; ok && source != nil {
 			appendMediaPart(parts, normalizedString(typed["type"]), source, normalizedString(typed["media_type"]))
+			return
+		}
+		if hasAnyField(typed, "content", "parts", "image_url", "inlineData", "inline_data", "fileData", "file_data", "source") {
 			return
 		}
 		normalized := normalizeJSONValue(typed)
@@ -824,14 +840,23 @@ func contentValue(value any) any {
 	if !ok {
 		return value
 	}
-	if content, exists := object["content"]; exists {
+	if content, exists := object["content"]; exists && content != nil {
 		return content
 	}
-	if parts, exists := object["parts"]; exists {
+	if parts, exists := object["parts"]; exists && parts != nil {
 		return parts
 	}
-	if text, exists := object["text"]; exists {
+	if text, exists := object["text"]; exists && text != nil {
 		return text
+	}
+	if _, hasContent := object["content"]; hasContent {
+		return nil
+	}
+	if _, hasParts := object["parts"]; hasParts {
+		return nil
+	}
+	if _, hasText := object["text"]; hasText {
+		return nil
 	}
 	return object
 }
@@ -931,9 +956,18 @@ func metadataString(metadata map[string]any, key string) string {
 	return strings.TrimSpace(fmt.Sprint(value))
 }
 
+func hasAnyField(object map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		if _, ok := object[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func firstField(object map[string]any, keys ...string) (any, bool) {
 	for _, key := range keys {
-		if value, ok := object[key]; ok {
+		if value, ok := object[key]; ok && value != nil {
 			return value, true
 		}
 	}

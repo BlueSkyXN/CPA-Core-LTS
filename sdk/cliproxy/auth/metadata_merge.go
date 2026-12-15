@@ -14,8 +14,8 @@ import (
 func IsAuthTokenPayloadKey(key string) bool {
 	switch strings.ToLower(strings.TrimSpace(key)) {
 	case "access_token", "refresh_token", "id_token", "session_id",
-		"expired", "last_refresh", "expires_in", "timestamp",
-		"token_type", "user_code", "verification_uri", "verification_uri_complete":
+		"expired", "last_refresh", "expires_in", "timestamp", "refresh_expires_at",
+		"token_type", "user_code", "verification_uri", "verification_uri_complete", "dpop":
 		return true
 	default:
 		return false
@@ -42,6 +42,9 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 		if IsAuthTokenPayloadKey(k) {
 			continue
 		}
+		if strings.EqualFold(strings.TrimSpace(k), AttributeAuthKind) && target.AuthKind() != AuthKindAPIKey {
+			continue
+		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "antigravity") {
 			switch strings.ToLower(strings.TrimSpace(k)) {
 			case "scope", "aicode_scope_granted":
@@ -51,6 +54,12 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 				if granted, known := target.Metadata["aicode_scope_granted"].(bool); known && !granted {
 					continue
 				}
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(target.Provider), "google-ultra") {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "scope":
+				continue
 			}
 		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "meta") {
@@ -145,6 +154,7 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 		merged.Status = StatusDisabled
 		merged.Metadata["disabled"] = true
 		preserveTOSViolationMetadata(current, merged)
+		preserveClaudeAccountOnHoldMetadata(current, merged)
 	} else {
 		merged.Disabled = false
 		if merged.Status == StatusDisabled {
@@ -155,6 +165,7 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 
 		if baseDisabled && !hasNewConcurrentError && !hasActiveCredentialQuota && !hasActiveCooldown {
 			clearTOSViolationMetadata(merged)
+			clearClaudeAccountOnHoldMetadata(merged)
 		}
 
 		if hasNewConcurrentError {
@@ -164,21 +175,25 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			merged.Unavailable = current.Unavailable
 			merged.StatusMessage = current.StatusMessage
 			preserveTOSViolationMetadata(current, merged)
+			preserveClaudeAccountOnHoldMetadata(current, merged)
 		} else if hasActiveCredentialQuota {
 			// Preserve active credential quota
 			merged.Unavailable = current.Unavailable
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
 			preserveTOSViolationMetadata(current, merged)
+			preserveClaudeAccountOnHoldMetadata(current, merged)
 		} else if hasActiveCooldown {
 			// Preserve active cooldown
 			merged.Unavailable = current.Unavailable
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
 			preserveTOSViolationMetadata(current, merged)
+			preserveClaudeAccountOnHoldMetadata(current, merged)
 		} else if (updated.Status == StatusActive || updated.Status == "" || (baseDisabled && !currentDisabled && updated.Status == StatusDisabled)) && (!merged.RequiresSignIn || merged.HasValidAccessToken(now)) && (merged.RejectedAccessToken == "" || authAccessToken(merged) != merged.RejectedAccessToken) {
 			// Successful refresh clears previous auth error and restores active
 			clearTOSViolationMetadata(merged)
+			clearClaudeAccountOnHoldMetadata(merged)
 			merged.Status = StatusActive
 			merged.Unavailable = false
 			merged.StatusMessage = ""
@@ -268,6 +283,22 @@ func preserveTOSViolationMetadata(current, target *Auth) {
 	for _, key := range []string{antigravityTOSViolationMetaKey, antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey} {
 		if val, exists := current.Metadata[key]; exists {
 			target.Metadata[key] = cloneMetadataValue(val)
+		}
+	}
+}
+
+// preserveClaudeAccountOnHoldMetadata restores the persisted account_on_hold
+// disabled_reason marker from current into target while disabled or cooling.
+func preserveClaudeAccountOnHoldMetadata(current, target *Auth) {
+	if current == nil || len(current.Metadata) == 0 || target == nil {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(authMetadataString(current, antigravityTOSDisabledReasonKey)), claudeAccountOnHoldDisabledReason) {
+		if target.Metadata == nil {
+			target.Metadata = make(map[string]any)
+		}
+		if val, exists := current.Metadata[antigravityTOSDisabledReasonKey]; exists {
+			target.Metadata[antigravityTOSDisabledReasonKey] = cloneMetadataValue(val)
 		}
 	}
 }

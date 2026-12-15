@@ -62,7 +62,7 @@ func (m *Manager) FlowControlModelOptions() ([]FlowModelOption, bool) {
 			if info == nil || strings.TrimSpace(info.ID) == "" {
 				continue
 			}
-			requested := rewriteModelForAuth(info.ID, a)
+			requested := RewriteModelForAuth(info.ID, a)
 			alias := m.resolveExecutionAliasResultForRequestedWithRouting(routing, a, requested)
 			upstream := executionAliasPoolModel(a, requested, alias)
 			targets := resolveOpenAICompatUpstreamModelPool(routing.config, a, upstream)

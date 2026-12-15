@@ -63,13 +63,17 @@ func InspectResponsesControls(body []byte) (ResponsesControls, error) {
 			if previousUpdate {
 				return controls, fmt.Errorf("input[%d]: adjacent configuration_update items are not supported", index)
 			}
-			var reasoning struct {
-				Effort string `json:"effort"`
-			}
-			if err := json.Unmarshal(item["reasoning"], &reasoning); err != nil || strings.TrimSpace(reasoning.Effort) == "" {
+			if rawReasoning, hasReasoning := item["reasoning"]; hasReasoning {
+				var reasoning struct {
+					Effort string `json:"effort"`
+				}
+				if err := json.Unmarshal(rawReasoning, &reasoning); err != nil || strings.TrimSpace(reasoning.Effort) == "" {
+					return controls, fmt.Errorf("input[%d]: configuration_update requires a non-empty reasoning.effort string", index)
+				}
+				controls.ConfigurationEffort = strings.ToLower(strings.TrimSpace(reasoning.Effort))
+			} else if len(item) <= 1 {
 				return controls, fmt.Errorf("input[%d]: configuration_update requires a non-empty reasoning.effort string", index)
 			}
-			controls.ConfigurationEffort = strings.ToLower(strings.TrimSpace(reasoning.Effort))
 		case "compaction_trigger":
 			controls.HasCompactionTrigger = true
 			controls.ConfigurationEffort = ""

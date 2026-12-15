@@ -385,6 +385,7 @@ func TestCopilotRoutesOnlyPublishedModels(t *testing.T) {
 				}}
 			}
 			manager := coreauth.NewManager(nil, nil, nil)
+			manager.RegisterExecutor(runtimeexecutor.NewCopilotExecutor(cfg))
 			manager.SetConfig(cfg)
 			manager.SetOAuthModelAlias(cfg.OAuthModelAlias)
 			service := &Service{cfg: cfg, coreManager: manager}
@@ -671,6 +672,50 @@ func TestCopilotRemovedNativeCooldownDoesNotFollowReusedAlias(t *testing.T) {
 	}
 	if state := current.ModelStates[beta]; state != nil && (state.Unavailable || state.Quota.Exceeded) {
 		t.Fatalf("beta inherited cooldown state: %+v", state)
+	}
+}
+
+func TestCopilotRestoreKeepsDistinctPublishedCooldowns(t *testing.T) {
+	for _, alias := range []string{"alpha", "alpha(high)"} {
+		t.Run(alias, func(t *testing.T) {
+			cfg := &config.Config{AuthDir: t.TempDir(), SaveCooldownStatus: true, OAuthModelAlias: map[string][]config.OAuthModelAlias{
+				copilot.Provider: {{Name: "copilot/beta", Alias: alias, Fork: true}},
+			}}
+			manager := coreauth.NewManager(nil, nil, nil)
+			manager.RegisterExecutor(runtimeexecutor.NewCopilotExecutor(cfg))
+			manager.SetConfig(cfg)
+			manager.SetOAuthModelAlias(cfg.OAuthModelAlias)
+			service := &Service{cfg: cfg, coreManager: manager}
+			auth := registerCopilotRoutingTestAuth(t, manager, "", "alpha", "beta")
+			store := service.resolveCooldownStateStore(cfg)
+			service.configureCooldownStateStore(cfg)
+			now := time.Now().UTC()
+			var records []coreauth.CooldownStateRecord
+			for model, deadline := range map[string]time.Time{alias: now.Add(time.Hour), "copilot/alpha": now.Add(10 * time.Minute)} {
+				records = append(records, coreauth.CooldownStateRecord{
+					AuthID: auth.ID, Provider: copilot.Provider, Model: model, UpdatedAt: now, NextRetryAfter: deadline,
+					LastError: &coreauth.Error{HTTPStatus: http.StatusTooManyRequests},
+					Quota:     coreauth.QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: deadline},
+				})
+			}
+			if err := store.Save(t.Context(), records); err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.RestoreCooldownStates(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			restored, _ := manager.GetByID(auth.ID)
+			if !service.refreshModelRegistrationForAuth(restored) {
+				t.Fatal("failed to publish Copilot routes after restore")
+			}
+			current, _ := manager.GetByID(auth.ID)
+			for source, deadline := range map[string]time.Time{"copilot/beta": now.Add(time.Hour), "copilot/alpha": now.Add(10 * time.Minute)} {
+				state := current.ModelStates[source]
+				if state == nil || !state.NextRetryAfter.Equal(deadline) || !registry.GetGlobalRegistry().IsModelSuspendedForClient(auth.ID, source) {
+					t.Errorf("%s: want suspended until %s, got %+v", source, deadline, state)
+				}
+			}
+		})
 	}
 }
 

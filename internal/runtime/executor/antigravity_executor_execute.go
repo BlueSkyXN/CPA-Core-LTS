@@ -216,8 +216,8 @@ func (a *antigravityCitationMetadataAccumulator) merge(cv ojson.Result) {
 // Execute performs a non-streaming request to the Antigravity API.
 func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	if helps.HasResponsesCompactionItem(req.Payload) || helps.HasResponsesCompactionItem(opts.OriginalRequest) {
-		if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, e.Identifier()); errExpand != nil {
-			return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+		if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
+			return resp, compactionExpandError(errExpand)
 		}
 	}
 	if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTrigger(req.Payload) || helps.HasResponsesCompactionTrigger(opts.OriginalRequest) {
@@ -399,6 +399,7 @@ unaryLegLoop:
 					return resp, err
 				}
 			}
+			cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(auth))
 			var errDo error
 			httpResp, errDo = tracedClient.Do(attemptReq)
 			if errDo != nil {
@@ -815,6 +816,16 @@ unaryLegLoop:
 		reporter.PublishFailureWithDetail(ctx, antiDetail, err)
 		return cliproxyexecutor.Response{}, err
 	}
+	if isAntigravityPublicCompaction(ctx) {
+		if errCompaction := validateAntigravityPublicCompactionSummary(converted); errCompaction != nil {
+			err = errCompaction
+			antiDetail := helps.ParseAntigravityUsage(bodyBytes)
+			helps.ApplyGeminiRequestImageConfig(&antiDetail, canonicalTranslated)
+			helps.RecordAPIResponseError(ctx, e.cfg, err)
+			reporter.PublishFailureWithDetail(ctx, antiDetail, err)
+			return cliproxyexecutor.Response{}, err
+		}
+	}
 	if len(replayRequestPayload) == 0 {
 		replayRequestPayload = canonicalTranslated
 	}
@@ -893,11 +904,35 @@ func validateAntigravityCompactionSummaryOutput(payload []byte) error {
 	return nil
 }
 
+func validateAntigravityPublicCompactionSummary(payload []byte) error {
+	if errTools := validateAntigravityCompactionSummaryOutput(payload); errTools != nil {
+		return errTools
+	}
+	if errStatus := helps.ValidateResponsesCompactionSummaryStatus(payload); errStatus != nil {
+		return statusErr{code: http.StatusBadGateway, msg: errStatus.Error()}
+	}
+	if _, errExtract := helps.ExtractAntigravitySummaryText(payload); errExtract != nil {
+		return statusErr{code: http.StatusBadGateway, msg: fmt.Errorf("extract summary: %w", errExtract).Error()}
+	}
+	return nil
+}
+
 func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	replaySessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts)
 	payload := helps.ResponsesCompactionSourcePayload(req, opts)
-	summaryPayload := helps.PrepareAntigravityPublicCompactionSummaryPayload(payload, baseModel)
+	decision := helps.EvaluatePluginCompaction(ctx, e.Identifier(), req, opts, baseModel, payload)
+	if errReject := helps.PluginCompactionRejectionError(decision); errReject != nil {
+		return resp, errReject
+	}
+	if helps.PluginCompactionHasTakeover(decision) {
+		return helps.BuildPluginCompactionResponse(ctx, nil, auth, e.Identifier(), req, opts, baseModel, decision)
+	}
+
+	replaySessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts)
+	summaryPayload, errPrep := helps.PreparePluginOrDefaultCompactionSummaryPayload(payload, baseModel, decision, true)
+	if errPrep != nil {
+		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
+	}
 
 	summaryReq := cliproxyexecutor.Request{
 		Model:    req.Model,
@@ -910,6 +945,7 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 	summaryOpts.OriginalRequest = nil
 	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
+	summaryOpts.CompactionHooks = nil
 
 	summaryResp, errSummary := e.Execute(withAntigravityPublicCompaction(ctx, replaySessionKey), auth, summaryReq, summaryOpts)
 	if errSummary != nil {
@@ -924,13 +960,15 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 	if _, errExtract := antigravityCompactionSummaryText(summaryResp); errExtract != nil {
 		return resp, errExtract
 	}
-	respBytes, errBuild := helps.BuildResponsesCompactionResponseFromSummary(baseModel, summaryResp.Payload)
+	respBytes, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, e.Identifier(), req.Model, baseModel, opts, decision, summaryResp.Payload)
 	if errBuild != nil {
-		return resp, statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
+		errCompaction := statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
+		helps.RecordAPIResponseError(ctx, e.cfg, errCompaction)
+		return resp, errCompaction
 	}
 	return cliproxyexecutor.Response{
 		Payload: respBytes,
-		Headers: summaryResp.Headers,
+		Headers: helps.MergeCompactionHeaders(summaryResp.Headers, decision.Headers),
 	}, nil
 }
 
@@ -1134,6 +1172,7 @@ claudeLegLoop:
 			legUsageRaw          []byte
 			legContinuationToken string
 			legSawContinuation   bool
+			legSawTerminalFinish bool
 			legLastPayload       []byte
 		)
 		legRetried401 := false
@@ -1152,6 +1191,7 @@ claudeLegLoop:
 					return resp, err
 				}
 			}
+			cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(auth))
 			var errDo error
 			httpResp, errDo = tracedClient.Do(attemptReq)
 			if errDo != nil {
@@ -1354,6 +1394,7 @@ claudeLegLoop:
 			legUsageRaw = nil
 			legContinuationToken = ""
 			legSawContinuation = false
+			legSawTerminalFinish = false
 			legLastPayload = nil
 			sseJSON = helps.NewSSEJSONAssembler(streamScannerBuffer)
 			scanner := bufio.NewScanner(httpResp.Body)
@@ -1470,12 +1511,18 @@ claudeLegLoop:
 					if rawUsage := helps.ExtractAntigravityUsageMetadataRaw(payload); len(rawUsage) > 0 {
 						legUsageRaw = rawUsage
 					}
-					tok, isCont := helps.ExtractAntigravityContinuationToken(payload)
-					if tok != "" {
-						legContinuationToken = tok
-					}
-					if isCont {
-						legSawContinuation = true
+					if helps.HasTerminalAntigravityFinishReason(payload) {
+						legSawTerminalFinish = true
+						legSawContinuation = false
+						legContinuationToken = ""
+					} else if !legSawTerminalFinish {
+						tok, isCont := helps.ExtractAntigravityContinuationToken(payload)
+						if tok != "" {
+							legContinuationToken = tok
+						}
+						if isCont {
+							legSawContinuation = true
+						}
 					}
 					if len(legPendingPayload) > 0 && geminiPayloadHasContentParts(payload) {
 						reporter.ObserveResponseModel(legPendingPayload)
@@ -1624,6 +1671,16 @@ claudeLegLoop:
 		helps.ApplyGeminiRequestImageConfig(&antiDetail, canonicalTranslated)
 		reporter.PublishFailureWithDetail(ctx, antiDetail, err)
 		return cliproxyexecutor.Response{}, err
+	}
+	if isAntigravityPublicCompaction(ctx) {
+		if errCompaction := validateAntigravityPublicCompactionSummary(converted); errCompaction != nil {
+			err = errCompaction
+			antiDetail := helps.ParseAntigravityUsage(resp.Payload)
+			helps.ApplyGeminiRequestImageConfig(&antiDetail, canonicalTranslated)
+			helps.RecordAPIResponseError(ctx, e.cfg, err)
+			reporter.PublishFailureWithDetail(ctx, antiDetail, err)
+			return cliproxyexecutor.Response{}, err
+		}
 	}
 	if replayAccumulator != nil {
 		if isNativePassthrough && sawCont {
@@ -1816,9 +1873,23 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 			cand0.ForEach(func(ck, cv ojson.Result) bool {
 				switch ck.String() {
 				case "finishReason", "finish_reason":
-					if cv.String() != "" {
-						finishReason = cv.String()
+					if cv.Type != ojson.String && cv.Type != ojson.Number {
+						break
 					}
+					val := strings.TrimSpace(cv.String())
+					if cv.Type == ojson.Number && cv.Float() == 0 {
+						val = "0"
+					}
+					if val == "" {
+						break
+					}
+					if helps.IsNonTerminalAntigravityFinishReason(val) {
+						if strings.EqualFold(val, "CONTINUATION") && (finishReason == "" || helps.IsNonTerminalAntigravityFinishReason(finishReason)) {
+							finishReason = val
+						}
+						break
+					}
+					finishReason = val
 				case "continuationToken":
 					if frameContToken == "" {
 						if trimmedTok := strings.TrimSpace(cv.String()); trimmedTok != "" {
@@ -1868,7 +1939,11 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 						cv.ForEach(func(ctk, ctv ojson.Result) bool {
 							switch ctk.String() {
 							case "role":
-								role = ctv.String()
+								if ctv.Type == ojson.String {
+									if trimmedRole := strings.TrimSpace(ctv.String()); trimmedRole != "" {
+										role = trimmedRole
+									}
+								}
 							case "parts":
 								partsResult = ctv
 								if !isFallbackRoot {
@@ -2054,8 +2129,12 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 	}
 	if finishReason != "" {
 		_ = templateDoc.Set("candidates.0.finishReason", finishReason)
+	} else {
+		_ = templateDoc.Delete("candidates.0.finishReason")
 	}
-	if continuationToken != "" {
+	if finishReason != "" && !helps.IsNonTerminalAntigravityFinishReason(finishReason) {
+		_ = templateDoc.Delete("candidates.0.continuationToken")
+	} else if continuationToken != "" {
 		_ = templateDoc.Set("candidates.0.continuationToken", continuationToken)
 	}
 	if groundingMetadataRaw != "" && (groundingMetadataNonEmpty || !templateDoc.Get("candidates.0.groundingMetadata").Exists()) {

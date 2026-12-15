@@ -159,9 +159,9 @@ func isManagedClaudeBeta(beta string) bool {
 //	11 mid-conversation-tool-changes-2026-07-01  models accepting a role=system turn, except Sonnet 5
 //	12 inline-tools-2026-09-15            inline tool_addition blocks, or requested
 //	13 advisor-tool-2026-03-01            requests declaring advisor tools or requesting advisor beta
+//	13b tool-provenance-2026-10-26        every non-probe/helper request, or requested
 //	14 thinking-token-count-2026-05-13    every request except quota probes
 //	15 advanced-tool-use-2025-11-20       requests using tool search or another advanced tool-use feature
-//	15b tool-provenance-2026-10-26        every non-probe/helper request, or requested
 //	16 mid-conversation-system-clear-at-2026-08-21  progress-display models, messages with clear_at, or requested
 //	17 effort-2025-11-24                  effort-supporting models with active thinking
 //	18 dangerous-tool-use-2026-09-03      safeguards body, or requested
@@ -238,14 +238,14 @@ func claudeCodeCLIBetasForEntrypoint(body []byte, requested map[string]bool, oau
 	if requested[claudeAdvisorToolBeta] || claudeBodyHasAdvisorTool(body) {
 		betas = append(betas, claudeAdvisorToolBeta)
 	}
+	if (!isQuotaProbe && !isProbeOrHelper) || requested[claudeToolProvenanceBeta] {
+		betas = append(betas, claudeToolProvenanceBeta)
+	}
 	if !isQuotaProbe || requested[claudeThinkingTokenCountBeta] {
 		betas = append(betas, claudeThinkingTokenCountBeta)
 	}
 	if requested[claudeAdvancedToolUseBeta] || claudeBodyUsesAdvancedToolUse(body) {
 		betas = append(betas, claudeAdvancedToolUseBeta)
-	}
-	if (!isQuotaProbe && !isProbeOrHelper) || requested[claudeToolProvenanceBeta] {
-		betas = append(betas, claudeToolProvenanceBeta)
 	}
 	if !claudeUsesLegacySystemReminder(body) && claudeIncludeMidConvClearAt(body, requested) {
 		betas = append(betas, claudeMidConvSystemClearAtBeta)
@@ -807,12 +807,14 @@ func claudePassthroughEntrypoint(body []byte, incomingHeaders http.Header) strin
 	if ep := extractClaudeBillingTagValue(billingText, "cc_entrypoint"); ep != "" {
 		return ep
 	}
-	if ua := helps.HeaderValueCaseInsensitive(incomingHeaders, "User-Agent"); ua != "" {
-		if start := strings.Index(ua, "(external,"); start >= 0 {
-			rest := ua[start+len("(external,"):]
-			if end := strings.IndexByte(rest, ')'); end >= 0 {
-				if ep := strings.TrimSpace(rest[:end]); ep != "" {
-					return ep
+	if ua := strings.TrimSpace(helps.HeaderValueCaseInsensitive(incomingHeaders, "User-Agent")); ua != "" {
+		if _, comment, ok := strings.Cut(ua, "("); ok {
+			if inner, _, okClose := strings.Cut(comment, ")"); okClose {
+				fields := strings.Split(inner, ",")
+				if len(fields) >= 2 && strings.EqualFold(strings.TrimSpace(fields[0]), "external") {
+					if ep := strings.TrimSpace(fields[1]); ep != "" {
+						return ep
+					}
 				}
 			}
 		}
@@ -838,9 +840,9 @@ var claudeFirstPartyBetaCanonicalOrder = []string{
 	claudeMidConvToolChangesBeta,
 	claudeInlineToolsBeta,
 	claudeAdvisorToolBeta,
+	claudeToolProvenanceBeta,
 	claudeThinkingTokenCountBeta,
 	claudeAdvancedToolUseBeta,
-	claudeToolProvenanceBeta,
 	claudeMidConvSystemClearAtBeta,
 	claudeEffortBeta,
 	claudeDangerousToolUseBeta,
@@ -2038,24 +2040,41 @@ func applyClaudeHeadersWithDeviceProfile(
 }
 
 // doClaudeUpstreamRequest is the single send boundary for every Claude upstream
-// call. Folding the wire-casing pass in here makes it structurally impossible
-// for one of the three request paths to drift away from the others, which is
-// exactly how the streaming and non-streaming beta sets diverged before.
-func doClaudeUpstreamRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+// call. Folding the wire-casing and optional gzip compression passes in here
+// makes it structurally impossible for one of the three request paths to drift
+// away from the others, which is exactly how the streaming and non-streaming
+// beta sets diverged before.
+func doClaudeUpstreamRequest(client *http.Client, req *http.Request, body []byte, cfg *config.Config) (*http.Response, error) {
 	applyClaudeWireHeaderCasing(req)
 	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
+	compressedReq := helps.CompressClaudeRequest(req, body, cfg)
+	if compressedReq == nil {
+		return client.Do(req)
+	}
+	resp, errDo := client.Do(compressedReq)
+	if errDo != nil || !helps.ClaudeRejectedRequestEncoding(resp) {
+		return resp, errDo
+	}
+	if resp != nil && resp.Body != nil {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Errorf("claude executor: close rejected compressed response body error: %v", errClose)
+		}
+	}
 	return client.Do(req)
 }
 
 // claudeWireHeaderCasing maps Go's canonical header name to the exact casing
-// Claude Code 2.1.220 puts on the wire. Only the names that differ are listed;
-// the other twelve already survive canonicalisation unchanged.
+// Claude Code puts on the wire. Only the names that differ are listed;
+// the remaining headers already survive canonicalisation unchanged.
 var claudeWireHeaderCasing = map[string]string{
-	"X-Stainless-Os":      "X-Stainless-OS",
-	"Anthropic-Beta":      "anthropic-beta",
-	"Anthropic-Version":   "anthropic-version",
-	"X-App":               "x-app",
-	"X-Client-Request-Id": "x-client-request-id",
+	"X-Stainless-Os":              "X-Stainless-OS",
+	"Anthropic-Beta":              "anthropic-beta",
+	"Anthropic-Version":           "anthropic-version",
+	"X-App":                       "x-app",
+	"X-Claude-Code-Prompt-Id":     "x-claude-code-prompt-id",
+	"X-Claude-Code-Request-Class": "x-claude-code-request-class",
+	"X-Claude-Code-Sandy-Plover":  "x-claude-code-sandy-plover",
+	"X-Client-Request-Id":         "x-client-request-id",
 
 	"Anthropic-Dangerous-Direct-Browser-Access": "anthropic-dangerous-direct-browser-access",
 }
@@ -2328,51 +2347,13 @@ func remapOAuthToolNamesWithBatchedEdits(body []byte, mcpAliases claudeMCPAliasO
 		}
 	}
 
-	// Build one request-specific forward map from declarations. Every client
-	// tool, including typed custom declarations and names resembling Claude
-	// built-ins, gets an MCP alias. Historical references use this same map.
+	// Build one request-specific forward map from top-level tools[] first, then
+	// inline tool_addition definitions, so adding inline tools mid-conversation
+	// never shifts an existing top-level tool alias.
 	tools := ojson.GetBytesNoCopy(body, "tools")
-	forwardMap := make(map[string]string)
-	protectedNames := make(map[string]bool)
+	messages := ojson.GetBytesNoCopy(body, "messages")
 	reservedNames := helps.AugmentClaudeBuiltinToolRegistry(body, nil)
-	if tools.Exists() && tools.IsArray() {
-		tools.ForEach(func(_, tool ojson.Result) bool {
-			name := tool.Get("name").String()
-			if name != "" {
-				reservedNames[strings.Clone(name)] = true
-			}
-			if helps.IsClaudeServerToolType(tool.Get("type").String()) {
-				protectedNames[strings.Clone(name)] = true
-			}
-			return true
-		})
-		passthroughMCPTools := make([]string, 0, 4)
-		tools.ForEach(func(_, tool ojson.Result) bool {
-			if helps.IsClaudeServerToolType(tool.Get("type").String()) {
-				return true
-			}
-			name := strings.Clone(tool.Get("name").String())
-			if name == "" {
-				return true
-			}
-			if helps.IsClaudeMCPToolName(name) {
-				passthroughMCPTools = append(passthroughMCPTools, name)
-				return true
-			}
-			if _, exists := forwardMap[name]; exists {
-				return true
-			}
-			alias, allocated := helps.AllocateClaudeMCPToolAlias(mcpAliases.secret, name, reservedNames)
-			if !allocated {
-				log.Warnf("claude oauth mcp alias: no free alias left for tool %q, forwarding the original name", name)
-				return true
-			}
-			forwardMap[name] = alias
-			reservedNames[alias] = true
-			return true
-		})
-		recordPassthroughMCPTools(recordRename, forwardMap, passthroughMCPTools)
-	}
+	forwardMap, protectedNames := collectClaudeOAuthToolForwardMap(tools, messages, mcpAliases, reservedNames, recordRename)
 
 	rewriteName := func(name string) (string, bool) {
 		if name == "" || protectedNames[name] || helps.IsClaudeMCPToolName(name) {
@@ -2477,7 +2458,6 @@ func remapOAuthToolNamesWithBatchedEdits(body []byte, mcpAliases claudeMCPAliasO
 
 	// 3. Rename tool references in messages while every Result.Index still
 	// points into the original request bytes.
-	messages := ojson.GetBytesNoCopy(body, "messages")
 	validOffsets := true
 	if messages.Exists() && messages.IsArray() {
 		messages.ForEach(func(_, msg ojson.Result) bool {
@@ -2618,47 +2598,9 @@ func remapOAuthToolNamesWithOptionsDoc(doc *ojson.Doc, mcpAliases claudeMCPAlias
 	}
 
 	tools := doc.Get("tools")
-	forwardMap := make(map[string]string)
-	protectedNames := make(map[string]bool)
+	messages := doc.Get("messages")
 	reservedNames := helps.AugmentClaudeBuiltinToolRegistry(nil, nil)
-	if tools.Exists() && tools.IsArray() {
-		tools.ForEach(func(_, tool ojson.Result) bool {
-			name := strings.Clone(tool.Get("name").String())
-			if name != "" {
-				reservedNames[name] = true
-			}
-			if helps.IsClaudeServerToolType(tool.Get("type").String()) {
-				protectedNames[name] = true
-			}
-			return true
-		})
-		passthroughMCPTools := make([]string, 0, 4)
-		tools.ForEach(func(_, tool ojson.Result) bool {
-			if helps.IsClaudeServerToolType(tool.Get("type").String()) {
-				return true
-			}
-			name := strings.Clone(tool.Get("name").String())
-			if name == "" {
-				return true
-			}
-			if helps.IsClaudeMCPToolName(name) {
-				passthroughMCPTools = append(passthroughMCPTools, name)
-				return true
-			}
-			if _, exists := forwardMap[name]; exists {
-				return true
-			}
-			alias, allocated := helps.AllocateClaudeMCPToolAlias(mcpAliases.secret, name, reservedNames)
-			if !allocated {
-				log.Warnf("claude oauth mcp alias: no free alias left for tool %q, forwarding the original name", name)
-				return true
-			}
-			forwardMap[name] = alias
-			reservedNames[alias] = true
-			return true
-		})
-		recordPassthroughMCPTools(recordRename, forwardMap, passthroughMCPTools)
-	}
+	forwardMap, protectedNames := collectClaudeOAuthToolForwardMap(tools, messages, mcpAliases, reservedNames, recordRename)
 
 	rewriteName := func(name string) (string, bool) {
 		if name == "" || protectedNames[name] || helps.IsClaudeMCPToolName(name) {
@@ -2742,7 +2684,6 @@ func remapOAuthToolNamesWithOptionsDoc(doc *ojson.Doc, mcpAliases claudeMCPAlias
 		}
 	}
 
-	messages := doc.Get("messages")
 	if messages.Exists() && messages.IsArray() {
 		messages.ForEach(func(msgIndex, msg ojson.Result) bool {
 			content := msg.Get("content")
@@ -2837,14 +2778,132 @@ func remapOAuthToolNamesWithOptionsLegacy(body []byte, mcpAliases claudeMCPAlias
 	return doc.Bytes(), reverseMap
 }
 
+// collectClaudeOAuthToolForwardMap allocates MCP aliases for top-level tools[]
+// first and then for new client tools declared inline via tool_addition
+// tool_definition blocks. Two-phase allocation guarantees that mid-conversation
+// tool additions never shift existing top-level tool aliases.
+func collectClaudeOAuthToolForwardMap(tools, messages ojson.Result, mcpAliases claudeMCPAliasOptions, reservedNames map[string]bool, recordRename func(original, renamed string)) (map[string]string, map[string]bool) {
+	forwardMap := make(map[string]string)
+	protectedNames := make(map[string]bool)
+	passthroughMCPTools := make([]string, 0, 4)
+
+	// Reserve verbatim inline names (caller-owned MCP tools and server tools)
+	// before allocating any alias so top-level or earlier inline alias
+	// allocation can never collide with an inline tool name.
+	if messages.Exists() && messages.IsArray() {
+		messages.ForEach(func(_, msg ojson.Result) bool {
+			content := msg.Get("content")
+			if !content.Exists() || !content.IsArray() {
+				return true
+			}
+			content.ForEach(func(_, part ojson.Result) bool {
+				if part.Get("type").String() != "tool_addition" || part.Get("tool.type").String() != "tool_definition" {
+					return true
+				}
+				def := part.Get("tool.definition")
+				if !def.IsObject() {
+					return true
+				}
+				name := strings.Clone(def.Get("name").String())
+				if name == "" {
+					return true
+				}
+				if helps.IsClaudeServerToolType(def.Get("type").String()) || helps.IsClaudeMCPToolName(name) {
+					reservedNames[name] = true
+				}
+				return true
+			})
+			return true
+		})
+	}
+
+	if tools.Exists() && tools.IsArray() {
+		tools.ForEach(func(_, tool ojson.Result) bool {
+			name := strings.Clone(tool.Get("name").String())
+			if name != "" {
+				reservedNames[name] = true
+			}
+			if helps.IsClaudeServerToolType(tool.Get("type").String()) {
+				protectedNames[name] = true
+			}
+			return true
+		})
+		tools.ForEach(func(_, tool ojson.Result) bool {
+			if helps.IsClaudeServerToolType(tool.Get("type").String()) {
+				return true
+			}
+			name := strings.Clone(tool.Get("name").String())
+			if name == "" {
+				return true
+			}
+			if helps.IsClaudeMCPToolName(name) {
+				passthroughMCPTools = append(passthroughMCPTools, name)
+				return true
+			}
+			if _, exists := forwardMap[name]; exists {
+				return true
+			}
+			alias, allocated := helps.AllocateClaudeMCPToolAlias(mcpAliases.secret, name, reservedNames)
+			if !allocated {
+				log.Warnf("claude oauth mcp alias: no free alias left for tool %q, forwarding the original name", name)
+				return true
+			}
+			forwardMap[name] = alias
+			reservedNames[alias] = true
+			return true
+		})
+	}
+
+	if messages.Exists() && messages.IsArray() {
+		messages.ForEach(func(_, msg ojson.Result) bool {
+			content := msg.Get("content")
+			if !content.Exists() || !content.IsArray() {
+				return true
+			}
+			content.ForEach(func(_, part ojson.Result) bool {
+				if part.Get("type").String() != "tool_addition" || part.Get("tool.type").String() != "tool_definition" {
+					return true
+				}
+				def := part.Get("tool.definition")
+				if !def.IsObject() || helps.IsClaudeServerToolType(def.Get("type").String()) {
+					return true
+				}
+				name := strings.Clone(def.Get("name").String())
+				if name == "" || protectedNames[name] {
+					return true
+				}
+				if helps.IsClaudeMCPToolName(name) {
+					passthroughMCPTools = append(passthroughMCPTools, name)
+					return true
+				}
+				if _, exists := forwardMap[name]; exists {
+					return true
+				}
+				reservedNames[name] = true
+				alias, allocated := helps.AllocateClaudeMCPToolAlias(mcpAliases.secret, name, reservedNames)
+				if !allocated {
+					log.Warnf("claude oauth mcp alias: no free alias left for inline tool %q, forwarding the original name", name)
+					return true
+				}
+				forwardMap[name] = alias
+				reservedNames[alias] = true
+				return true
+			})
+			return true
+		})
+	}
+
+	recordPassthroughMCPTools(recordRename, forwardMap, passthroughMCPTools)
+	return forwardMap, protectedNames
+}
+
 // claudeToolChangeNamePath returns the path, relative to a mid-conversation
 // tool_addition or tool_removal block, of the tool name that must carry the
-// same MCP alias as tools[]. A tool_reference names a tool declared in tools[];
-// upstream rejects a reference to an undeclared name. A tool_addition can
-// instead carry a tool_definition (inline-tools-2026-09-15) whose definition is
-// a tools[] entry; redefining a declared custom tool replaces it only under the
-// same upstream name. Server tool definitions and MCP connector references keep
-// their names, matching the tools[] rewrite.
+// MCP alias. A tool_reference names a declared tool; upstream rejects a
+// reference to an undeclared name. A tool_addition can instead carry a
+// tool_definition (inline-tools-2026-09-15) that either redefines an existing
+// custom tool or declares a new one inline. Server tool definitions and MCP
+// connector references keep their names, matching the tools[] rewrite.
 func claudeToolChangeNamePath(part ojson.Result) string {
 	switch part.Get("tool.type").String() {
 	case "tool_reference":

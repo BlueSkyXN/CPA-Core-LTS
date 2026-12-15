@@ -362,29 +362,7 @@ func IsAntigravityIncompleteEnvelopeUnexpectedEOF(statusCode int, body []byte) b
 // IsAntigravityHardBillingReason identifies non-retryable billing, credit,
 // spend-cap or tier-quota reasons, not project or access policy denials.
 func IsAntigravityHardBillingReason(reason string) bool {
-	switch strings.ToUpper(strings.TrimSpace(reason)) {
-	case "MONETIZATION_DENIED",
-		"USER_SPEND_CAP_EXCEEDED",
-		"USER_SPEND_CAP_EXHAUSTED",
-		"PREPAID_BALANCE_EXCEEDED",
-		"PREPAID_BALANCE_EXHAUSTED",
-		"PROJECT_SPEND_CAP_EXCEEDED",
-		"PROJECT_SPEND_CAP_EXHAUSTED",
-		"INSUFFICIENT_CREDITS",
-		"INSUFFICIENT_G1_CREDITS_BALANCE",
-		"GEMINI_ENTERPRISE_USER_QUOTA_EXCEEDED",
-		"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED",
-		"CREDITS_EXHAUSTED",
-		"FREE_TIER_LIMIT_EXCEEDED",
-		"FREE_TIER_LIMIT_EXHAUSTED",
-		"BILLING_ACCOUNT_SPEND_CAP_EXCEEDED",
-		"BILLING_ACCOUNT_SPEND_CAP_EXHAUSTED",
-		"BILLING_ACCOUNT_SPEND_LIMIT_EXCEEDED",
-		"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED":
-		return true
-	default:
-		return false
-	}
+	return antigravity.IsAntigravityHardBillingReason(reason)
 }
 
 // HasAntigravityHardBillingReason checks all supported Google RPC error envelopes.
@@ -693,6 +671,17 @@ func classifyAntigravityPolicyReason(raw string) (reason string, credentialTermi
 //
 // TOS_VIOLATION is classified as both credentialTerminal and requestTerminal.
 func ParseAntigravityPolicyError(body []byte) (reason string, credentialTerminal bool, requestTerminal bool) {
+	return parseAntigravityPolicyError(0, body)
+}
+
+// ParseAntigravityPolicyErrorForStatus classifies Antigravity policy errors
+// while excluding refreshable ACCESS_TOKEN_EXPIRED details on HTTP 401 so
+// normal OAuth access-token expiry is not treated as terminal.
+func ParseAntigravityPolicyErrorForStatus(statusCode int, body []byte) (reason string, credentialTerminal bool, requestTerminal bool) {
+	return parseAntigravityPolicyError(statusCode, body)
+}
+
+func parseAntigravityPolicyError(statusCode int, body []byte) (reason string, credentialTerminal bool, requestTerminal bool) {
 	bestPriority := -1
 	bestRequestTerminal := false
 	antigravity.VisitGoogleRPCErrorInfo(body, func(info antigravity.GoogleRPCErrorInfo) {
@@ -703,6 +692,9 @@ func ParseAntigravityPolicyError(body []byte) (reason string, credentialTerminal
 		}
 		matched, credTerm, reqTerm := classifyAntigravityPolicyReason(info.Reason)
 		if matched == "" {
+			return
+		}
+		if statusCode == http.StatusUnauthorized && matched == "ACCESS_TOKEN_EXPIRED" {
 			return
 		}
 		if priority := info.DenialPriority(); priority > bestPriority || (priority == bestPriority && reqTerm && !bestRequestTerminal) {

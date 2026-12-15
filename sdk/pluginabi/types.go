@@ -42,7 +42,16 @@ const (
 	// scheduler.pick.cancel (capabilities.scheduler_pick_cancel), attaches
 	// host_callback_id to scheduler.pick requests, and exposes host.context.done
 	// and host.context.wait host callbacks for observing request cancellation.
-	SchemaVersion uint32 = 11
+	// Version 12 adds plugin compaction takeover via capabilities.compaction_provider
+	// and compaction.compact / compaction.seal / compaction.expand, and includes
+	// Alt on model.route requests.
+	// Version 13 lets response interceptors opt out of receiving OriginalRequest and
+	// RequestBody via response_interceptor_omit_request_bodies and lets stream chunk
+	// interceptors opt out on StreamChunkHeaderInitIndex via
+	// stream_chunk_omit_request_bodies_on_header_init; RequestID, Kind, headers, and
+	// metadata remain populated. Plugins that declare the flags on schema_version < 13
+	// (or do not declare them) still receive the request bodies.
+	SchemaVersion uint32 = 13
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// request bodies on payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3
@@ -76,6 +85,16 @@ const (
 	// SchemaVersionSchedulerPickCancel is the first schema version where a scheduler
 	// plugin may opt into scheduler.pick.cancel push notifications.
 	SchemaVersionSchedulerPickCancel uint32 = 11
+	// SchemaVersionCompaction is the first schema version that supports plugin
+	// compaction summary takeover, sealing, and replay expansion.
+	SchemaVersionCompaction uint32 = 12
+	// SchemaVersionResponseInterceptorOmitRequestBodies is the first schema version where
+	// response interceptors may opt out of receiving OriginalRequest and RequestBody.
+	SchemaVersionResponseInterceptorOmitRequestBodies uint32 = 13
+	// SchemaVersionStreamChunkHeaderInitOmitRequestBodies is the first schema version where
+	// stream chunk interceptors may opt out of receiving OriginalRequest and RequestBody
+	// on StreamChunkHeaderInitIndex calls.
+	SchemaVersionStreamChunkHeaderInitOmitRequestBodies uint32 = 13
 )
 
 const (
@@ -132,6 +151,13 @@ const (
 	MethodResponseInterceptStreamChunk = "response.intercept_stream_chunk"
 
 	MethodWebSocketResponseEvent = "websocket.response_event"
+
+	// MethodCompactionCompact asks a compaction plugin to take over local compaction summary generation.
+	MethodCompactionCompact = "compaction.compact"
+	// MethodCompactionSeal asks a compaction plugin to seal summary text into an opaque capsule.
+	MethodCompactionSeal = "compaction.seal"
+	// MethodCompactionExpand asks a compaction plugin to recognize and expand a custom compaction item on replay.
+	MethodCompactionExpand = "compaction.expand"
 
 	MethodThinkingIdentifier = "thinking.identifier"
 	MethodThinkingApply      = "thinking.apply"

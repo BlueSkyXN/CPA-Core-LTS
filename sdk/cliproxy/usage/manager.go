@@ -156,14 +156,15 @@ const FailureRequestScopedCode = "request_scoped"
 // configured with a cooldown action (stop-and-cooldown or continue-and-cooldown).
 const FailureForceCooldownCode = "force_cooldown"
 
-// Failure holds HTTP failure metadata for an upstream request attempt.
+// Failure carries one execution outcome from the provider to usage sinks and Home.
 type Failure struct {
-	StatusCode int
-	Body       string
-	// Code carries structured failure classification (e.g. FailureStreamTruncatedCode)
-	// across usage sinks so downstream schedulers do not treat locally
-	// synthesized statuses as received upstream refusals.
-	Code string
+	StatusCode      int    `json:"status_code"`
+	Body            string `json:"body"`
+	Code            string `json:"code,omitempty"`
+	CredentialScope bool   `json:"credential_scope,omitempty"`
+	// StateOnly updates credential health after the execution was already counted.
+	StateOnly  bool           `json:"state_only,omitempty"`
+	RetryAfter *time.Duration `json:"retry_after_ns,omitempty"`
 }
 
 // Detail holds the token and structured usage breakdown captured from an upstream response.
@@ -206,6 +207,7 @@ type Detail struct {
 	ToolUsageDetails         *ToolUsageDetails
 	Iterations               *[]IterationUsage
 	CostDetails              *CostDetails
+	Measurements             *[]Measurement
 	Speed                    string
 	InferenceGeo             string
 	UpstreamServiceTier      string
@@ -750,6 +752,7 @@ type Manager struct {
 	queue  []queueItem
 	closed bool
 
+	queueSink Plugin
 	pluginsMu sync.RWMutex
 	plugins   []Plugin
 	named     map[string]int
@@ -803,6 +806,17 @@ func (m *Manager) Register(plugin Plugin) {
 	}
 	m.pluginsMu.Lock()
 	m.plugins = append(m.plugins, plugin)
+	m.pluginsMu.Unlock()
+}
+
+// SetQueueSink attaches the built-in transport for wire records. It forwards
+// late credential feedback even when usage statistics and plugins are disabled.
+func (m *Manager) SetQueueSink(sink Plugin) {
+	if m == nil {
+		return
+	}
+	m.pluginsMu.Lock()
+	m.queueSink = sink
 	m.pluginsMu.Unlock()
 }
 
@@ -876,6 +890,9 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		}
 	}
 	ctx = WithCapturedIdentity(ctx, record.APIKey, record.AccessProvider, record.IsNativeKey)
+	if record.Detail.Measurements != nil {
+		record.Detail.Measurements = MeasurementsPtr(record.Detail.MeasurementSlice())
+	}
 	// ensure worker is running even if Start was not called explicitly
 	m.Start(context.Background())
 	m.mu.Lock()
@@ -920,17 +937,23 @@ func (m *Manager) dequeueLocked() queueItem {
 
 func (m *Manager) dispatch(item queueItem) {
 	m.pluginsMu.RLock()
-	plugins := make([]Plugin, len(m.plugins))
-	copy(plugins, m.plugins)
-	m.pluginsMu.RUnlock()
-	if len(plugins) == 0 {
-		return
+	sinks := make([]Plugin, 0, len(m.plugins)+1)
+	if m.queueSink != nil {
+		sinks = append(sinks, m.queueSink)
 	}
-	for _, plugin := range plugins {
+	if !item.record.Fail.StateOnly {
+		sinks = append(sinks, m.plugins...)
+	}
+	m.pluginsMu.RUnlock()
+	for _, plugin := range sinks {
 		if plugin == nil {
 			continue
 		}
-		safeInvoke(plugin, item.ctx, item.record)
+		delivery := item.record
+		if delivery.Detail.Measurements != nil {
+			delivery.Detail.Measurements = MeasurementsPtr(delivery.Detail.MeasurementSlice())
+		}
+		safeInvoke(plugin, item.ctx, delivery)
 	}
 }
 

@@ -13,17 +13,18 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/singleflight"
 )
 
+var metaRefreshGroup singleflight.Group
+
 var (
 	_ cliproxyauth.ProviderExecutor    = (*MetaExecutor)(nil)
 	_ cliproxyauth.RequestAuthPreparer = (*MetaExecutor)(nil)
 )
-
-var metaRefreshGroup singleflight.Group
 
 // Captured from Muse Code 1.4.14-R7309.1 (build dec7d7497fecdad135ec5835a8161dbc92e55b58)
 // on linux-x86_64. Header parity alone does not satisfy subscription-key
@@ -110,8 +111,13 @@ func (e *MetaExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth,
 	if err := e.PrepareRequest(httpReq, enriched); err != nil {
 		return nil, err
 	}
-	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, enriched, 0)
-	return httpClient.Do(httpReq)
+	_, token := metaCreds(enriched)
+	httpClient := helps.NewMetaHTTPClient(ctx, e.cfg, enriched, token, helps.MetaTransportLaneRelay, 0)
+	resp, errDo := httpClient.Do(httpReq)
+	if errDo == nil && resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		helps.CloseMetaAuthIdleTransports(enriched, token)
+	}
+	return resp, errDo
 }
 
 // Refresh mints an API key from a DCA token if needed.
@@ -135,15 +141,13 @@ func (e *MetaExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*c
 		}
 	}
 
-	sfKey := dcaToken
-	if e.mintURL != "" {
-		sfKey = e.mintURL + "\x00" + dcaToken
+	if e.mintURL == "" {
+		return sdkauth.RefreshMeta(ctx, e.cfg, auth, dcaToken, nil)
 	}
+	sfKey := e.mintURL + "\x00" + dcaToken
 	mintRes, err, _ := metaRefreshGroup.Do(sfKey, func() (any, error) {
 		authSvc := metaauth.NewMetaAuthWithProxyURL(e.cfg, auth.ProxyURL)
-		if e.mintURL != "" {
-			authSvc.SetMintURL(e.mintURL)
-		}
+		authSvc.SetMintURL(e.mintURL)
 		return authSvc.MintAPIKey(ctx, dcaToken)
 	})
 	if err != nil {
@@ -223,7 +227,7 @@ func (e *MetaExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*c
 
 // ShouldPrepareRequestAuth reports true when a Meta auth has a DCA token but no usable API key.
 func (e *MetaExecutor) ShouldPrepareRequestAuth(auth *cliproxyauth.Auth) bool {
-	if auth == nil || cliproxyauth.IsConfigAPIKeyAuth(auth) {
+	if auth == nil || cliproxyauth.IsConfigAPIKeyAuth(auth) || cliproxyauth.IsExplicitAPIKeyAuth(auth) {
 		return false
 	}
 	_, token := metaCreds(auth)
@@ -266,6 +270,12 @@ func (e *MetaExecutor) ensureAuth(ctx context.Context, auth *cliproxyauth.Auth) 
 				msg:  "meta executor: meta-api-key requires a valid API key (DCA tokens require OAuth storage)",
 			}
 		}
+		if cliproxyauth.IsExplicitAPIKeyAuth(auth) {
+			return nil, statusErr{
+				code: http.StatusUnauthorized,
+				msg:  "meta executor: api-key credential requires a valid API key (DCA tokens require OAuth storage)",
+			}
+		}
 		return nil, statusErr{
 			code: http.StatusUnauthorized,
 			msg:  "meta executor: missing API key or access token",
@@ -300,85 +310,9 @@ func (e *MetaExecutor) enrichAuth(auth *cliproxyauth.Auth) *cliproxyauth.Auth {
 	return cloned
 }
 
-func extractDCAToken(a *cliproxyauth.Auth) string {
-	if a == nil || cliproxyauth.IsConfigAPIKeyAuth(a) {
-		return ""
-	}
-	if a.Attributes != nil {
-		if d := strings.TrimSpace(a.Attributes["dca_token"]); d != "" {
-			return d
-		}
-		if t := strings.TrimSpace(a.Attributes["access_token"]); strings.HasPrefix(t, "dca:") {
-			return t
-		}
-	}
-	if a.Metadata != nil {
-		if d, ok := a.Metadata["dca_token"].(string); ok && strings.TrimSpace(d) != "" {
-			return strings.TrimSpace(d)
-		}
-		if t, ok := a.Metadata["access_token"].(string); ok && strings.HasPrefix(strings.TrimSpace(t), "dca:") {
-			return strings.TrimSpace(t)
-		}
-	}
-	if a.Storage != nil {
-		if ms, ok := a.Storage.(*metaauth.MetaTokenStorage); ok && ms != nil {
-			if ms.DCAToken != "" {
-				return ms.DCAToken
-			}
-			if strings.HasPrefix(ms.AccessToken, "dca:") {
-				return ms.AccessToken
-			}
-		}
-	}
-	return ""
-}
+func extractDCAToken(a *cliproxyauth.Auth) string { return sdkauth.MetaDCAToken(a) }
 
-func metaCreds(a *cliproxyauth.Auth) (baseURL, token string) {
-	baseURL = metaauth.DefaultAPIBaseURL
-	if a == nil {
-		return baseURL, ""
-	}
-
-	if a.Attributes != nil {
-		if b := strings.TrimSpace(a.Attributes["base_url"]); b != "" {
-			baseURL = b
-		}
-		if k := strings.TrimSpace(a.Attributes["api_key"]); k != "" && !strings.HasPrefix(k, "dca:") {
-			token = k
-		} else if t := strings.TrimSpace(a.Attributes["access_token"]); t != "" && !strings.HasPrefix(t, "dca:") {
-			token = t
-		}
-	}
-	if a.Metadata != nil {
-		if baseURL == metaauth.DefaultAPIBaseURL {
-			if b, ok := a.Metadata["base_url"].(string); ok && strings.TrimSpace(b) != "" {
-				baseURL = strings.TrimSpace(b)
-			} else if b, ok := a.Metadata["api_base_url"].(string); ok && strings.TrimSpace(b) != "" {
-				baseURL = strings.TrimSpace(b)
-			}
-		}
-		if token == "" {
-			if k, ok := a.Metadata["api_key"].(string); ok && strings.TrimSpace(k) != "" && !strings.HasPrefix(strings.TrimSpace(k), "dca:") {
-				token = strings.TrimSpace(k)
-			} else if t, ok := a.Metadata["access_token"].(string); ok && strings.TrimSpace(t) != "" && !strings.HasPrefix(strings.TrimSpace(t), "dca:") {
-				token = strings.TrimSpace(t)
-			}
-		}
-	}
-	if token == "" && a.Storage != nil {
-		if ms, ok := a.Storage.(*metaauth.MetaTokenStorage); ok && ms != nil {
-			if ms.APIKey != "" {
-				token = ms.APIKey
-			} else if ms.AccessToken != "" && !strings.HasPrefix(ms.AccessToken, "dca:") {
-				token = ms.AccessToken
-			}
-			if ms.BaseURL != "" && baseURL == metaauth.DefaultAPIBaseURL {
-				baseURL = ms.BaseURL
-			}
-		}
-	}
-	return baseURL, token
-}
+func metaCreds(a *cliproxyauth.Auth) (baseURL, token string) { return sdkauth.MetaCredentials(a) }
 
 func parseMetaRetryAfter(statusCode int, errorBody []byte, now time.Time) *time.Duration {
 	if (statusCode != http.StatusTooManyRequests && statusCode != http.StatusNotFound) || len(errorBody) == 0 {

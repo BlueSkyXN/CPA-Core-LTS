@@ -134,6 +134,10 @@ func IsPreparedConfigFromSeed(seed, prepared []byte) bool {
 	if errSeed != nil || errWinner != nil || len(original.docs) == 0 || len(winner.docs) == 0 || winner.cfg.ServerID == "" {
 		return false
 	}
+	// Cleanup can remove a malformed legacy key that would block upload.
+	if _, malformed := inspectConfigSecrets(original.docs); malformed {
+		return false
+	}
 	id := original.cfg.ServerID
 	if id == "" {
 		id = winner.cfg.ServerID
@@ -148,7 +152,7 @@ func IsPreparedConfigFromSeed(seed, prepared []byte) bool {
 		}
 	}
 	rendered, errRender := renderStartupConfig(seed, original.docs, id, hashed, true)
-	return errRender == nil && bytes.Equal(rendered, prepared) && verifyConfigUpload(original.docs, prepared) == nil
+	return errRender == nil && bytes.Equal(rendered, prepared) && verifyConfigUpload(winner.docs) == nil
 }
 
 // VerifyConfigBytesForUpload verifies immutable bytes without rewriting them.
@@ -157,7 +161,7 @@ func VerifyConfigBytesForUpload(data []byte) error {
 	if errParse != nil {
 		return errParse
 	}
-	return verifyConfigUpload(parsed.docs, data)
+	return verifyConfigUpload(parsed.docs)
 }
 
 func prepareStartupConfig(data []byte, parsed *startupConfig, forUpload bool) ([]byte, error) {
@@ -187,16 +191,13 @@ func prepareStartupConfig(data []byte, parsed *startupConfig, forUpload bool) ([
 	if errPrepare != nil {
 		return nil, errPrepare
 	}
-	if errSecret := verifyConfigUpload(parsed.docs, prepared); errSecret != nil {
+	if errSecret := verifyStartupRewrite(parsed.docs, prepared); errSecret != nil {
 		if forUpload {
 			return nil, errSecret
 		}
-		// Do not erase the evidence identifying a retained plaintext value.
-		// Otherwise a subsequent upload could mistake it for an unrelated value.
-		prepared, errPrepare = renderStartupConfig(data, parsed.docs, id, "", false)
-		if errPrepare != nil {
-			return nil, errPrepare
-		}
+		// Preserve references when an override would hide a plaintext setting,
+		// while keeping LTS startup server-id persistence behavior intact.
+		return renderStartupConfig(data, parsed.docs, id, "", false)
 	}
 	return prepared, nil
 }

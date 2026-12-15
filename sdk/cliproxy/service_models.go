@@ -3,8 +3,6 @@ package cliproxy
 import (
 	"context"
 	"errors"
-	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -15,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -90,6 +89,9 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 			excluded = strings.Split(val, ",")
 		}
 	}
+	if !sdkAuth.OAuthProviderEnabled(cfg, provider) {
+		return modelRegistrationResult(s.unregisterModelsForAuthFenced(a, fence))
+	}
 	if handled, err := s.tryRegisterPluginModelsForAuthWithConfigFenced(ctx, cfg, a, fence, provider, authKind, excluded); handled {
 		return err
 	}
@@ -162,29 +164,19 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		}
 	case "codex":
 		if authKind == "apikey" {
-			if entry := resolveConfigCodexKeyForConfig(cfg, a); entry != nil {
-				models = buildCodexConfigModels(entry)
-				excluded = entry.ExcludedModels
+			if !isNonConfigCatalogAuth(a) {
+				if entry := resolveConfigCodexKeyForConfig(cfg, a); entry != nil {
+					models = buildCodexConfigModels(entry)
+					excluded = entry.ExcludedModels
+				}
+			} else {
+				models = buildCodexConfigModels(&config.CodexKey{})
 			}
 			break
 		}
 
-		codexPlanType := ""
-		if a.Attributes != nil {
-			codexPlanType = strings.TrimSpace(a.Attributes["plan_type"])
-		}
-		switch strings.ToLower(codexPlanType) {
-		case "pro":
-			models = registry.GetCodexProModels()
-		case "plus":
-			models = registry.GetCodexPlusModels()
-		case "team", "business", "go":
-			models = registry.GetCodexTeamModels()
-		case "free":
-			models = registry.GetCodexFreeModels()
-		default:
-			models = registry.GetCodexProModels()
-		}
+		models = coreauth.CodexModelsForPlan(a.Attributes["plan_type"],
+			registry.GetCodexProModels, registry.GetCodexPlusModels, registry.GetCodexTeamModels, registry.GetCodexFreeModels)
 	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
 		models = registry.GetKimiModels()
 	case "xai":
@@ -221,6 +213,8 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				applyModelNamespace(model, provider, model.ID, model.ID)
 			}
 		}
+	case constant.GoogleUltra:
+		models = sdkAuth.DefaultOAuthModels(provider)
 	case "meta":
 		models = registry.GetMetaModels()
 		if entry := resolveConfigMetaKeyForConfig(cfg, a); entry != nil {
@@ -292,7 +286,13 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				}
 				return true
 			}
-			if compatCache != nil && compatCache.cfg == cfg {
+			allowConfigCompat := true
+			if a.AuthKind() == coreauth.AuthKindAPIKey {
+				if src := a.AuthSourceKind(); src != "" && src != coreauth.AuthSourceConfig {
+					allowConfigCompat = false
+				}
+			}
+			if allowConfigCompat && compatCache != nil && compatCache.cfg == cfg {
 				if cached, ok := compatCache.lookup(a, compatName); ok {
 					isCompatAuth = true
 					if providerKey == "" {
@@ -316,26 +316,9 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 					return modelRegistrationResult(published)
 				}
 			}
-			if indexed := configEntryForAuthIndex(a, cfg.OpenAICompatibility); indexed != nil && openAICompatMatchesAuth(indexed.Name, indexed.BaseURL, compatName, a) && registerCompat(indexed) {
-				return modelRegistrationResult(published)
-			}
-			var attrBase string
-			if a.Attributes != nil {
-				attrBase = strings.TrimSpace(a.Attributes["base_url"])
-			}
-			if attrBase != "" {
-				for i := range cfg.OpenAICompatibility {
-					compat := &cfg.OpenAICompatibility[i]
-					if openAICompatMatchesAuth(compat.Name, compat.BaseURL, compatName, a) && registerCompat(compat) {
-						return modelRegistrationResult(published)
-					}
-				}
-			} else {
-				for i := range cfg.OpenAICompatibility {
-					compat := &cfg.OpenAICompatibility[i]
-					if strings.EqualFold(strings.TrimSpace(compat.Name), strings.TrimSpace(compatName)) && registerCompat(compat) {
-						return modelRegistrationResult(published)
-					}
+			if allowConfigCompat {
+				if compat := coreauth.ResolveCatalogOpenAICompatConfig(cfg.OpenAICompatibility, a, compatName); compat != nil && registerCompat(compat) {
+					return modelRegistrationResult(published)
 				}
 			}
 			if isCompatAuth {
@@ -494,133 +477,19 @@ func (s *Service) latestAuthForModelRegistration(authID string) (*coreauth.Auth,
 	return auth, true
 }
 
-func configEntryForAuthIndex[T any](auth *coreauth.Auth, entries []T) *T {
-	if auth == nil || auth.AuthSourceKind() != coreauth.AuthSourceConfig || auth.Attributes == nil {
-		return nil
-	}
-	index, errIndex := strconv.Atoi(strings.TrimSpace(auth.Attributes[coreauth.AttributeConfigIndex]))
-	if errIndex != nil || index < 0 || index >= len(entries) {
-		return nil
-	}
-	return &entries[index]
-}
-
-func authHasConfigIndex(auth *coreauth.Auth) bool {
-	if auth == nil || auth.AuthSourceKind() != coreauth.AuthSourceConfig || auth.Attributes == nil {
-		return false
-	}
-	return strings.TrimSpace(auth.Attributes[coreauth.AttributeConfigIndex]) != ""
-}
-
-func authAPIKeyCredentials(auth *coreauth.Auth) (apiKey, baseURL string) {
-	if auth == nil || auth.Attributes == nil {
-		return "", ""
-	}
-	return strings.TrimSpace(auth.Attributes["api_key"]), strings.TrimSpace(auth.Attributes["base_url"])
-}
-
-func configBaseURLsEqual(a, b string) bool {
-	a = strings.TrimSpace(a)
-	b = strings.TrimSpace(b)
-	if a == b {
-		return true
-	}
-	if a == "" || b == "" {
-		return false
-	}
-	parsedA, errA := url.Parse(a)
-	parsedB, errB := url.Parse(b)
-	if errA != nil || errB != nil || parsedA.Scheme == "" || parsedB.Scheme == "" || parsedA.Host == "" || parsedB.Host == "" {
-		return false
-	}
-	return strings.EqualFold(parsedA.Scheme, parsedB.Scheme) &&
-		strings.EqualFold(parsedA.Host, parsedB.Host) &&
-		parsedA.User.String() == parsedB.User.String() &&
-		parsedA.EscapedPath() == parsedB.EscapedPath() &&
-		parsedA.ForceQuery == parsedB.ForceQuery &&
-		parsedA.RawQuery == parsedB.RawQuery &&
-		parsedA.Fragment == parsedB.Fragment
-}
-
-func configAPIKeyMatchesConfigAuth(cfgKey, cfgBase, attrKey, attrBase string) bool {
-	cfgKey = strings.TrimSpace(cfgKey)
-	cfgBase = strings.TrimSpace(cfgBase)
-	if attrKey == "" && attrBase == "" {
-		return false
-	}
-	return cfgKey == attrKey && configBaseURLsEqual(cfgBase, attrBase)
-}
-
-func configAPIKeyMatchesLegacyAuth(cfgKey, cfgBase, attrKey, attrBase string) bool {
-	cfgKey = strings.TrimSpace(cfgKey)
-	cfgBase = strings.TrimSpace(cfgBase)
-	if attrKey != "" && attrBase != "" {
-		return cfgKey == attrKey && configBaseURLsEqual(cfgBase, attrBase)
-	}
-	if attrKey != "" {
-		return cfgKey == attrKey && cfgBase == ""
-	}
-	return attrBase != "" && configBaseURLsEqual(cfgBase, attrBase)
-}
-
-func openAICompatMatchesAuth(entryName, entryBaseURL, expectedName string, auth *coreauth.Auth) bool {
-	entryName = strings.TrimSpace(entryName)
-	expectedName = strings.TrimSpace(expectedName)
-	var attrBase string
-	if auth != nil && auth.Attributes != nil {
-		attrBase = strings.TrimSpace(auth.Attributes["base_url"])
-	}
-	nameMatches := false
-	if entryName != "" && expectedName != "" {
-		nameMatches = strings.EqualFold(entryName, expectedName)
-	} else if entryName == "" && (expectedName == "" || strings.EqualFold(expectedName, "openai-compatibility")) {
-		nameMatches = attrBase != ""
-	}
-	if !nameMatches {
-		return false
-	}
-	if attrBase != "" {
-		return configBaseURLsEqual(entryBaseURL, attrBase)
-	}
-	return true
-}
-
 func (s *Service) resolveConfigClaudeKey(auth *coreauth.Auth) *config.ClaudeKey {
 	return resolveConfigClaudeKeyForConfig(s.currentConfig(), auth)
 }
 
+func isNonConfigCatalogAuth(auth *coreauth.Auth) bool {
+	return auth == nil || (auth.AuthSourceKind() != "" && auth.AuthSourceKind() != coreauth.AuthSourceConfig)
+}
+
 func resolveConfigClaudeKeyForConfig(cfg *config.Config, auth *coreauth.Auth) *config.ClaudeKey {
-	if auth == nil || cfg == nil {
+	if cfg == nil || isNonConfigCatalogAuth(auth) {
 		return nil
 	}
-	attrKey, attrBase := authAPIKeyCredentials(auth)
-	if authHasConfigIndex(auth) {
-		if entry := configEntryForAuthIndex(auth, cfg.ClaudeKey); entry != nil && configAPIKeyMatchesConfigAuth(entry.APIKey, entry.BaseURL, attrKey, attrBase) {
-			return entry
-		}
-		for i := range cfg.ClaudeKey {
-			entry := &cfg.ClaudeKey[i]
-			if configAPIKeyMatchesConfigAuth(entry.APIKey, entry.BaseURL, attrKey, attrBase) {
-				return entry
-			}
-		}
-		return nil
-	}
-	for i := range cfg.ClaudeKey {
-		entry := &cfg.ClaudeKey[i]
-		if configAPIKeyMatchesLegacyAuth(entry.APIKey, entry.BaseURL, attrKey, attrBase) {
-			return entry
-		}
-	}
-	if attrKey != "" {
-		for i := range cfg.ClaudeKey {
-			entry := &cfg.ClaudeKey[i]
-			if strings.TrimSpace(entry.APIKey) == attrKey {
-				return entry
-			}
-		}
-	}
-	return nil
+	return coreauth.ResolveCatalogAPIKeyConfig(cfg.ClaudeKey, auth)
 }
 
 func (s *Service) resolveConfigGeminiKey(auth *coreauth.Auth) *config.GeminiKey {
@@ -628,10 +497,10 @@ func (s *Service) resolveConfigGeminiKey(auth *coreauth.Auth) *config.GeminiKey 
 }
 
 func resolveConfigGeminiKeyForConfig(cfg *config.Config, auth *coreauth.Auth) *config.GeminiKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigCatalogAuth(auth) {
 		return nil
 	}
-	return resolveConfigGeminiKeyEntryForConfig(cfg, auth, cfg.GeminiKey)
+	return coreauth.ResolveCatalogAPIKeyConfig(cfg.GeminiKey, auth)
 }
 
 func (s *Service) resolveConfigInteractionsKey(auth *coreauth.Auth) *config.GeminiKey {
@@ -639,48 +508,10 @@ func (s *Service) resolveConfigInteractionsKey(auth *coreauth.Auth) *config.Gemi
 }
 
 func resolveConfigInteractionsKeyForConfig(cfg *config.Config, auth *coreauth.Auth) *config.GeminiKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigCatalogAuth(auth) {
 		return nil
 	}
-	return resolveConfigGeminiKeyEntryForConfig(cfg, auth, cfg.InteractionsKey)
-}
-
-func (s *Service) resolveConfigGeminiKeyEntry(auth *coreauth.Auth, entries []config.GeminiKey) *config.GeminiKey {
-	return resolveConfigGeminiKeyEntryForConfig(s.currentConfig(), auth, entries)
-}
-
-func resolveConfigGeminiKeyEntryForConfig(cfg *config.Config, auth *coreauth.Auth, entries []config.GeminiKey) *config.GeminiKey {
-	if auth == nil || cfg == nil {
-		return nil
-	}
-	attrKey, attrBase := authAPIKeyCredentials(auth)
-	if authHasConfigIndex(auth) {
-		if entry := configEntryForAuthIndex(auth, entries); entry != nil && configAPIKeyMatchesConfigAuth(entry.APIKey, entry.BaseURL, attrKey, attrBase) {
-			return entry
-		}
-		for i := range entries {
-			entry := &entries[i]
-			if configAPIKeyMatchesConfigAuth(entry.APIKey, entry.BaseURL, attrKey, attrBase) {
-				return entry
-			}
-		}
-		return nil
-	}
-	for i := range entries {
-		entry := &entries[i]
-		if configAPIKeyMatchesLegacyAuth(entry.APIKey, entry.BaseURL, attrKey, attrBase) {
-			return entry
-		}
-	}
-	if attrKey != "" {
-		for i := range entries {
-			entry := &entries[i]
-			if strings.TrimSpace(entry.APIKey) == attrKey && strings.TrimSpace(entry.BaseURL) == "" {
-				return entry
-			}
-		}
-	}
-	return nil
+	return coreauth.ResolveCatalogAPIKeyConfig(cfg.InteractionsKey, auth)
 }
 
 func (s *Service) resolveConfigVertexCompatKey(auth *coreauth.Auth) *config.VertexCompatKey {
@@ -688,37 +519,10 @@ func (s *Service) resolveConfigVertexCompatKey(auth *coreauth.Auth) *config.Vert
 }
 
 func resolveConfigVertexCompatKeyForConfig(cfg *config.Config, auth *coreauth.Auth) *config.VertexCompatKey {
-	if auth == nil || cfg == nil {
+	if cfg == nil || isNonConfigCatalogAuth(auth) {
 		return nil
 	}
-	attrKey, attrBase := authAPIKeyCredentials(auth)
-	if authHasConfigIndex(auth) {
-		if entry := configEntryForAuthIndex(auth, cfg.VertexCompatAPIKey); entry != nil && configAPIKeyMatchesConfigAuth(entry.APIKey, entry.BaseURL, attrKey, attrBase) {
-			return entry
-		}
-		for i := range cfg.VertexCompatAPIKey {
-			entry := &cfg.VertexCompatAPIKey[i]
-			if configAPIKeyMatchesConfigAuth(entry.APIKey, entry.BaseURL, attrKey, attrBase) {
-				return entry
-			}
-		}
-		return nil
-	}
-	for i := range cfg.VertexCompatAPIKey {
-		entry := &cfg.VertexCompatAPIKey[i]
-		if configAPIKeyMatchesLegacyAuth(entry.APIKey, entry.BaseURL, attrKey, attrBase) {
-			return entry
-		}
-	}
-	if attrKey != "" {
-		for i := range cfg.VertexCompatAPIKey {
-			entry := &cfg.VertexCompatAPIKey[i]
-			if strings.TrimSpace(entry.APIKey) == attrKey {
-				return entry
-			}
-		}
-	}
-	return nil
+	return coreauth.ResolveCatalogAPIKeyConfig(cfg.VertexCompatAPIKey, auth)
 }
 
 func (s *Service) resolveConfigCodexKey(auth *coreauth.Auth) *config.CodexKey {
@@ -726,10 +530,10 @@ func (s *Service) resolveConfigCodexKey(auth *coreauth.Auth) *config.CodexKey {
 }
 
 func resolveConfigCodexKeyForConfig(cfg *config.Config, auth *coreauth.Auth) *config.CodexKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigCatalogAuth(auth) {
 		return nil
 	}
-	return resolveConfigCodexStyleKey(auth, cfg.CodexKey)
+	return coreauth.ResolveCatalogAPIKeyConfig(cfg.CodexKey, auth)
 }
 
 func (s *Service) resolveConfigXAIKey(auth *coreauth.Auth) *config.XAIKey {
@@ -737,10 +541,10 @@ func (s *Service) resolveConfigXAIKey(auth *coreauth.Auth) *config.XAIKey {
 }
 
 func resolveConfigXAIKeyForConfig(cfg *config.Config, auth *coreauth.Auth) *config.XAIKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigCatalogAuth(auth) {
 		return nil
 	}
-	return resolveConfigCodexStyleKey(auth, cfg.XAIKey)
+	return coreauth.ResolveCatalogAPIKeyConfig(cfg.XAIKey, auth)
 }
 
 func (s *Service) resolveConfigMetaKey(auth *coreauth.Auth) *config.MetaKey {
@@ -748,44 +552,10 @@ func (s *Service) resolveConfigMetaKey(auth *coreauth.Auth) *config.MetaKey {
 }
 
 func resolveConfigMetaKeyForConfig(cfg *config.Config, auth *coreauth.Auth) *config.MetaKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigCatalogAuth(auth) {
 		return nil
 	}
-	return resolveConfigCodexStyleKey(auth, cfg.MetaKey)
-}
-
-func resolveConfigCodexStyleKey(auth *coreauth.Auth, entries []config.CodexKey) *config.CodexKey {
-	if auth == nil {
-		return nil
-	}
-	attrKey, attrBase := authAPIKeyCredentials(auth)
-	if authHasConfigIndex(auth) {
-		if entry := configEntryForAuthIndex(auth, entries); entry != nil && configAPIKeyMatchesConfigAuth(entry.APIKey, entry.BaseURL, attrKey, attrBase) {
-			return entry
-		}
-		for i := range entries {
-			entry := &entries[i]
-			if configAPIKeyMatchesConfigAuth(entry.APIKey, entry.BaseURL, attrKey, attrBase) {
-				return entry
-			}
-		}
-		return nil
-	}
-	for i := range entries {
-		entry := &entries[i]
-		if configAPIKeyMatchesLegacyAuth(entry.APIKey, entry.BaseURL, attrKey, attrBase) {
-			return entry
-		}
-	}
-	if attrKey != "" {
-		for i := range entries {
-			entry := &entries[i]
-			if strings.TrimSpace(entry.APIKey) == attrKey && strings.TrimSpace(entry.BaseURL) == "" {
-				return entry
-			}
-		}
-	}
-	return nil
+	return coreauth.ResolveCatalogAPIKeyConfig(cfg.MetaKey, auth)
 }
 
 func (s *Service) oauthExcludedModels(provider, authKind string) []string {
@@ -1401,60 +1171,33 @@ func applyOAuthModelAliasForAuth(cfg *config.Config, provider, authKind string, 
 }
 
 func oauthModelAliasesForAuth(cfg *config.Config, channel string, attributes map[string]string) []config.OAuthModelAlias {
-	perAuthAliases := coreauth.OAuthModelAliasesFromAttributes(attributes)
-	if cfg == nil || len(cfg.OAuthModelAlias) == 0 {
-		return perAuthAliases
+	var global []config.OAuthModelAlias
+	if cfg != nil {
+		global = cfg.OAuthModelAlias[channel]
 	}
-	globalAliases := cfg.OAuthModelAlias[channel]
-	if len(perAuthAliases) == 0 {
-		return globalAliases
-	}
-	if len(globalAliases) == 0 {
-		return perAuthAliases
-	}
-	out := make([]config.OAuthModelAlias, 0, len(perAuthAliases)+len(globalAliases))
-	seenAlias := make(map[string]struct{}, len(perAuthAliases)+len(globalAliases))
-	add := func(aliases []config.OAuthModelAlias) {
-		for _, entry := range aliases {
-			alias := strings.TrimSpace(entry.Alias)
-			if alias == "" {
-				continue
-			}
-			key := strings.ToLower(alias)
-			if _, exists := seenAlias[key]; exists {
-				continue
-			}
-			seenAlias[key] = struct{}{}
-			out = append(out, entry)
-		}
-	}
-	add(perAuthAliases)
-	add(globalAliases)
-	return out
+	return coreauth.OAuthModelAliasesForAuth(attributes, global)
+}
+
+type oauthAliasTarget struct {
+	alias       string
+	displayName string
+	fork        bool
 }
 
 func applyOAuthModelAliasEntries(aliases []config.OAuthModelAlias, models []*ModelInfo) []*ModelInfo {
-	type aliasEntry struct {
-		alias       string
-		displayName string
-		fork        bool
-	}
-
-	forward := make(map[string][]aliasEntry, len(aliases))
-	for i := range aliases {
-		name := strings.TrimSpace(aliases[i].Name)
-		alias := strings.TrimSpace(aliases[i].Alias)
-		if name == "" || alias == "" {
-			continue
-		}
-		if name == alias {
+	forward := make(map[string][]oauthAliasTarget, len(aliases))
+	for _, entry := range aliases {
+		name := strings.TrimSpace(entry.Name)
+		alias := strings.TrimSpace(entry.Alias)
+		displayName := strings.TrimSpace(entry.DisplayName)
+		if name == "" || alias == "" || name == alias {
 			continue
 		}
 		key := strings.ToLower(name)
-		forward[key] = append(forward[key], aliasEntry{
+		forward[key] = append(forward[key], oauthAliasTarget{
 			alias:       alias,
-			displayName: strings.TrimSpace(aliases[i].DisplayName),
-			fork:        aliases[i].Fork,
+			displayName: displayName,
+			fork:        entry.Fork,
 		})
 	}
 	if len(forward) == 0 {

@@ -116,6 +116,10 @@ func claudePluginUpstreamError(payload []byte) error {
 // bootstrap/流式 watcher 共享；nil 时退回直接发送（评审 III3：交接窗口内
 // bridge 与 bootstrap watcher 各发一次 CancelExecution）。
 func (a *executorAdapter) translateClaudePluginStream(ctx context.Context, cancel context.CancelFunc, req pluginapi.ExecutorRequest, prepared preparedExecutorCall, reporter *helps.UsageReporter, in <-chan pluginapi.ExecutorStreamChunk, sharedCancelToPlugin func()) <-chan pluginapi.ExecutorStreamChunk {
+	return a.translateClaudePluginStreamWithMeasurements(ctx, cancel, req, prepared, reporter, nil, in, sharedCancelToPlugin)
+}
+
+func (a *executorAdapter) translateClaudePluginStreamWithMeasurements(ctx context.Context, cancel context.CancelFunc, req pluginapi.ExecutorRequest, prepared preparedExecutorCall, reporter *helps.UsageReporter, streamCollector *helps.PluginUsageMeasurementCollector, in <-chan pluginapi.ExecutorStreamChunk, sharedCancelToPlugin func()) <-chan pluginapi.ExecutorStreamChunk {
 	out := make(chan pluginapi.ExecutorStreamChunk)
 	go func() {
 		defer close(out)
@@ -145,6 +149,9 @@ func (a *executorAdapter) translateClaudePluginStream(ctx context.Context, cance
 			}
 			// 转换结果决定统计终态；清理取消不能抢先记成成功或覆盖协议错误。
 			if reporter != nil {
+				if measurements := streamCollector.Finalize(); len(measurements) > 0 {
+					usage.ObserveMeasurements(measurements)
+				}
 				observePluginStreamFailure(&usage, outcome)
 				setPluginUsageProvenance(reporter, &usage)
 				if outcome != nil {
@@ -250,6 +257,13 @@ func (a *executorAdapter) translateClaudePluginStream(ctx context.Context, cance
 						fail(claudePluginConversionError())
 					}
 					return
+				}
+				if len(chunk.UsageMeasurements) > 0 {
+					if streamCollector != nil {
+						streamCollector.Observe(a.pluginID, chunk.UsageMeasurements)
+					} else if measurements := helps.NormalizePluginUsageMeasurements(a.pluginID, chunk.UsageMeasurements); len(measurements) > 0 {
+						usage.ObserveMeasurements(measurements)
+					}
 				}
 				if chunk.Err != nil {
 					fail(chunk.Err)

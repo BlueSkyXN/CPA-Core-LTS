@@ -61,11 +61,26 @@ func pluginExecutorUsageDetail(format sdktranslator.Format, payload []byte) core
 // formalPluginStreamUsage 由单个流协程观察原始用量，按最终交付结果发布统计。
 type formalPluginStreamUsage struct {
 	reporter   *helps.UsageReporter
+	pluginID   string
+	collector  *helps.PluginUsageMeasurementCollector
 	format     sdktranslator.Format
 	buffer     helps.StreamUsageBuffer
 	lineBuffer []byte
 	sawPayload bool
 	settled    bool // Set by the single observer before handing final accounting to delivery.
+}
+
+func (u *formalPluginStreamUsage) observeMeasurements(items []pluginapi.UsageMeasurement) {
+	if len(items) == 0 {
+		return
+	}
+	if u.collector != nil {
+		u.collector.Observe(u.pluginID, items)
+		return
+	}
+	if measurements := helps.NormalizePluginUsageMeasurements(u.pluginID, items); len(measurements) > 0 {
+		u.buffer.ObserveMeasurements(measurements)
+	}
 }
 
 func (u *formalPluginStreamUsage) observe(payload []byte) {
@@ -148,6 +163,9 @@ func (u *formalPluginStreamUsage) publish(ctx context.Context, err error) {
 }
 
 func (u *formalPluginStreamUsage) publishResult(ctx context.Context, err error) {
+	if measurements := u.collector.Finalize(); len(measurements) > 0 {
+		u.buffer.ObserveMeasurements(measurements)
+	}
 	if err == nil && !u.sawPayload {
 		err = emptyFormalPluginStreamError()
 	}
@@ -164,12 +182,16 @@ func (u *formalPluginStreamUsage) publishResult(ctx context.Context, err error) 
 }
 
 func observeFormalPluginStreamUsage(ctx context.Context, reporter *helps.UsageReporter, format sdktranslator.Format, in <-chan pluginapi.ExecutorStreamChunk) <-chan pluginapi.ExecutorStreamChunk {
-	return observeFormalPluginStreamUsageWithCancel(ctx, reporter, format, in, nil)
+	return observeFormalPluginStreamUsageWithMeasurements(ctx, reporter, "", nil, format, in, nil)
 }
 
 // observeFormalPluginStreamUsageWithCancel 在 usage 结算完成后释放派生的执行 ctx
 // （cancelStream）。直通分支没有转换协程，观察协程就是最后一个持有者。
 func observeFormalPluginStreamUsageWithCancel(ctx context.Context, reporter *helps.UsageReporter, format sdktranslator.Format, in <-chan pluginapi.ExecutorStreamChunk, cancelStream context.CancelFunc) <-chan pluginapi.ExecutorStreamChunk {
+	return observeFormalPluginStreamUsageWithMeasurements(ctx, reporter, "", nil, format, in, cancelStream)
+}
+
+func observeFormalPluginStreamUsageWithMeasurements(ctx context.Context, reporter *helps.UsageReporter, pluginID string, collector *helps.PluginUsageMeasurementCollector, format sdktranslator.Format, in <-chan pluginapi.ExecutorStreamChunk, cancelStream context.CancelFunc) <-chan pluginapi.ExecutorStreamChunk {
 	if reporter == nil {
 		if cancelStream != nil {
 			// 没有 usage 可结算，观察协程不启动；同步释放派生 ctx。
@@ -189,7 +211,13 @@ func observeFormalPluginStreamUsageWithCancel(ctx context.Context, reporter *hel
 		ctx = context.Background()
 	}
 	if in == nil {
-		reporter.PublishFailure(ctx, emptyFormalPluginStreamError())
+		measurements := collector.Finalize()
+		emptyErr := emptyFormalPluginStreamError()
+		if len(measurements) > 0 {
+			reporter.PublishFailureWithDetail(ctx, coreusage.Detail{Measurements: coreusage.MeasurementsPtr(measurements)}, emptyErr)
+		} else {
+			reporter.PublishFailure(ctx, emptyErr)
+		}
 		if cancelStream != nil {
 			cancelStream()
 		}
@@ -200,7 +228,7 @@ func observeFormalPluginStreamUsageWithCancel(ctx context.Context, reporter *hel
 	out := make(chan pluginapi.ExecutorStreamChunk)
 	go func() {
 		defer close(out)
-		usage := formalPluginStreamUsage{reporter: reporter, format: format}
+		usage := formalPluginStreamUsage{reporter: reporter, pluginID: pluginID, collector: collector, format: format}
 		var streamErr error
 		defer func() {
 			usage.publish(ctx, streamErr)
@@ -216,10 +244,16 @@ func observeFormalPluginStreamUsageWithCancel(ctx context.Context, reporter *hel
 				if !ok {
 					return
 				}
+				if len(chunk.UsageMeasurements) > 0 {
+					usage.observeMeasurements(chunk.UsageMeasurements)
+				}
 				if chunk.Err != nil {
 					streamErr = chunk.Err
 					usage.publish(ctx, streamErr)
 				} else {
+					if len(chunk.Payload) == 0 && len(chunk.UsageMeasurements) > 0 {
+						continue
+					}
 					usage.observe(chunk.Payload)
 				}
 				if !sendExecutorPluginStreamChunk(ctx, out, chunk) || streamErr != nil {

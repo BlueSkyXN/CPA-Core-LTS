@@ -764,7 +764,7 @@ func (m *Manager) buildCodexContinuityCandidates(
 		if weightedSelection && authWeight(candidate) <= 0 {
 			continue
 		}
-		if applyRetryRoundExclusions && retryRound > 0 && effectiveRequestRetryLimit(candidate, defaultRequestRetry) < retryRound {
+		if applyRetryRoundExclusions && !RequestRetryRoundAllowed(candidate, retryRound, defaultRequestRetry) {
 			continue
 		}
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
@@ -784,7 +784,7 @@ func (m *Manager) buildCodexContinuityCandidates(
 			Priority:   authPriority(candidate),
 			Status:     string(candidate.Status),
 			InCooldown: blocked && reason == blockReasonCooldown,
-			Attributes: schedulerSafeAttributes(candidate.Attributes),
+			Attributes: SchedulerSafeAttributes(candidate.Attributes),
 		}
 		if item.InCooldown {
 			item.CooldownReason = continuityCooldownReason(candidate, checkModel)
@@ -893,7 +893,7 @@ func (m *Manager) evaluatePreOutputStreamQuotaGate(
 		}
 	}
 	if unpin {
-		clonedMeta := cloneMetadataMap(opts.Metadata)
+		clonedMeta := CloneMetadata(opts.Metadata)
 		delete(clonedMeta, cliproxyexecutor.PinnedAuthMetadataKey)
 		opts.Metadata = clonedMeta
 		if strings.TrimSpace(failedAuthID) != "" {
