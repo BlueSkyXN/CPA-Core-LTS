@@ -9,7 +9,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PROVIDERS = ("codebuddy", "copilot", "qoder", "zcode-coding-plan")
+PROVIDERS = ("codebuddy", "copilot", "ollama-cloud", "qoder", "zcode-coding-plan")
 
 
 def library_stem(provider: str) -> str:

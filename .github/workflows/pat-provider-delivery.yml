@@ -7,6 +7,7 @@ on:
       - 'docker-compose.pat-providers.yml'
       - 'examples/plugin/codebuddy/**'
       - 'examples/plugin/copilot/**'
+      - 'examples/plugin/ollama-cloud/**'
       - 'examples/plugin/qoder/**'
       - 'examples/plugin/zcode-coding-plan/**'
       - '.dockerignore'
@@ -75,6 +76,10 @@ jobs:
           node-version: '24.14.0'
       - name: Native provider regression tests
         run: |
+          if test -f examples/plugin/ollama-cloud/go/go.mod; then
+            (cd examples/plugin/ollama-cloud/go && go test -race ./... && go vet ./...)
+            python3 examples/plugin/ollama-cloud/test_cpa.py
+          fi
           (cd examples/plugin/qoder/go && go test -count=1 ./... && go test -race -count=1 ./... && go vet ./...)
           (cd examples/plugin/copilot/go && go test -count=1 ./... && go test -race -count=1 ./... && go vet ./...)
           (cd examples/plugin/codebuddy/go && go test -race -count=1 ./... && go vet ./...)
@@ -128,7 +133,10 @@ jobs:
           import zipfile
           from pathlib import Path
           bundle = json.loads(Path("pat-provider-bundle.json").read_text())
-          assert set(bundle["plugins"]) == {"codebuddy", "copilot", "qoder", "zcode-coding-plan"}
+          expected = {"codebuddy", "copilot", "qoder", "zcode-coding-plan"}
+          if Path("../examples/plugin/ollama-cloud/go/go.mod").is_file():
+              expected.add("ollama-cloud")
+          assert set(bundle["plugins"]) == expected
           assert set(bundle["assets"]) == {path.name for path in Path(".").glob("*.zip")}
           for asset in bundle["assets"]:
               if asset.startswith("zcode-coding-plan_"):
@@ -179,12 +187,16 @@ jobs:
           gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null
           source_commit="$(git rev-parse HEAD)"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          expected_plugins='["codebuddy","copilot","qoder","zcode-coding-plan"]'
+          if test -f examples/plugin/ollama-cloud/go/go.mod; then
+            expected_plugins='["codebuddy","copilot","ollama-cloud","qoder","zcode-coding-plan"]'
+          fi
           for arch in amd64 arm64; do
             dir="artifacts/pat-provider-${arch}"
             test "$(jq -r .core_commit "$dir/pat-provider-bundle-${arch}.json")" = "$source_commit"
             test "$(jq -r .core_version "$dir/pat-provider-bundle-${arch}.json")" = "$RELEASE_TAG"
             test "$(jq -r .platform "$dir/pat-provider-bundle-${arch}.json")" = "linux/${arch}"
-            jq -e '.plugins | keys == ["codebuddy", "copilot", "qoder", "zcode-coding-plan"]' "$dir/pat-provider-bundle-${arch}.json" >/dev/null
+            jq -e --argjson expected "$expected_plugins" '.plugins | keys == $expected' "$dir/pat-provider-bundle-${arch}.json" >/dev/null
             coding_plan_version="$(jq -r '.plugins["zcode-coding-plan"]' "$dir/pat-provider-bundle-${arch}.json")"
             test -f "$dir/zcode-coding-plan_${coding_plan_version}_linux_${arch}.zip"
             (cd "$dir" && sha256sum -c "provider-checksums-${arch}.txt")
