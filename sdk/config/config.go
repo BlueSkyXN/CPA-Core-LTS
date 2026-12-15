@@ -17,6 +17,13 @@ type RoutingConfig = internalconfig.RoutingConfig
 type AutoModelConfig = internalconfig.AutoModelConfig
 
 type Config = internalconfig.Config
+type AntigravityConfig = internalconfig.AntigravityConfig
+
+const (
+	AntigravityAICodeEndpointModeV1Internal = internalconfig.AntigravityAICodeEndpointModeV1Internal
+	AntigravityAICodeEndpointModeAuto       = internalconfig.AntigravityAICodeEndpointModeAuto
+	AntigravityAICodeEndpointModeV1Alpha    = internalconfig.AntigravityAICodeEndpointModeV1Alpha
+)
 
 type ModelCatalogs = internalconfig.ModelCatalogs
 
@@ -112,4 +119,24 @@ func GroupLegacyKeys(keys *yaml.Node, provider string) *yaml.Node {
 // IsAllowedV8GroupField reports whether a provider accepts this inherited field.
 func IsAllowedV8GroupField(provider, field string) bool {
 	return internalconfig.IsAllowedV8GroupField(provider, field)
+}
+
+// FormatSortedHeaders returns the stable identity component used by config credentials.
+func FormatSortedHeaders(headers map[string]string) string {
+	return internalconfig.FormatSortedHeaders(headers)
+}
+
+// NormalizeExcludedModels applies the server's exclusion pattern rules.
+func NormalizeExcludedModels(models []string) []string {
+	return internalconfig.NormalizeExcludedModels(models)
+}
+
+// NormalizeOAuthExcludedModels applies the server's per-provider exclusion rules.
+func NormalizeOAuthExcludedModels(entries map[string][]string) map[string][]string {
+	return internalconfig.NormalizeOAuthExcludedModels(entries)
+}
+
+// DefaultCredentialBaseURL resolves an omitted endpoint for a stored credential.
+func DefaultCredentialBaseURL(provider string) string {
+	return internalconfig.DefaultCredentialBaseURL(provider)
 }
