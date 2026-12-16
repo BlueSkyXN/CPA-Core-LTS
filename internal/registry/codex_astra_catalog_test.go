@@ -24,7 +24,7 @@ func TestEmbeddedAstraCatalogRetainsNativeInstructions(t *testing.T) {
 		if !ok || !mok || !tok || len(instructions) < 1000 || len(template) < 1000 || !strings.Contains(template, "based on GPT-6") {
 			t.Fatal("native Astra instructions missing or replaced by an old model template")
 		}
-		if err := validateCodexClientModel(model); err != nil {
+		if err := ValidateCodexClientModelsJSON(testCodexClientCatalog(t, model)); err != nil {
 			t.Fatal(err)
 		}
 		return

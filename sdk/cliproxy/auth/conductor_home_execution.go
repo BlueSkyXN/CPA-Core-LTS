@@ -553,6 +553,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			result.RefreshToken = authRefreshToken(preparedAuth)
 
 			result.SkipQuotaObservation = countTokens
+			result.startedAt = startHomeExec
 			if errExecute == nil {
 				m.reportHomeResult(execCtx, result, preparedAuth)
 				releaseAttempt()

@@ -13,7 +13,8 @@ import (
 func init() {
 	sdktranslator.RegisterRequestEnvelope(sdktranslator.FormatOpenAIResponse, sdktranslator.FormatOpenAI, func(ctx context.Context, req sdktranslator.RequestEnvelope) sdktranslator.RequestEnvelope {
 		inline, _ := ctx.Value(common.InlineChatToolMediaKey{}).(bool)
-		req.Body, req.Err = convertOpenAIResponsesRequestToOpenAIChatCompletions(req.Model, req.Body, req.Stream, inline)
+		separate, _ := ctx.Value(common.SeparateChatToolMediaKey{}).(bool)
+		req.Body, req.Err = convertResponsesToChatWithMedia(req.Model, req.Body, req.Stream, inline, separate)
 		return req
 	})
 	translator.Register(

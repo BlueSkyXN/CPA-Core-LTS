@@ -34,13 +34,22 @@ All paths below are relative to `/v8/management`.
 | Path | Methods | Description |
 | --- | --- | --- |
 | `/config` | GET, PUT, PATCH | Read, replace, or merge the complete configuration as JSON. |
-| `/config.yaml` | GET, PUT | Read or replace the complete configuration as YAML. |
+| `/config.yaml` | GET, PUT | Read or replace the complete configuration as YAML. Pass `?raw=true` on GET to read the exact stored file bytes untouched. |
 | `/config/<section>/<field>` | GET, PUT, PATCH, DELETE | Read or modify a section or field using its path in the v8 tree. |
 
 GET renders the persisted configuration in the v8 layout without migrating the
-file or adding omitted runtime defaults. Successful v8 configuration writes save
-the latest layout; reads and rejected writes leave the file unchanged.
-Historical v8 paths and request bodies remain accepted as aliases.
+file or adding omitted runtime defaults. Pass `raw=true` (or `raw=1`) to
+`GET /config.yaml` to return the exact stored configuration file bytes without
+v8 projection, migration, comment rewriting, or YAML re-encoding. Successful v8
+configuration writes save the latest layout; reads and rejected writes leave the
+file unchanged. Historical v8 paths and request bodies remain accepted as
+aliases.
+
+Both projected and raw YAML GETs advertise `X-CPA-Config-Raw: 1` and
+`X-CPA-Codex-Video: 1` to cross-origin clients. Check these before offering
+an exact file download or editing `multimedia.codex-video`. The latter header
+indicates support, independently of whether video reads are enabled. Treat a
+raw download as sensitive because it may contain credentials.
 
 `server.server-id` is a nonzero, hyphenated UUID. Successful v8 writes trim and
 lowercase an explicit UUID. If the resulting identity is missing, null, blank,
@@ -217,6 +226,13 @@ retain the corresponding business operation's fields.
 | `/plugins/store` | GET | List the plugin store (supports optional `?refresh=true` to bypass cached release checks). |
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
+
+`GET /v8/management/plugins` includes the host's `plugin_abi_version` (native
+library ABI) and `plugin_schema_version` (maximum RPC schema). Registered
+entries include their negotiated `schema_version` and the boolean
+`supports_session_binding_advisor`. This describes a declared capability.
+Full schedulers take precedence over advisory selection. The deprecated v0
+route omits these fields.
 
 ## Credential model aliases
 

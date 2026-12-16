@@ -152,16 +152,14 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 	type modelInfoAlias ModelInfo
 	aux := struct {
 		*modelInfoAlias
-		SupportsDecisions          bool                `json:"supports_decisions"`
-		NativeCapabilities         *NativeCapabilities `json:"native_capabilities"`
-		SupportConfigurationUpdate bool                `json:"support_configuration_update"`
+		SupportsDecisions  bool                `json:"supports_decisions"`
+		NativeCapabilities *NativeCapabilities `json:"native_capabilities"`
 	}{modelInfoAlias: (*modelInfoAlias)(m)}
 	if errUnmarshal := json.Unmarshal(data, &aux); errUnmarshal != nil {
 		return errUnmarshal
 	}
 	m.SupportsDecisions = aux.SupportsDecisions
 	m.NativeCapabilities = aux.NativeCapabilities
-	m.SupportConfigurationUpdate = aux.SupportConfigurationUpdate
 	return nil
 }
 
@@ -355,6 +353,10 @@ func LookupModelInfo(modelID string, provider ...string) *ModelInfo {
 		}
 	}
 	info := lookupStaticModelInfo(modelID, nil)
+	if p != "" && info != nil {
+		// Shared model metadata cannot grant another provider's Responses capability.
+		info.SupportConfigurationUpdate = false
+	}
 	if p == "codex" {
 		return applyCodexCompatibility(info)
 	}

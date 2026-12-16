@@ -19,7 +19,8 @@ type responsesToolMediaTracker struct {
 	matchedOutputsPending int
 	outputCounts          map[string]int
 	deferredMessages      [][]byte
-	pendingToolMedia      [][][]byte
+	mediaByKey            map[responsesToolMediaKey]responsesToolMediaRelayGroup
+	toolOccurrences       map[string]int
 	toolMedia             chatToolMediaMode
 }
 
@@ -136,21 +137,6 @@ func (t *responsesToolMediaTracker) flushDeferredMessages(appendMessage func([]b
 	t.deferredMessages = t.deferredMessages[:0]
 }
 
-func (t *responsesToolMediaTracker) flushPendingToolMedia(appendRegularMessage func([]byte) int) {
-	for _, parts := range t.pendingToolMedia {
-		userDoc := ojson.NewDocString(`{"role":"user","content":[]}`)
-		translatorcommon.SetRawArrayItemsDoc(userDoc, "content", parts)
-		appendRegularMessage(userDoc.Bytes())
-	}
-	t.pendingToolMedia = nil
-}
-
-func (t *responsesToolMediaTracker) flushBeforeItem(itemType string, appendRegularMessage func([]byte) int) {
-	if itemType != "function_call_output" && itemType != "custom_tool_call_output" && t.matchedOutputsPending == 0 {
-		t.flushPendingToolMedia(appendRegularMessage)
-	}
-}
-
 func (t *responsesToolMediaTracker) handleToolOutput(
 	itemType string,
 	item ojson.Result,
@@ -171,9 +157,6 @@ func (t *responsesToolMediaTracker) handleToolOutput(
 	var errOut error
 	completeGroup, awaiting := t.awaitingToolOutputs[callID]
 	if !awaiting {
-		if t.matchedOutputsPending == 0 {
-			t.flushPendingToolMedia(appendRegularMessage)
-		}
 		// Orphan outputs (empty call_id or no matching assistant
 		// tool_calls, e.g. Codex send_message_to_thread cards) must
 		// not become tool messages. Emit as user text instead.
@@ -185,19 +168,28 @@ func (t *responsesToolMediaTracker) handleToolOutput(
 		if completeGroup {
 			t.matchedOutputsPending--
 		}
+		if t.toolOccurrences == nil {
+			t.toolOccurrences = make(map[string]int)
+		}
+		occ := t.toolOccurrences[callID]
+		t.toolOccurrences[callID]++
 		if output := item.Get("output"); output.Exists() {
 			fileParts, errToolOut := setContent(toolMessageDoc, output, t.toolMedia)
 			if errToolOut != nil {
 				errOut = errToolOut
 			}
 			if len(fileParts) > 0 {
-				t.pendingToolMedia = append(t.pendingToolMedia, fileParts)
+				if t.mediaByKey == nil {
+					t.mediaByKey = make(map[responsesToolMediaKey]responsesToolMediaRelayGroup)
+				}
+				t.mediaByKey[responsesToolMediaKey{callID: callID, occurrence: occ}] = responsesToolMediaRelayGroup{
+					callID: callID, items: fileParts, complete: completeGroup,
+				}
 			}
 		}
 		appendMessage(toolMessageDoc.Bytes())
 	}
 	if len(t.awaitingToolOutputs) == 0 || (completeGroup && t.matchedOutputsPending == 0) {
-		t.flushPendingToolMedia(appendRegularMessage)
 		t.flushDeferredMessages(appendMessage)
 	}
 	return errOut
@@ -212,25 +204,4 @@ func (t *responsesToolMediaTracker) extraAmbiguousIDs() []string {
 		extraAmbiguous = append(extraAmbiguous, id)
 	}
 	return extraAmbiguous
-}
-
-func relayChatToolOutputImages(structuredContent ojson.Result, mode chatToolMediaMode) ([][]byte, [][]byte) {
-	relayImages := mode == relayToolFiles
-	contentItems := make([][]byte, 0, len(structuredContent.Array()))
-	relayItems := make([][]byte, 0, 2)
-	for _, item := range structuredContent.Array() {
-		if itemType := item.Get("type").String(); relayImages && (itemType == "image_url" || itemType == "input_image") {
-			if relayPart := chatToolOutputContentPart(item, mode); relayPart != nil {
-				relayItems = append(relayItems, relayPart)
-				continue
-			}
-		}
-		contentItems = append(contentItems, chatToolOutputContentPart(item, mode))
-	}
-	if len(relayItems) > 0 {
-		contentItems = append(contentItems, []byte(`{"type":"text","text":"[Tool images are included in a following user message.]"}`))
-		notice := []byte(`{"type":"text","text":"Images returned by the preceding tool call(s):"}`)
-		relayItems = append([][]byte{notice}, relayItems...)
-	}
-	return contentItems, relayItems
 }

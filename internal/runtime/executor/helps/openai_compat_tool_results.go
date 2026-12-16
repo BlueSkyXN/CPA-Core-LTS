@@ -10,9 +10,14 @@ import (
 )
 
 const (
-	openAIToolResultImageOmittedText = "[image omitted: unsupported by upstream]"
-	claudeToolResultImageRelayNotice = "Images returned by the preceding tool call(s):"
-	claudeToolResultImagePlaceholder = "[Tool returned image content; the images follow in the next user message.]"
+	openAIToolResultImageOmittedText    = "[image omitted: unsupported by upstream]"
+	claudeToolResultImageRelayNotice    = "Images returned by the preceding tool call(s):"
+	claudeToolResultMediaRelayNotice    = "Media returned by the preceding tool call(s):"
+	claudeToolResultDocumentRelayNotice = "Documents returned by the preceding tool call(s):"
+	claudeToolResultImagePlaceholder    = "[Tool returned image content; the images follow in the next user message.]"
+	claudeToolResultMediaPlaceholder    = "[Tool returned media content; the attachments follow in the next user message.]"
+	claudeToolResultDocumentPlaceholder = "[Tool returned document content; the documents follow in the next user message.]"
+	toolResultRelayAttributionPrefix    = "Tool call "
 )
 
 // ShouldNormalizeOpenAIToolResultsForModel reports whether the selected model
@@ -84,46 +89,155 @@ func NormalizeOpenAIToolResultsTextOnlyDoc(doc *ojson.Doc) bool {
 		case "user":
 			content := msg.Get("content")
 			if content.IsArray() {
-				var remainingParts []string
-				hasRelayNotice := false
-				hasImages := false
+				parts := content.Array()
+				noticeIdx := -1
+				noticeAllowsFiles := false
+				for idx, part := range parts {
+					if !part.IsObject() || part.Get("type").String() != "text" {
+						continue
+					}
+					noticeText := part.Get("text").String()
+					if noticeText == claudeToolResultImageRelayNotice || noticeText == claudeToolResultMediaRelayNotice {
+						noticeIdx = idx
+						noticeAllowsFiles = noticeText == claudeToolResultMediaRelayNotice
+						break
+					}
+				}
 
-				content.ForEach(func(_, part ojson.Result) bool {
-					if part.IsObject() {
-						if part.Get("type").String() == "text" && part.Get("text").String() == claudeToolResultImageRelayNotice {
-							hasRelayNotice = true
-							return true
+				hasImages := false
+				for _, part := range parts {
+					if isOpenAIImageToolResultPart(part) {
+						hasImages = true
+						break
+					}
+				}
+
+				if noticeIdx >= 0 && hasImages {
+					precedingToolIndices := make(map[string][]int)
+					precedingToolCount := 0
+					for j := i - 1; j >= 0; j-- {
+						if omitted[j] {
+							continue
 						}
-						if isOpenAIImageToolResultPart(part) {
-							hasImages = true
-							return true
+						if rawList[j].Get("role").String() != "tool" {
+							break
+						}
+						precedingToolCount++
+						if cid := rawList[j].Get("tool_call_id").String(); cid != "" {
+							precedingToolIndices[cid] = append(precedingToolIndices[cid], j)
 						}
 					}
-					remainingParts = append(remainingParts, part.Raw)
-					return true
-				})
 
-				if hasRelayNotice && hasImages {
-					if !replacedPlaceholderInCurrentTurn {
+					remainingParts := make([]string, 0, len(parts))
+					for idx := 0; idx < noticeIdx; idx++ {
+						if isOpenAIImageToolResultPart(parts[idx]) {
+							remainingParts = append(remainingParts, `{"type":"text","text":"`+openAIToolResultImageOmittedText+`"}`)
+							continue
+						}
+						remainingParts = append(remainingParts, parts[idx].Raw)
+					}
+					noticeSlotIdx := len(remainingParts)
+					inRelayPrefix := true
+					survivingRelayFiles := false
+					omittedCallIDs := make([]string, 0)
+					seenOmittedCallID := make(map[string]bool)
+					hasUnattributedOmittedImage := false
+
+					for k := noticeIdx + 1; k < len(parts); {
+						if inRelayPrefix && precedingToolCount > 1 {
+							if callID, ok := extractRelayToolCallAttributionID(parts[k], precedingToolIndices); ok {
+								end := k + 1
+								for end < len(parts) && (isOpenAIImageToolResultPart(parts[end]) || (noticeAllowsFiles && isOpenAIFileToolResultPart(parts[end]))) {
+									end++
+								}
+								if end > k+1 {
+									var groupFiles []string
+									groupHasImages := false
+									for m := k + 1; m < end; m++ {
+										if isOpenAIImageToolResultPart(parts[m]) {
+											groupHasImages = true
+											continue
+										}
+										groupFiles = append(groupFiles, parts[m].Raw)
+									}
+									if groupHasImages && !seenOmittedCallID[callID] {
+										seenOmittedCallID[callID] = true
+										omittedCallIDs = append(omittedCallIDs, callID)
+									}
+									if len(groupFiles) > 0 {
+										remainingParts = append(remainingParts, parts[k].Raw)
+										remainingParts = append(remainingParts, groupFiles...)
+										survivingRelayFiles = true
+									}
+									k = end
+									continue
+								}
+							}
+						}
+
+						if isOpenAIImageToolResultPart(parts[k]) {
+							hasUnattributedOmittedImage = true
+							k++
+							continue
+						}
+						if inRelayPrefix && noticeAllowsFiles && isOpenAIFileToolResultPart(parts[k]) {
+							remainingParts = append(remainingParts, parts[k].Raw)
+							survivingRelayFiles = true
+							k++
+							continue
+						}
+						inRelayPrefix = false
+						remainingParts = append(remainingParts, parts[k].Raw)
+						k++
+					}
+
+					if survivingRelayFiles {
+						noticeDoc := ojson.NewDocString(`{"type":"text","text":""}`)
+						_ = noticeDoc.Set("text", claudeToolResultDocumentRelayNotice)
+						updated := make([]string, 0, len(remainingParts)+1)
+						updated = append(updated, remainingParts[:noticeSlotIdx]...)
+						updated = append(updated, noticeDoc.String())
+						updated = append(updated, remainingParts[noticeSlotIdx:]...)
+						remainingParts = updated
+					}
+
+					for _, callID := range omittedCallIDs {
+						for _, toolIdx := range precedingToolIndices[callID] {
+							if markToolMessageImageOmittedDoc(doc, toolIdx) {
+								modified = true
+							}
+						}
+					}
+
+					if hasUnattributedOmittedImage && !replacedPlaceholderInCurrentTurn {
+						markedMediaPlaceholder := false
 						for j := i - 1; j >= 0; j-- {
 							if omitted[j] {
 								continue
 							}
-							prevRole := doc.Get(fmt.Sprintf("messages.%d.role", j)).String()
-							if prevRole != "tool" {
+							if doc.Get(fmt.Sprintf("messages.%d.role", j)).String() != "tool" {
 								break
 							}
-							prevContent := doc.Get(fmt.Sprintf("messages.%d.content", j)).String()
-							if !strings.Contains(prevContent, openAIToolResultImageOmittedText) {
-								newContent := prevContent + "\n\n" + openAIToolResultImageOmittedText
-								if prevContent == "" {
-									newContent = openAIToolResultImageOmittedText
-								}
-								if errSet := doc.Set(fmt.Sprintf("messages.%d.content", j), newContent); errSet == nil {
+							if doc.Get(fmt.Sprintf("messages.%d.content", j)).String() == claudeToolResultMediaPlaceholder {
+								if markToolMessageImageOmittedDoc(doc, j) {
 									modified = true
 								}
+								markedMediaPlaceholder = true
 							}
-							break
+						}
+						if !markedMediaPlaceholder {
+							for j := i - 1; j >= 0; j-- {
+								if omitted[j] {
+									continue
+								}
+								if doc.Get(fmt.Sprintf("messages.%d.role", j)).String() != "tool" {
+									break
+								}
+								if markToolMessageImageOmittedDoc(doc, j) {
+									modified = true
+								}
+								break
+							}
 						}
 					}
 					replacedPlaceholderInCurrentTurn = false
@@ -142,6 +256,12 @@ func NormalizeOpenAIToolResultsTextOnlyDoc(doc *ojson.Doc) bool {
 				} else if hasImages {
 					// Preserve the LTS text-only guard for image parts that did not
 					// come from the recognized synthetic tool relay envelope.
+					remainingParts := make([]string, 0, len(parts))
+					for _, part := range parts {
+						if !isOpenAIImageToolResultPart(part) {
+							remainingParts = append(remainingParts, part.Raw)
+						}
+					}
 					marker := []byte(`{"type":"text","text":""}`)
 					marker, _ = ojson.SetBytes(marker, "text", openAIToolResultImageOmittedText)
 					remainingParts = append(remainingParts, string(marker))
@@ -267,6 +387,45 @@ func openAIToolResultPartText(item ojson.Result) (string, bool) {
 		return "", false
 	}
 	return item.Raw, true
+}
+
+func markToolMessageImageOmittedDoc(doc *ojson.Doc, idx int) bool {
+	prevContent := doc.Get(fmt.Sprintf("messages.%d.content", idx)).String()
+	if strings.Contains(prevContent, openAIToolResultImageOmittedText) {
+		return false
+	}
+	var newContent string
+	switch prevContent {
+	case "", claudeToolResultImagePlaceholder:
+		newContent = openAIToolResultImageOmittedText
+	case claudeToolResultMediaPlaceholder:
+		newContent = claudeToolResultDocumentPlaceholder + "\n\n" + openAIToolResultImageOmittedText
+	default:
+		newContent = prevContent + "\n\n" + openAIToolResultImageOmittedText
+	}
+	return doc.Set(fmt.Sprintf("messages.%d.content", idx), newContent) == nil
+}
+
+func extractRelayToolCallAttributionID(part ojson.Result, precedingToolIndices map[string][]int) (string, bool) {
+	if !part.IsObject() || part.Get("type").String() != "text" {
+		return "", false
+	}
+	text := part.Get("text").String()
+	if !strings.HasPrefix(text, toolResultRelayAttributionPrefix) || !strings.HasSuffix(text, ":") {
+		return "", false
+	}
+	callID := text[len(toolResultRelayAttributionPrefix) : len(text)-1]
+	if callID == "" {
+		return "", false
+	}
+	if _, ok := precedingToolIndices[callID]; !ok {
+		return "", false
+	}
+	return callID, true
+}
+
+func isOpenAIFileToolResultPart(item ojson.Result) bool {
+	return item.IsObject() && strings.EqualFold(strings.TrimSpace(item.Get("type").String()), "file")
 }
 
 func isOpenAIImageToolResultPart(item ojson.Result) bool {

@@ -14,38 +14,43 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/htmlsanitize"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
 )
 
 type pluginListResponse struct {
-	PluginsEnabled bool              `json:"plugins_enabled"`
-	PluginsDir     string            `json:"plugins_dir"`
-	Plugins        []pluginListEntry `json:"plugins"`
+	PluginABIVersion    uint32            `json:"plugin_abi_version,omitempty"`
+	PluginSchemaVersion uint32            `json:"plugin_schema_version,omitempty"`
+	PluginsEnabled      bool              `json:"plugins_enabled"`
+	PluginsDir          string            `json:"plugins_dir"`
+	Plugins             []pluginListEntry `json:"plugins"`
 }
 
 type pluginListEntry struct {
-	ID                   string                         `json:"id"`
-	Path                 string                         `json:"path"`
-	Configured           bool                           `json:"configured"`
-	Registered           bool                           `json:"registered"`
-	Priority             *int                           `json:"priority,omitempty"`
-	Enabled              bool                           `json:"enabled"`
-	EffectiveEnabled     bool                           `json:"effective_enabled"`
-	SupportsOAuth        bool                           `json:"supports_oauth"`
-	SupportsAuth         bool                           `json:"supports_auth"`
-	AuthProvider         string                         `json:"auth_provider,omitempty"`
-	SupportsReadiness    bool                           `json:"supports_readiness"`
-	ExecutorProvider     string                         `json:"executor_provider,omitempty"`
-	OAuthProvider        string                         `json:"oauth_provider"`
-	OAuthProviders       []string                       `json:"oauth_providers,omitempty"`
-	OAuthProviderEntries []pluginOAuthProviderEntryInfo `json:"oauth_provider_entries,omitempty"`
-	SupportsQuota        bool                           `json:"supports_quota"`
-	QuotaProvider        string                         `json:"quota_provider,omitempty"`
-	Logo                 string                         `json:"logo"`
-	ConfigFields         []pluginConfigFieldInfo        `json:"config_fields"`
-	Menus                []pluginMenuInfo               `json:"menus"`
-	Metadata             *pluginMetadataInfo            `json:"metadata"`
+	SchemaVersion                 uint32                         `json:"schema_version,omitempty"`
+	SupportsSessionBindingAdvisor *bool                          `json:"supports_session_binding_advisor,omitempty"`
+	ID                            string                         `json:"id"`
+	Path                          string                         `json:"path"`
+	Configured                    bool                           `json:"configured"`
+	Registered                    bool                           `json:"registered"`
+	Priority                      *int                           `json:"priority,omitempty"`
+	Enabled                       bool                           `json:"enabled"`
+	EffectiveEnabled              bool                           `json:"effective_enabled"`
+	SupportsOAuth                 bool                           `json:"supports_oauth"`
+	SupportsAuth                  bool                           `json:"supports_auth"`
+	AuthProvider                  string                         `json:"auth_provider,omitempty"`
+	SupportsReadiness             bool                           `json:"supports_readiness"`
+	ExecutorProvider              string                         `json:"executor_provider,omitempty"`
+	OAuthProvider                 string                         `json:"oauth_provider"`
+	OAuthProviders                []string                       `json:"oauth_providers,omitempty"`
+	OAuthProviderEntries          []pluginOAuthProviderEntryInfo `json:"oauth_provider_entries,omitempty"`
+	SupportsQuota                 bool                           `json:"supports_quota"`
+	QuotaProvider                 string                         `json:"quota_provider,omitempty"`
+	Logo                          string                         `json:"logo"`
+	ConfigFields                  []pluginConfigFieldInfo        `json:"config_fields"`
+	Menus                         []pluginMenuInfo               `json:"menus"`
+	Metadata                      *pluginMetadataInfo            `json:"metadata"`
 }
 
 type pluginMetadataInfo struct {
@@ -86,11 +91,14 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 		cfg, host = h.readOnlyConfigLocked(), h.pluginHost
 		h.mu.Unlock()
 	}
+	v8Request := isManagementV8PluginsRequest(c)
+	response := pluginListResponse{PluginsDir: "plugins", Plugins: []pluginListEntry{}}
+	if v8Request {
+		response.PluginABIVersion = pluginabi.ABIVersion
+		response.PluginSchemaVersion = pluginabi.SchemaVersion
+	}
 	if cfg == nil {
-		c.JSON(http.StatusOK, pluginListResponse{
-			PluginsDir: "plugins",
-			Plugins:    []pluginListEntry{},
-		})
+		c.JSON(http.StatusOK, response)
 		return
 	}
 
@@ -132,7 +140,6 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 		}
 		entries[id] = entry
 	}
-	v8Request := isManagementV8PluginsRequest(c)
 	if host != nil {
 		for _, info := range host.RegisteredPlugins() {
 			entry := entries[info.ID]
@@ -142,6 +149,9 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 				// Expose runtime snapshot priority on v8; the deprecated v0 route keeps its frozen response shape.
 				priority := info.Priority
 				entry.Priority = &priority
+				entry.SchemaVersion = info.SchemaVersion
+				advisor := info.SupportsSessionBindingAdvisor
+				entry.SupportsSessionBindingAdvisor = &advisor
 			}
 			entry.SupportsOAuth = info.SupportsOAuth
 			entry.SupportsAuth = info.SupportsAuth
@@ -179,11 +189,10 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 		out = append(out, entry)
 	}
 
-	c.JSON(http.StatusOK, pluginListResponse{
-		PluginsEnabled: pluginsEnabled,
-		PluginsDir:     htmlsanitize.String(pluginsDir),
-		Plugins:        out,
-	})
+	response.PluginsEnabled = pluginsEnabled
+	response.PluginsDir = htmlsanitize.String(pluginsDir)
+	response.Plugins = out
+	c.JSON(http.StatusOK, response)
 }
 
 func isManagementV8PluginsRequest(c *gin.Context) bool {

@@ -43,6 +43,12 @@ func (b *trackedRequestBody) Close() error {
 	return nil
 }
 
+func TestFilesAreNotCapturedForRequestLogs(t *testing.T) {
+	if shouldLogRequest("/v1/files") || !shouldLogRequest("/v1/responses") {
+		t.Fatal("exclude file uploads, not ordinary requests")
+	}
+}
+
 func TestShouldSkipMethodForRequestLogging(t *testing.T) {
 	tests := []struct {
 		name string

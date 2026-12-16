@@ -16,7 +16,7 @@ import (
 
 const (
 	providerID    = "ollama-cloud"
-	pluginVersion = "0.1.0"
+	pluginVersion = "0.1.1"
 )
 
 //go:embed ollama.svg
