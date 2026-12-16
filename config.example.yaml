@@ -205,6 +205,9 @@ requests:
     #   bootstrap-retries: 1    # Default: 0 (disabled). Retries before first byte is sent.
     #   send-keepalive-before-ft: false # 首个 token 前发送 SSE 心跳，需启用 keepalive-seconds。
 multimedia:
+    # Experimental MP4 staging and video reads for authenticated Codex OAuth clients.
+    # Review account routing and retention in docs/codex-video.md before enabling.
+    codex-video: false
     # disable-image-generation supports: false (default), true, "chat", or "passthrough".
     # - true: disable image_generation everywhere (also returns 404 for /v1/images/generations and /v1/images/edits).
     # - "chat": disable image_generation injection on non-images endpoints, but keep /v1/images/generations and /v1/images/edits enabled.
