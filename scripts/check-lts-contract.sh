@@ -163,6 +163,12 @@ require_path docs/lts/flow-control-v2.md
 require_path docs/lts/flow-control-v3.md
 require_path docs/lts/oauth-model-policy.md
 require_path docs/lts/pat-providers.md
+require_grep 'cpa-provider-copilot.so' Dockerfile.pat-providers
+require_grep 'cpa-provider-copilot:' examples/plugin/pat-providers.config.yaml
+require_grep 'TestCopilotEngineIdentity' internal/pluginhost/copilot_execution_identity_test.go
+require_grep 'TestCopilotDelivery' scripts/patproviders/copilot_test.go
+require_grep 'CPA_PAT_COPILOT_LIBRARY' .github/workflows/pat-provider-delivery.yml
+require_grep 'TestCopilotPluginAccountRoutes' .github/workflows/pat-provider-delivery.yml
 require_path docs/lts/payload-execution-scope.md
 require_path docs/lts/responses-client-compatibility.md
 require_path docs/lts/anthropic-plugin-responses.md

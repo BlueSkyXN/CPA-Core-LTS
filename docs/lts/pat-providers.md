@@ -51,7 +51,11 @@ Core 在请求日志中隐藏以下端点的请求和响应正文。GitHub 登�
 
 从 0.3.1 起，Fusion 续接在轮询前定位原账号，计划与每个推理阶段分别执行宿主的 payload 规则。已产生部分用量的终止错误按原状态结算。输入 token 计数可用本地估算，冷启动计数不会发起 Fusion 计划。Home 显式指定 Copilot 插件时，插件只按该次分派的账号、域名和有效模型目录执行。账号目录刷新遇到临时 `/meta` 故障时，已发现的 Fusion 档位保留到原授权截止时间。
 
-从 0.3.3 起，配合 Core `v1-lts-0.2.15` 可使用 Codex Remote Compaction V2。请同时更新 Core 和 Copilot 插件。固定 Chat、Messages、Responses 路由都由 CPA 封装摘要。Fusion 三个档位压缩时只从当前账号可用目录中选择一个模型生成摘要，跳过多阶段规划。普通续写仍使用原来的选模流程。旧版插件仍能处理原有请求，但无法使用这条新的 Fusion 压缩路径。
+发行 ZIP 和 PAT 镜像使用 `cpa-provider-copilot.so`，配置键为 `plugins.configs.cpa-provider-copilot`。已有短名 `copilot.so` 继续使用 `plugins.configs.copilot`。文件名可带宿主支持的版本后缀，如 `cpa-provider-copilot-v0.3.3.so`。版本后缀不写入配置键。Home 指定插件时使用实际插件 ID，账号的 `type` 和 Provider 始终为 `copilot`。
+
+**从 Core `v1-lts-0.2.15` 升级时**，请使用包含正式库名识别修复的 Core 和 0.3.3 或更新的 Copilot 插件。0.2.15 加载正式库名时会绕过专用执行路径，可能导致压缩使用旧模板、Fusion 额外规划和多账号续接失败。保留原库名和配置即可。
+
+Codex Remote Compaction V2 支持非流式和 SSE 的 `compaction_trigger`，以及显式 `/v1/responses/compact`。固定 Chat、Messages、Responses 路由都由 CPA 封装摘要。Fusion 三个档位压缩时只从当前账号可用目录中选择一个模型生成摘要，跳过多阶段规划。普通续写仍使用原来的选模流程。旧版插件仍能处理原有请求。0.3.1 收到这三种压缩请求时会在规划和推理前返回 HTTP 400。
 
 默认使用 Codex 交接模板。需要恢复旧文案时，将 `client.codex.compaction.prompt-profile` 设为 `legacy`。同一配置块中的 `summary-prompt` 和 `summary-prefix` 分别覆盖压缩提示词与回放前缀。已有 CPA 胶囊可继续回放。请将胶囊视为含有对话内容的敏感数据。
 
@@ -127,8 +131,10 @@ schema 语义在 LTS 与 upstream 存在一处分叉，第三方作者必须区�
 2. Qoder 与 Copilot 的非 race 测试包含动态库构建与真实 Core host 加载，使用本地假上游检查目录、流式/非流式、登录状态、usage 归属；不依赖真实凭证。
    CodeBuddy 在仓库根执行 `go test -count=1 ./test -run TestCodeBuddyDynamic`，覆盖真实动态库注册、目录、流式/非流式、截断流失败及正式 usage 归属（Unix + CGO，非 race）。
 3. 仓库根执行 `python3 -m unittest discover -s scripts -p 'test_*pat_providers.py'`、`scripts/check-lts-contract.sh` 和 Core 测试。
-4. 具备 Docker 环境时构建 PAT 镜像并运行 `scripts/smoke-pat-providers.py --image <image>`；检查镜像中没有 Node/CLI/runner，验证插件注册及 auth 重建持久化。
-5. 在授权环境单独验收真实账号的 catalog、token 刷新、文本/图片/tools、usage、断连取消，以及所需的 Home 路径。模型请求可能消耗额度，不能用本地 fixture 代替真实验收。
+4. 执行 `go test -count=1 -v ./sdk/cliproxy -run '^TestCopilotPluginAccountRoutes$'`，分别加载正式名和短名，检查账号续接、阶段规则、Home、压缩和统计归属。
+5. 具备 Docker 环境时构建 PAT 镜像并运行 `scripts/smoke-pat-providers.py --image <image>`；检查镜像中没有 Node/CLI/runner，验证插件注册及 auth 重建持久化。
+6. `pat-provider-delivery.yml` 在 Linux amd64 和 arm64 分别用本次镜像中的 Core 加载内置库和本次 ZIP 解出的同名库。容器使用 `--network none`，回环上游记录模板、工具历史、规划及推理序列。每套模板检查 18 次压缩和 6 次普通回放，并核对客户端结果和 Management Usage。
+7. 在授权环境单独验收真实账号的 catalog、token 刷新、文本/图片/tools、usage、断连取消，以及所需的 Home 路径。模型请求可能消耗额度，不能用本地 fixture 代替真实验收。
 
 本地构建、GitHub CI、正式发行包、部署版本和真实上游验收分别报告。`local_cli` / `sdk_cli` / runner 已随 Qoder 0.3.0 移除，存量部署升级前必须确认没有依赖这些路径的账号或配置；旧 `access_token` PAT 文件继续可读。插件路线稳定后再评估是否内置 Core，不改变这次的 Provider/auth/model 身份。
 

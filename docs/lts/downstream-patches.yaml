@@ -1523,6 +1523,7 @@ patches:
       - internal/pluginhost/adapters_executors_compaction.go
       - internal/pluginhost/adapters_executors_compaction_test.go
       - internal/pluginhost/copilot_execution.go
+      - internal/pluginhost/copilot_execution_identity_test.go
       - internal/runtime/executor/aistudio_executor.go
       - internal/runtime/executor/aistudio_executor_compaction_test.go
       - internal/runtime/executor/antigravity_executor_compaction_test.go
@@ -1576,6 +1577,8 @@ patches:
       - sdk/api/handlers/openai/openai_responses_websocket_test.go
       - sdk/api/handlers/openai/openai_responses_websocket_timeline.go
       - sdk/cliproxy/service_copilot_route_dynamic_test.go
+      - sdk/cliproxy/service_copilot_plugin_parity_test.go
+      - scripts/patproviders/copilot_test.go
       - sdk/config/config.go
     regression_tests:
       - TestConfigV8CodexCompaction
@@ -1610,6 +1613,9 @@ patches:
       - TestCodexCompactionDiffRedactsText
       - TestResponsesWebsocketGeminiLocalCompactionReplay
       - TestCopilotPluginAccountRoutes
+      - TestCopilotEngineIdentity
+      - TestCopilotContinuationAfterReplacement
+      - TestCopilotDelivery
     upstream_issue_or_pr: downstream-only
     state: required
     retire_when: Upstream preserves configurable Codex and legacy templates, old capsule replay, native routing, single-call Copilot summaries, terminal validation, websocket boundaries and one usage record per operation across the same provider matrix.

@@ -900,12 +900,18 @@ features:
       - Dockerfile.pat-providers
       - scripts/package-pat-providers.py
       - scripts/smoke-pat-providers.py
+      - scripts/patproviders/copilot_test.go
+      - internal/pluginhost/copilot_execution.go
+      - sdk/cliproxy/service_copilot_route_dynamic_test.go
     required_markers:
       - /auth-files/models/refresh
       - cpa-provider-codebuddy
       - cpa-provider-copilot
+      - CopilotExecutionV1
+      - TestCopilotDelivery
       - cpa-provider-qoder
     validation:
+      - go test -count=1 ./internal/pluginhost ./sdk/cliproxy -run '^TestCopilot(EngineIdentity|ContinuationAfterReplacement|PluginAccountRoutes)$'
       - go test -count=1 ./test -run '^TestCodeBuddyDynamic'
       - python3 -m unittest discover -s scripts -p 'test_*pat_providers.py'
       - scripts/check-lts-contract.sh
