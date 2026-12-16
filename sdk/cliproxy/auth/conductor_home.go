@@ -3407,6 +3407,7 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 			}
 			admittedCtx = refreshExecCtx(admittedCtx)
 			executionSeq := m.nextExecutionSeq()
+			attemptStart := time.Now()
 			resp, errExec := executeWithFlowSlot(admittedCtx, c.executor, c.auth, execReq, execOpts)
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(admittedCtx, errExec)
@@ -3442,6 +3443,7 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 					m.commitPreDispatchSelection(c.auth, execOpts)
 					publishSelectedAuthMetadata(execOpts.Metadata, c.auth)
 					executionSeq = m.nextExecutionSeq()
+					attemptStart = time.Now()
 					resp, errExec = executeWithFlowSlot(admittedCtx, c.executor, c.auth, execReq, execOpts)
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(admittedCtx, errExec)
@@ -3453,7 +3455,7 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 			if errCancel := claudeOAuthRequestCancellation(admittedCtx, c.auth, errExec); errCancel != nil {
 				return cliproxyexecutor.Response{}, false, errCancel
 			}
-			result := Result{AuthID: c.auth.ID, Provider: c.provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, CompletedResponse: errExec == nil && !resp.Incomplete && isCompletedExecutionPayload(resp.Payload), Options: execOpts, AccessToken: authAccessTokenForRequest(creditsCtx, c.auth, execOpts.Headers), RefreshToken: authRefreshToken(c.auth), CredentialVersion: c.auth.CredentialVersion, RegistrationEpoch: c.auth.RegistrationEpoch, ExecutionSeq: executionSeq}
+			result := Result{AuthID: c.auth.ID, Provider: c.provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, CompletedResponse: errExec == nil && !resp.Incomplete && isCompletedExecutionPayload(resp.Payload), Options: execOpts, startedAt: attemptStart, AccessToken: authAccessTokenForRequest(creditsCtx, c.auth, execOpts.Headers), RefreshToken: authRefreshToken(c.auth), CredentialVersion: c.auth.CredentialVersion, RegistrationEpoch: c.auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 			if errExec != nil {
 				result.Error = resultErrorFromError(errExec)
 				if ra := retryAfterFromError(errExec); ra != nil {

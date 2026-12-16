@@ -1885,6 +1885,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			markCodexModelFallbackDispatch(execOpts, auth.ID)
 			executionSeq := m.nextExecutionSeq()
 			startExec := time.Now()
+			attemptStart := startExec
 			var preRefreshExecErr error
 			// Upstream: in-flight credential refresh keeps the executing context
 			// authenticated while LTS retains the Flow V3 slot as the owner.
@@ -1960,6 +1961,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					markCodexModelFallbackDispatch(execOpts, auth.ID)
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
+					attemptStart = startRetry
 					resp, errExec = executeWithFlowSlot(execCtx, executor, auth, execReq, execOpts)
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
@@ -1996,6 +1998,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			result.CompletedResponse = errExec == nil && !resp.Incomplete && isCompletedExecutionPayload(resp.Payload)
 			result.CredentialVersion = auth.CredentialVersion
 			result.RegistrationEpoch = auth.RegistrationEpoch
+			result.startedAt = attemptStart
 			if errExec != nil {
 				recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, resultModel, errExec)
 				result.Error = resultErrorFromError(errExec)
@@ -2315,6 +2318,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			}
 			executionSeq := m.nextExecutionSeq()
 			startExec := time.Now()
+			attemptStart := startExec
 			var preRefreshExecErr error
 			// Upstream: in-flight credential refresh keeps the executing context
 			// authenticated while LTS retains the Flow V3 slot as the owner.
@@ -2385,6 +2389,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					publishSelectedAuthMetadata(execOpts.Metadata, auth)
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
+					attemptStart = startRetry
 					resp, errExec = countWithFlowSlot(execCtx, executor, auth, execReq, execOpts)
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
@@ -2415,6 +2420,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			result.SkipQuotaObservation = true
 			result.RouteModel = routeModel
 			result.ExecutionSeq = executionSeq
+			result.startedAt = attemptStart
 			if errExec != nil {
 				recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, resultModel, errExec)
 				result.Error = countTokensResultErrorFromError(errExec, execReq.Model)
@@ -4954,7 +4960,7 @@ func (m *Manager) recordVerifyFailure(execCtx context.Context, auth *Auth, provi
 	m.MarkResult(execCtx, result)
 }
 
-func (m *Manager) completeVerifyInferenceSuccess(execCtx context.Context, auth *Auth, provider, stateModel, routeModel string, opts cliproxyexecutor.Options, accessToken string, credVersion, regEpoch, executionSeq uint64) (*Auth, error) {
+func (m *Manager) completeVerifyInferenceSuccess(execCtx context.Context, auth *Auth, provider, stateModel, routeModel string, opts cliproxyexecutor.Options, accessToken string, credVersion, regEpoch, executionSeq uint64, attemptStart time.Time) (*Auth, error) {
 	appliedVerification := m.markResult(execCtx, Result{
 		AuthID:            auth.ID,
 		Provider:          provider,
@@ -4964,6 +4970,7 @@ func (m *Manager) completeVerifyInferenceSuccess(execCtx context.Context, auth *
 		CompletedResponse: true,
 		OperatorVerify:    true,
 		Options:           opts,
+		startedAt:         attemptStart,
 		AccessToken:       accessToken,
 		RefreshToken:      authRefreshToken(auth),
 		CredentialVersion: credVersion,
@@ -5146,6 +5153,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 
 	for {
 		activeVerifyAuth.Store(auth)
+		verifyStreamStart := time.Now()
 		streamRes, errStream := executor.ExecuteStream(verifyRefreshCtx(execCtx), auth, req, opts)
 		syncVerifyAuth()
 		if errStream != nil {
@@ -5165,6 +5173,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 				opts.Stream = false
 				for {
 					activeVerifyAuth.Store(auth)
+					verifyExecStart := time.Now()
 					resp, errExec := executor.Execute(verifyRefreshCtx(execCtx), auth, req, opts)
 					syncVerifyAuth()
 					if errExec != nil {
@@ -5211,7 +5220,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 						updated, _ := m.GetByID(auth.ID)
 						return updated, incompleteErr
 					}
-					return m.completeVerifyInferenceSuccess(execCtx, auth, provider, stateModel, routeModel, opts, accessToken, credVersion, regEpoch, executionSeq)
+					return m.completeVerifyInferenceSuccess(execCtx, auth, provider, stateModel, routeModel, opts, accessToken, credVersion, regEpoch, executionSeq, verifyExecStart)
 				}
 			}
 			refreshed, okRefresh, errSuperseded := m.tryRefreshVerifyAuthAfterUnauthorized(newUpstreamAttemptContext(execCtx), auth, errStream, didRefreshOnUnauthorized, opts.Headers, credVersion, regEpoch)
@@ -5315,7 +5324,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 			updated, _ := m.GetByID(auth.ID)
 			return updated, incompleteErr
 		}
-		return m.completeVerifyInferenceSuccess(execCtx, auth, provider, stateModel, routeModel, opts, accessToken, credVersion, regEpoch, executionSeq)
+		return m.completeVerifyInferenceSuccess(execCtx, auth, provider, stateModel, routeModel, opts, accessToken, credVersion, regEpoch, executionSeq, verifyStreamStart)
 	}
 }
 
