@@ -77,7 +77,7 @@ func InspectResponsesControls(body []byte) (ResponsesControls, error) {
 		case "compaction_trigger":
 			controls.HasCompactionTrigger = true
 			controls.ConfigurationEffort = ""
-		case "compaction", "context_compaction":
+		case "compaction", "compaction_summary", "context_compaction":
 			// The control preceding this compacted history is not evidence of
 			// the current window's effort. The caller must provide a fresh one.
 			controls.ConfigurationEffort = ""

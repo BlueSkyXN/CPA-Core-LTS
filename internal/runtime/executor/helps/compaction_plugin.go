@@ -450,15 +450,25 @@ func (spec CompactionPromptSpec) expandCompactionCapsulesDocWithHooks(ctx contex
 	retained := make([]string, 0, len(items))
 	changed := false
 	dropped := 0
+	seen := make(map[string]bool)
 
 	for _, item := range items {
-		if item.Get("type").String() != "compaction" {
+		if !IsCompactionHistoryType(item.Get("type").Str) {
 			retained = append(retained, item.Raw)
 			continue
 		}
 
 		itemID := strings.TrimSpace(item.Get("id").String())
-		encryptedContent := item.Get("encrypted_content").String()
+		encryptedContent := item.Get("encrypted_content").Str
+		// Deduplicate only the same CPA envelope, never by summary text or item ID.
+		if RecognizedAntigravityCompactionCapsule(encryptedContent) {
+			key := strings.TrimSpace(encryptedContent)
+			if seen[key] {
+				changed = true
+				continue
+			}
+			seen[key] = true
+		}
 
 		pluginHandled := false
 		if opts.CompactionHooks != nil && opts.CompactionHooks.Expand != nil {
@@ -495,7 +505,7 @@ func (spec CompactionPromptSpec) expandCompactionCapsulesDocWithHooks(ctx contex
 							return false, fmt.Errorf("plugin compaction expansion item must be a JSON object")
 						}
 						itemType := strings.TrimSpace(parsed.Get("type").String())
-						if itemType == "compaction" || itemType == "compaction_trigger" {
+						if IsCompactionHistoryType(itemType) || itemType == "compaction_trigger" {
 							return false, fmt.Errorf("plugin compaction expansion item type %q is not allowed", itemType)
 						}
 						retained = append(retained, string(trimmed))
@@ -516,7 +526,7 @@ func (spec CompactionPromptSpec) expandCompactionCapsulesDocWithHooks(ctx contex
 		if isRecognizedCPACompactionItem(item) {
 			summary, errUnseal := UnsealAntigravityCompaction(encryptedContent)
 			if errUnseal != nil {
-				return false, fmt.Errorf("invalid compaction capsule: %w", errUnseal)
+				return false, fmt.Errorf("invalid compaction capsule")
 			}
 			retained = append(retained, spec.buildCompactionDeveloperMessageJSON(summary))
 			changed = true
@@ -528,7 +538,16 @@ func (spec CompactionPromptSpec) expandCompactionCapsulesDocWithHooks(ctx contex
 			changed = true
 			continue
 		}
-		retained = append(retained, item.Raw)
+		if item.Get("type").Str == "compaction_summary" {
+			canonical := ojson.NewDocString(item.Raw)
+			if err := canonical.Set("type", "compaction"); err != nil {
+				return false, err
+			}
+			retained = append(retained, canonical.String())
+			changed = true
+		} else {
+			retained = append(retained, item.Raw)
+		}
 	}
 
 	if dropped > 0 {

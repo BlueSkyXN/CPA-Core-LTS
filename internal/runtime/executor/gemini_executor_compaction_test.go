@@ -223,3 +223,34 @@ func TestGeminiCompactionUsageAndCount(t *testing.T) {
 		}
 	}
 }
+
+func TestGeminiCompactionReplayAliases(t *testing.T) {
+	capsule, err := helps.SealAntigravityCompaction("only-once-marker", "other-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"compaction", "compaction_summary", "context_compaction"} {
+		t.Run(kind, func(t *testing.T) {
+			ex := NewGeminiExecutor(&config.Config{})
+			a := &auth.Auth{ID: t.Name(), Provider: "gemini", Attributes: map[string]string{"api_key": "fixture"}}
+			var sent string
+			ctx := compactionTransport(t, func(_ string, b []byte) string { sent = string(b); return geminiSummaryReply })
+			req := compactionReplay("gemini-2.5-pro", capsule)
+			req.Payload = []byte(strings.Replace(string(req.Payload), `"type":"compaction"`, `"type":"`+kind+`"`, 1))
+			o := x.Options{SourceFormat: tr.FormatOpenAIResponse, OriginalRequest: req.Payload}
+			compactTestRun(t, ctx, ex, a, req, o, 200)
+			if strings.Count(sent, "only-once-marker") != 1 || strings.Contains(sent, "foreign-fixture") {
+				t.Errorf("successful replay: summary count %d", strings.Count(sent, "only-once-marker"))
+			}
+			for _, invalid := range []string{`"encrypted_content":"cpa-ag-compact-v1:invalid"`, `"id":"cmp_ag_compact_missing"`} {
+				req.Payload = []byte(`{"input":[{"type":"` + kind + `",` + invalid + `},{"role":"user","content":"continue"}]}`)
+				compactTestRun(t, ctx, ex, a, req, o, 400)
+				if _, err := ex.CountTokens(ctx, a, req, o); err == nil {
+					t.Fatal("corrupt capsule counted")
+				} else {
+					compactTestStatus(t, err, 400)
+				}
+			}
+		})
+	}
+}
