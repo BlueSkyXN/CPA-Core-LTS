@@ -1,6 +1,6 @@
 # CodeBuddy / Copilot / Ollama Cloud / Qoder / Coding Plan 完整插件发行版
 
-本发行版保持认证文件登记和动态插件架构：CodeBuddy/Qoder 走 PAT，Copilot 走 GitHub OAuth device 登录或自备 `github_token`，Coding Plan 走用户手动维护的私有配置和账号引用。沿用 `pat-providers` 镜像/tag/workflow 名称以保持现有部署兼容；标准 Dockerfile、标准镜像和默认插件源不变。
+本发行版保持认证文件登记和动态插件架构：CodeBuddy/Qoder 走 PAT，Copilot 走 GitHub 设备授权或自备 `github_token`，Ollama Cloud 使用账号 API Key，Coding Plan 自 0.4.0 起使用单文件内联账号，不再读取旧的 `config_file` 引用。沿用 `pat-providers` 镜像/tag/workflow 名称以保持现有部署兼容；标准 Dockerfile、标准镜像和默认插件源不变。
 这是独立的部署组合，不是对现有容器的自动升级脚本。不要将示例配置覆盖到已有生产配置。
 
 ## 提供什么
@@ -17,13 +17,13 @@
 
 1. 使用 `examples/plugin/pat-providers.config.yaml` 作为新部署的配置起点，设置自己的
    `remote-management.secret-key` 和客户端 `api-keys`，通过 `CLI_PROXY_CONFIG_PATH` 指向该文件。
-   对已有配置只合并 `plugins` 配置，保留其他 provider、统计及访问控制设置。
+   示例使用兼容旧布局的字段名；已有 v8 配置保留 `management.secret-key` 和 `access.api-keys`，只合并所需的 `plugins` 设置。不要用旧布局覆盖 [v8 管理配置](../../docs/management-api-v8.md)或现有 provider、统计及访问控制设置。
 2. Qoder 最小配置只需启用插件与 `auth-read` 权限：中国区 endpoints 与原生 `direct_openai` 均为内置默认值，
    模型目录按账号自动发现。上线前需要验证目标区域的 PAT、准确模型 ID、Chat/tools 及 Responses 行为。
    国际区需显式覆盖 `direct_endpoint` / `direct_models_endpoint` / `openapi_endpoint`。区域是实例级设置，PAT 表单不会写入虚构的每账号区域字段。
 3. Copilot 最小配置同样只需启用插件与 `auth-read` 权限。账号登记两种方式：`github_token` 模式直接放置
    `type: copilot` 的 auth 文件，或 OAuth device 登录后由插件写入；登录状态经 Management 路由
-   `/v0/management/plugins/copilot/login-info` 查询（Panel 登录入口为后续计划）。GHES 实例用
+   `/v0/management/plugins/copilot/login-info` 查询。配套 Panel `v1-lts-0.2.14` 的 OAuth 登录页已提供 Copilot 设备授权入口；自备 Token 不走设备授权。GHES 实例用
    `enterprise_domain` 或 `github_api_endpoint` 覆盖默认 github.com 端点。
 4. 已正式发布扩展镜像时，设置 `CPA_PAT_IMAGE` 为相应的固定版本
    `ghcr.io/blueskyxn/cpa-core-lts:<Core-tag>-pat-providers`，执行：
@@ -44,8 +44,7 @@
 5. Compose 默认只绑定主机 `127.0.0.1:8317`。远程使用通过 SSH 转发或已有的受保护入口访问；
    `CPA_BIND_ADDRESS` 可显式改变绑定地址，不自动开放公网管理端口。
 6. 配套 Panel 必须包含 `pat_accounts` 功能。在认证文件页选择“添加 PAT 账号”，填写名称和 PAT，
-   保存后通过账号卡片获取模型、查询额度。CodeBuddy 调用使用 `stream: true`。Copilot 暂无 Panel 表单，
-   按「使用」第 3 步登记账号。
+   保存后按插件能力通过账号卡片获取模型、查询额度。CodeBuddy 支持流式和非流式调用。Copilot 按第 3 步登记，不使用该 PAT 表单。
    保存成功只代表认证文件登记完成，不代表供应商验证通过。已有 JSON 上传方式继续可用。
 7. 更新 PAT 通过账号卡片操作；保留原文件名及无关配置。套餐查询和模型调用是独立状态，
    额度查询失败不表示余额为零；一分钟内刷新可能返回带原始数据时间的服务器缓存。
@@ -88,23 +87,26 @@
 
 Core 保持从 CPA-Panel-LTS 下载 `management.html` 的既有机制。发布这套功能时需要先准备包含 PAT UI 和通用插件就绪诊断（Panel PR #95）及 Coding Plan 表单（Panel PR #96）的 Panel Release，并记录验证过的 Panel tag/SHA；不能把旧 Panel 当作完整验收。
 本地联调可将该 Panel 的 `dist/index.html` 作为 `management.html` 挂到 `/CLIProxyAPI/static/management.html`，
-并在专用测试配置中设置 `remote-management.disable-auto-update-panel: true`；不要改变正式实例的更新策略。
+并在专用测试配置中设置 `management.disable-auto-update-panel: true`（v8）；不要改变正式实例的更新策略。
 
-内置插件随扩展镜像一起升级；不要在该目录使用插件商店独立覆盖升级。
+部署前按[插件版本、Schema 与升级/回滚兼容边界](../../docs/lts/pat-providers.md#插件版本schema-与升级回滚兼容边界)核对 Core、Panel 和库版本。内置插件随扩展镜像一起升级；不要在该目录使用插件商店独立覆盖升级。
 标准 Compose 的 `/CLIProxyAPI/plugins` 不会遮住内置目录，但本发行版不会自动加载该标准目录中的其他插件；
 需要其他插件的实例应明确整理其 `plugins.dir` 和配置，不能把本示例当作无差别替换。
 回退镜像不会主动修改或删除 auth 文件。重建保留账号的前提是继续使用相同 auth 挂载。
 
 ## 独立产物与发布边界
 
-`pat-provider-delivery` workflow 对相关 PR 构建两个 Linux 架构并运行无供应商请求的容器 smoke，
-生成 CI artifacts；PR 不发布镜像或 Release。
-手工运行时默认 `publish=false`。正式发布必须选择已经存在且包含本工作流的 Core Release tag，并显式启用
-`publish`，才会上传固定版本镜像和附件；不会移动标准 `latest` 标签，也不覆盖已有 Release 附件。
+**标签、GitHub Release、标准镜像和 PAT 扩展镜像分别核验。** Git 标签只确定源码。[标准镜像](../../.github/workflows/docker-image.yml)可在[多平台发行包](../../.github/workflows/release.yaml)之前更新 `latest`；已有 Core Release 也不能证明 PAT 附件已齐。按目标版本检查：
 
-- `cpa-provider-<provider>_<plugin-version>_linux_<arch>.zip`：原三插件文件名与内容不变，ZIP 根目录只有 `.so`（Qoder 另含 `THIRD_PARTY_NOTICES.md`）。
+1. 在 [Core Releases](https://github.com/BlueSkyXN/CPA-Core-LTS/releases) 核对正式发布记录、目标平台文件、`checksums.txt` 和配套 Panel。仅有标签或 Actions 构建产物不算正式发行。
+2. [PAT 工作流](../../.github/workflows/pat-provider-delivery.yml)在相关 PR 中构建、测试并生成临时产物，不发布。手动运行默认 `publish=false`；正式发布需指定已有 Core Release、显式启用 `publish`，不会移动标准 `latest`。确认 **publish 作业成功而非 skipped**。
+3. 扩展镜像核对固定标签 `<Core-tag>-pat-providers` 的 manifest、目标架构和 digest；独立安装插件时核对该架构清单中的 `core_version`、`core_commit`、`platform`、插件版本和实际 ZIP 的 SHA-256。两架构分别发布，不以其中一个成功推定另一个成功。同名附件摘要不一致会停止发布，不会覆盖旧附件。
+
+当前五插件组合在 Linux amd64、arm64 下各有五个 ZIP（合计十个），另有各自的清单和校验文件：
+
+- `cpa-provider-<provider>_<plugin-version>_linux_<arch>.zip`：CodeBuddy、Copilot、Ollama Cloud 和 Qoder 各一个，ZIP 根目录只有 `.so`（Qoder 另含 `THIRD_PARTY_NOTICES.md`）。
 - `zcode-coding-plan_<plugin-version>_linux_<arch>.zip`：根目录包含 `zcode-coding-plan.so`、README、SPEC、LICENSE 及 `auth.example.json`，没有个人配置、token、device ID 或 Node/runner。
-- 清单 `transport=mixed`，新增 `plugin_transports` 分别标明原三插件的 `direct_openai` 兼容名称和 Coding Plan 的 `direct_anthropic`；不把所有插件误报为同一协议。
+- 清单 `transport=mixed`，`plugin_transports` 分别标明前四个插件的 `direct_openai` 兼容名称和 Coding Plan 的 `direct_anthropic`；不把所有插件误报为同一协议。
 - `provider-checksums-<arch>.txt`：仅这些产物的校验值，不覆盖 Core Release 的 `checksums.txt`。
 - `pat-provider-bundle-<arch>.json`：配套版本和 SHA 清单，`runner=null`、`node_major=null` 为可审计字段。
 
@@ -119,6 +121,6 @@ docker build -f Dockerfile.pat-providers --build-arg COMMIT="$(git rev-parse HEA
 python3 scripts/smoke-pat-providers.py --image cpa-pat:test
 ```
 
-容器 smoke 验证四插件加载（最小 Qoder/Copilot 配置即默认值可用）、镜像无 Node/runner、账号文件登记及容器重建持久化；Coding Plan 额外验证只读私有配置、无账号不就绪、选账号本地就绪、响应不含秘密与重建后继续就绪。
+[容器 smoke](../../scripts/smoke-pat-providers.py)检查五个插件的注册和镜像无 Node/runner。Ollama Cloud 检查版本与认证、额度等能力声明；其余四个插件使用合成账号验证登记及重建后持久化。Coding Plan 还检查内联凭据、未选账号时不就绪、选中账号后本地就绪及诊断响应不含凭据。
 容器使用 internal 网络阻止出站，Core 全局代理指向关闭的 loopback 端口，禁用远端模型目录刷新；只使用 synthetic 值，不调用供应商或证明真实模型可用。该 smoke 面向 Linux 本地 Docker daemon，直接访问检查得到的隔离网桥 IP，不依赖 internal 网络的端口发布；Docker Desktop/远端 daemon 不属于该脚本的连接方式。
 真实验收另需：目标账号的模型/额度查询、实际流式调用、Responses、usage 归属、失效 PAT 提示。
