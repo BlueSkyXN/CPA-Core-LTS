@@ -31,6 +31,9 @@ func TestConfigV8CodexCompaction(t *testing.T) {
 		t.Helper()
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, httptest.NewRequest(method, "/v8/management/config/"+path, strings.NewReader(body)))
+		if method == http.MethodGet && response.Header().Get("X-CPA-Codex-Compaction") != "1" {
+			t.Fatal("missing configuration capability")
+		}
 		if response.Code != want {
 			t.Fatalf("%s %s: status %d, want %d: %s", method, path, response.Code, want, response.Body.String())
 		}
