@@ -185,6 +185,9 @@ features:
       - internal/runtime/executor/helps/usage_helpers.go
       - internal/runtime/executor/helps/usage_timing.go
       - internal/runtime/executor/helps/usage_request_size.go
+      - internal/runtime/executor/helps/usage_execution.go
+      - sdk/cliproxy/usage/execution.go
+      - internal/usage/query.go
       - sdk/cliproxy/usage/manager.go
       - sdk/cliproxy/usage/request_size.go
       - internal/api/handlers/management/usage.go
@@ -202,6 +205,12 @@ features:
       - trace_id
       - client_request_bytes
       - upstream_transport
+      - execution_version
+      - request_kind
+      - compaction_mode
+      - client_transport
+      - inference_requests
+      - planning_requests
       - upstream_request_bytes
       - upstream_request_wire_bytes
       - upstream_response_bytes

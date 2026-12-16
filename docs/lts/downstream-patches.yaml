@@ -1511,6 +1511,12 @@ patches:
     files:
       - config.example.yaml
       - internal/api/handlers/management/config_v8_compaction_test.go
+      - sdk/api/handlers/openai/openai_responses_websocket_requests_test.go
+      - internal/runtime/executor/helps/usage_execution.go
+      - sdk/cliproxy/usage/execution.go
+      - internal/usage/query_test.go
+      - internal/api/handlers/management/usage_contract_test.go
+      - scripts/test-codex-compaction.py
       - internal/api/middleware/request_logging_test.go
       - internal/api/middleware/response_writer.go
       - internal/auth/copilot/fusion.go
@@ -1595,6 +1601,11 @@ patches:
       - TestCopilotCompactionClaudeWithoutTools
       - TestCopilotCompactionReplayIntoAuto
       - TestDevinExecutorExplicitCompaction
+      - TestGeminiCompactionReplayAliases
+      - TestGeminiCompactionCodexControlHistory
+      - TestWebsocketPortableCompactionReplacesStaleHistory
+      - TestUsageExecutionQueryAndDedupe
+      - TestUsageExecutionImportValidation
       - TestGeminiVertexCompactionRoutes
       - TestGeminiCompactionRejectsIncompleteSummary
       - TestGeminiCompactionRejectsToolOverride

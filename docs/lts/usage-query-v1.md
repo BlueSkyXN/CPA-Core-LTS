@@ -124,3 +124,20 @@ Canonical v3 可选 `token_breakdown` 复用 SDK 的 accounting schema 2（`sche
 - 对象存在但分类不完整时，不计算相关 TPS 与 Reasoning 占比，不把未知分类猜成子集；请求数、原始 token 和价格统计仍保留。对象缺失的历史记录沿用旧估算，无法追溯补出 provider 语义。
 - QueryMetrics 和小时/天吞吐趋势使用同一分子；`displayedOutputTokens` 筛选使用可证明的非推理数量。Panel 的明细、汇总和本地趋势遵循相同规则，事件分析导出额外包含 `tps_output_tokens` 与 `non_reasoning_output_tokens`。原始统计 export/import 字段保持兼容。
 - 导入对扩展对象进行完整 shape、整数、分桶关系和原始计数一致性校验；拒绝时不写入。v1/v2 不能携带该扩展；旧 reader 可忽略它，但往返旧 Core 会丢失分类信息。
+
+## 压缩与执行观测
+
+`execution_version: 1` 表示 query 支持以下维度。原有 v3 明细及队列新增可选 `execution` 对象，旧记录保持缺失。查询的 `filter` 直接接受下表字段及已有的 `upstream_transport`，按实际值精确匹配。缺失的计数无法匹配零。
+
+| 字段 | 口径 |
+| --- | --- |
+| `request_kind` | `inference` 为普通请求，`compaction` 来自 Responses 显式 compact 或输入触发项。携带历史检查点的普通续写仍是普通请求。 |
+| `client_transport` | `http`、`sse`（HTTP 流式入口）或 `websocket`，在内层转非流式之前确定。最终上游传输继续记录在明细原有 `upstream_transport`。 |
+| `compaction_mode` | `cpa` 表示进入本地摘要流程，`native` 表示原生压缩路径。仅凭第三方插件接管或未知模型不能判定方式。 |
+| `summary_model` | CPA 摘要最后观测到的请求模型，来自实际模型路径、翻译后的模型或插件宿主 HTTP 请求。缺失时可采用已观测的响应模型。虚拟模型与原始计费归属保持独立。 |
+| `planning_requests` | 已识别的动态 Copilot 宿主回调中，实际发往 /auto、/model/fusion 的 POST 次数。观测到推理且无规划时为 0。 |
+| `inference_requests` | 同一计量记录中可识别的 Responses、compact、Chat、Messages、Gemini 生成、Interactions HTTP 发送以及已观测的 WS create/append 尝试，包含重试和失败。模型目录、凭据交换、计数请求不计入。 |
+
+计量单元沿用既有 Usage reporter。一次客户端操作可能有多个账号或重试明细，单条记录也可能涉及多次物理请求。副模型不重复分摊同次发送。调用计数不能证明供应商实际扣费、底层部署模型或手动、自动触发来源。未经过观测点的 SDK、外部插件、转发或提前失败路径保留未知。队列原有 `is_compaction` 是会话拓扑信息，不能用来识别本次操作。
+
+summary 和 pricing 的 `classified` 为已分类匹配条数，缺省表示零。存在压缩记录时返回 `compaction.metrics` 和 `compaction.failures`，后者按安全原因码计数，缺失归入 unknown，超过 128 种后新类别合并为 other。复用同一查询边界、时间、筛选、Token 和价格分组，不改变去重键、历史总量或 canonical v3 版本。旧 Core 可忽略可选字段，降级后重新导出会失去观测，严格逐字段恢复校验应阻止将其作为无损恢复。

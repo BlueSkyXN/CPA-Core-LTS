@@ -197,6 +197,12 @@ require_grep 'export_version' internal/usage/query.go
 require_grep 'max_export_page_size' internal/usage/query.go
 require_grep 'mgmt.POST("/usage/query/export"' internal/api/server_management.go
 require_path internal/usage/query_export.go
+require_grep 'execution_version' internal/usage/query.go
+require_grep 'compaction_mode' sdk/cliproxy/usage/execution.go
+require_grep 'X-CPA-Codex-Compaction' internal/api/handlers/management/config_v8.go
+require_grep 'TestGeminiCompactionReplayAliases' internal/runtime/executor/gemini_executor_compaction_test.go
+require_grep 'TestUsageExecutionImportValidation' internal/api/handlers/management/usage_contract_test.go
+require_path scripts/test-codex-compaction.py
 require_grep 'analytics_version' internal/usage/query.go
 require_grep 'service_tier_version' internal/usage/query.go
 require_grep 'mgmt.POST("/usage/query/analytics"' internal/api/server_management.go
