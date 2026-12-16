@@ -207,7 +207,7 @@ func (a *executorAdapter) executeHostResponsesCompaction(ctx context.Context, au
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.CompactionHooks = nil
 
-	return a.executePreparedWithAttribution(ctx, auth, summaryReq, summaryOpts, func(summaryResp coreexecutor.Response) (coreexecutor.Response, error) {
+	return a.executePreparedWithAttribution(helps.WithSummaryExecution(ctx), auth, summaryReq, summaryOpts, func(summaryResp coreexecutor.Response) (coreexecutor.Response, error) {
 		respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, a.Identifier(), req.Model, baseModel, opts, decision, summaryResp.Payload)
 		if errBuild != nil {
 			return coreexecutor.Response{}, &pluginCompactionStatusError{

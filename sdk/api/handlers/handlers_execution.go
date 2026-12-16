@@ -54,7 +54,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	if err := h.AuthManager.CheckResourceModelAccess(ctx, modelName); err != nil {
 		return nil, nil, executionErrorMessage(err)
 	}
-	if entryProtocol == sdktranslator.FormatOpenAIResponse.String() || entryProtocol == sdktranslator.FormatCodex.String() {
+	responses := entryProtocol == sdktranslator.FormatOpenAIResponse.String() || entryProtocol == sdktranslator.FormatCodex.String()
+	ctx = helps.WithInboundExecution(ctx, responses, false, alt, rawJSON, originalRequestFromContext(ctx))
+	if responses {
 		ctx = helps.WithCompactionLogPolicy(ctx, alt, rawJSON, originalRequestFromContext(ctx))
 	}
 	originalRequestedModel := modelName

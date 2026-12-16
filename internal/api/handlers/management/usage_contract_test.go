@@ -1621,3 +1621,36 @@ func requireCanonicalReasoningEffortJSON(t *testing.T, payload []byte, surface s
 		t.Fatalf("%s contains non-canonical thinking field: %s", surface, payload)
 	}
 }
+
+func TestUsageExecutionImportValidation(t *testing.T) {
+	stats := usage.NewRequestStatistics()
+	h := &Handler{}
+	h.SetUsageStatistics(stats)
+	recordPanelContractUsage(stats)
+	archive := exportUsageStatistics(t, h)
+	raw := mustMarshalUsagePayload(t, map[string]any{"version": archive.Version, "usage": archive.Usage})
+	insert := func(execution string) []byte {
+		return bytes.Replace(raw, []byte(`"timestamp":`), []byte(`"execution":`+execution+`,"timestamp":`), 1)
+	}
+	target := &Handler{}
+	target.SetUsageStatistics(usage.NewRequestStatistics())
+	for _, value := range []string{`null`, `{"request_kind":"inference","compaction_mode":"native"}`, `{"request_kind":"compaction","planning_requests":-1}`, `{"request_kind":"compaction","inference_requests":null}`, `{"request_kind":"compaction","client_transport":"guess"}`} {
+		if resp := performUsageImport(target, insert(value)); resp.Code != 400 {
+			t.Fatalf("accepted invalid execution: HTTP %d", resp.Code)
+		}
+	}
+	if got := exportUsageStatistics(t, target); got.Usage.TotalRequests != 0 {
+		t.Fatal("partial import")
+	}
+	good := insert(`{"request_kind":"compaction","compaction_mode":"cpa","planning_requests":0,"inference_requests":1,"summary_model":"fixture"}`)
+	for _, body := range [][]byte{good, raw, good} {
+		if resp := performUsageImport(target, body); resp.Code != 200 {
+			t.Fatal(resp.Code)
+		}
+	}
+	restored := exportUsageStatistics(t, target)
+	e := restored.Usage.APIs["panel-client-key"].Models["gpt-5.4"].Details[0].Execution
+	if restored.Usage.TotalRequests != 1 || restored.Version != 3 || e == nil || e.PlanningRequests == nil || *e.PlanningRequests != 0 || e.SummaryModel != "fixture" {
+		t.Fatal("execution lost or duplicated")
+	}
+}

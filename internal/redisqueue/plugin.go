@@ -233,6 +233,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		Speed:                 strings.TrimSpace(usageDetail.Speed),
 		InferenceGeo:          strings.TrimSpace(usageDetail.InferenceGeo),
 		CacheDetails:          usageDetail.CacheDetails.Clone(),
+		Execution:             record.Execution.Clone(),
 		CacheObservation:      usageDetail.CacheObservation.Clone(),
 		WebSearchRequests:     coreusage.CloneInt64Ptr(usageDetail.WebSearchRequests),
 		ImageCount:            coreusage.CloneInt64Ptr(usageDetail.ImageCount),
@@ -294,6 +295,7 @@ type queuedUsageDetail struct {
 	Speed                 string                      `json:"speed,omitempty"`
 	InferenceGeo          string                      `json:"inference_geo,omitempty"`
 	CacheDetails          *coreusage.CacheDetails     `json:"cache_details,omitempty"`
+	Execution             *coreusage.Execution        `json:"execution,omitempty"`
 	CacheObservation      *coreusage.CacheObservation `json:"cache_observation,omitempty"`
 	WebSearchRequests     *int64                      `json:"web_search_requests,omitempty"`
 	ImageCount            *int64                      `json:"image_count,omitempty"`

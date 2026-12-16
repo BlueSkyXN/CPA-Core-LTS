@@ -1183,6 +1183,7 @@ func (e *KimiExecutor) executeKimiResponsesCompactionWithDecision(ctx context.Co
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.CompactionHooks = nil
 
+	ctx = helps.WithSummaryExecution(ctx)
 	summaryResp, errSummary := e.executeResponses(ctx, auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary

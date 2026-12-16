@@ -70,6 +70,7 @@ func executeStandardCompaction(ctx context.Context, cfg *config.Config, ex summa
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx = helps.WithSummaryExecution(ctx)
 	summary, err := ex.Execute(context.WithValue(ctx, summaryTurnKey{}, true), a, inner, o)
 	if err != nil {
 		return x.Response{}, err

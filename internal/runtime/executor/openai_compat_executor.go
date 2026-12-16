@@ -1049,6 +1049,7 @@ func (e *OpenAICompatExecutor) executeOpenAICompatResponsesCompaction(ctx contex
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.CompactionHooks = nil
 
+	ctx = helps.WithSummaryExecution(ctx)
 	summaryResp, errSummary := e.executeWithCredentials(context.WithValue(ctx, summaryTurnKey{}, true), auth, summaryReq, summaryOpts, baseURL, apiKey, compat)
 	if errSummary != nil {
 		return resp, errSummary

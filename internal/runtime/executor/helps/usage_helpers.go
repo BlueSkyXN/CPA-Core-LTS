@@ -35,6 +35,7 @@ import (
 )
 
 type UsageReporter struct {
+	execution                  executionObservation
 	diagnosticExecution        *diagnostics.Execution
 	diagnosticWebsocketAttempt *diagnostics.AttemptRef
 	attemptCacheUsage          *attemptCacheUsage
@@ -163,6 +164,7 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 	}
 	requestScopedCfg := cliproxyauth.RequestScopedErrorConfigFromContext(ctx)
 	reporter := &UsageReporter{
+		execution:             executionObservation{data: executionFromContext(ctx)},
 		requestID:             uuid.NewString(),
 		requestScopedCfg:      requestScopedCfg,
 		traceID:               traceID,
@@ -496,6 +498,11 @@ func (r *UsageReporter) SetTranslatedRequestMetadata(payload []byte, format stri
 	if r == nil {
 		return
 	}
+	r.execution.mu.Lock()
+	if r.execution.data.CompactionMode == "cpa" && !r.execution.copilot {
+		r.execution.outboundModel = strings.Clone(ojson.GetBytesNoCopy(payload, "model").Str)
+	}
+	r.execution.mu.Unlock()
 	r.reasoning = thinking.ExtractTranslatedReasoningEffort(payload, format)
 	r.outboundTier = extractEffectiveServiceTier(payload)
 	r.timingMu.Lock()
@@ -1137,8 +1144,10 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 	// Byte counts belong to the primary model so side-model records do not
 	// double count the same HTTP exchange.
 	var size usage.RequestSize
+	var execution *usage.Execution
 	if model == r.model {
 		responseModel = r.ResponseModel()
+		execution = r.executionSnapshot(responseModel)
 		size = r.requestSizeSnapshot()
 		attempt, observedCache := r.cacheUsageSnapshot()
 		detail.CacheObservation = usage.MergeCacheObservations(detail.CacheObservation, observedCache)
@@ -1151,6 +1160,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 	}
 	detail.ResponseCyberProgram = usage.CanonicalResponseCyberProgram(detail.ResponseCyberProgram)
 	return usage.Record{
+		Execution:             execution,
 		RequestID:             r.requestID,
 		DiagnosticsID:         r.diagnosticsID(),
 		DiagnosticsInstanceID: r.diagnosticsInstanceID(),
@@ -1336,6 +1346,7 @@ type usageTTFTRoundTripper struct {
 func (t usageTTFTRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
 	t.reporter.BeginResponseTiming()
+	t.reporter.ObserveExecutionHTTP(req, "")
 	t.reporter.beginUpstreamHTTPAttempt(req)
 	attempt := t.reporter.trackAttemptCacheUsage(t.reporter.diagnosticExecution.BeginHTTP(req), false)
 	resp, errRoundTrip := t.base.RoundTrip(req)

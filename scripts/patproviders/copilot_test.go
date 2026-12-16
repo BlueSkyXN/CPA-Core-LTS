@@ -141,6 +141,7 @@ func startCore(t *testing.T, core, library, settings, upstreamURL string) client
 	}
 	addr := listener.Addr().(*net.TCPAddr)
 	listener.Close()
+	id, _, _ := strings.Cut(strings.TrimSuffix(filepath.Base(library), filepath.Ext(library)), "-v")
 	config := fmt.Sprintf(`config-version: 8
 server: {host: "127.0.0.1", port: %d}
 management: {allow-remote: false, secret-key: local-fixture, disable-control-panel: true, disable-auto-update-panel: true}
@@ -159,7 +160,7 @@ plugins:
       github_endpoint: %[6]s
       github_api_endpoint: %[6]s
       copilot_api_endpoint: %[6]s
-`, addr.Port, auth, settings, filepath.Dir(library), strings.TrimSuffix(filepath.Base(library), filepath.Ext(library)), upstreamURL)
+`, addr.Port, auth, settings, filepath.Dir(library), id, upstreamURL)
 	cfg := filepath.Join(root, "config.yaml")
 	if err := os.WriteFile(cfg, []byte(config), 0600); err != nil {
 		t.Fatal(err)
@@ -342,7 +343,30 @@ func checkUsage(t *testing.T, c client, want map[string][]int64) {
 	models := stats.Get("apis.local-fixture.models").Map()
 	for model, tokens := range want {
 		var got []int64
-		for _, d := range models[model].Get("details").Array() {
+		for i, d := range models[model].Get("details").Array() {
+			e := d.Get("execution")
+			kind, transport, plans, calls := "compaction", "http", int64(0), int64(1)
+			if i == 1 {
+				transport = "sse"
+			}
+			if i == 3 {
+				kind = "inference"
+				if strings.HasPrefix(model, "copilot/fusion-") {
+					plans = 1
+				}
+				if tokens[i] == 15 {
+					calls = 3
+				}
+				if e.Get("compaction_mode").Exists() || e.Get("summary_model").Exists() {
+					t.Fatal("ordinary replay classified as summary")
+				}
+			} else if e.Get("compaction_mode").Str != "cpa" || routes[e.Get("summary_model").Str] == "" {
+				t.Fatal("missing summary observation")
+			}
+			if e.Get("request_kind").Str != kind || e.Get("client_transport").Str != transport || d.Get("upstream_transport").Str != "http" || !e.Get("planning_requests").Exists() || e.Get("planning_requests").Int() != plans || e.Get("inference_requests").Int() != calls {
+				t.Fatalf("%s row %d: unexpected execution %s", model, i, e.Raw)
+			}
+
 			if d.Get("auth_index").String() == "" || d.Get("failed").Bool() {
 				t.Fatalf("%s: missing account or failed request", model)
 			}

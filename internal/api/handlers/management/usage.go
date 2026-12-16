@@ -301,6 +301,7 @@ func validateUsageImportRawShape(data []byte, version int) error {
 					"size_version",
 					"client_request_bytes",
 					"client_request_encoding",
+					"execution",
 					"upstream_transport",
 					"upstream_request_bytes",
 					"upstream_request_wire_bytes",
@@ -310,6 +311,9 @@ func validateUsageImportRawShape(data []byte, version int) error {
 					return err
 				}
 				if err := validateUsageTokenBreakdownRawShape(detailObject, version); err != nil {
+					return err
+				}
+				if err := validateUsageExecutionShape(detailObject, version); err != nil {
 					return err
 				}
 				if err := validateUsageTimingRawShape(detailObject, version); err != nil {
@@ -345,6 +349,33 @@ func validateUsageImportRawShape(data []byte, version int) error {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func validateUsageExecutionShape(detail map[string]json.RawMessage, version int) error {
+	raw, ok := detail["execution"]
+	if !ok {
+		return nil
+	}
+	if version != 3 {
+		return errors.New("execution requires canonical usage v3")
+	}
+	fields, err := unmarshalUsageObject(raw)
+	if err != nil {
+		return err
+	}
+	if err = rejectUsageFieldAliases(fields, "request_kind", "client_transport", "compaction_mode", "summary_model", "planning_requests", "inference_requests"); err != nil {
+		return err
+	}
+	for _, key := range []string{"request_kind", "client_transport", "compaction_mode", "summary_model", "planning_requests", "inference_requests"} {
+		if v, present := fields[key]; present && bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+			return errors.New("null execution field")
+		}
+	}
+	var e coreusage.Execution
+	if json.Unmarshal(raw, &e) != nil || !e.Valid() {
+		return errors.New("invalid usage execution")
 	}
 	return nil
 }

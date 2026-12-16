@@ -32,6 +32,10 @@ func TestXAICompactionOriginalRequestAndReplay(t *testing.T) {
 			req := compactionReplay(model, sealed)
 			req.Payload = []byte(strings.Replace(string(req.Payload), "foreign-fixture", native, 1))
 			d := ojson.NewDoc(req.Payload)
+			_ = d.Set("input.0.type", "context_compaction")
+			_ = d.Set("input.1.type", "compaction_summary")
+			_ = d.SetRaw("input.-1", `{"type":"context_compaction","id":"foreign-state"}`)
+			req.Payload = d.Bytes()
 			_ = d.SetRaw("input.-1", `{"type":"compaction_trigger"}`)
 			o := x.Options{SourceFormat: tr.FormatOpenAIResponse, Stream: mode == "sse" || mode == "ws"}
 			if mode == "ws" {
@@ -50,14 +54,18 @@ func TestXAICompactionOriginalRequestAndReplay(t *testing.T) {
 			ctx := compactionTransport(t, func(path string, b []byte) string {
 				calls++
 				s := string(b)
-				if !strings.HasSuffix(path, "/responses/compact") || strings.Contains(s, "compaction_trigger") || !strings.Contains(s, "checkpoint") || !strings.Contains(s, native) || strings.Contains(s, "cpa-ag-compact-v1:") || ojson.GetBytes(b, "input.0.role").Str != "developer" {
+				if !strings.HasSuffix(path, "/responses/compact") || strings.Contains(s, "foreign-state") || strings.Contains(s, "compaction_trigger") || !strings.Contains(s, "checkpoint") || !strings.Contains(s, native) || strings.Contains(s, "cpa-ag-compact-v1:") || ojson.GetBytes(b, "input.0.role").Str != "developer" {
 					t.Fatalf("wrong compact path or transcript: %s %s", path, s)
 				}
 				return reply
 			})
+			ctx = helps.WithInboundExecution(ctx, true, o.Stream, o.Alt, req.Payload, o.OriginalRequest)
 			var records []usage.Record
 			ctx = helps.WithExecutionUsageSink(ctx, func(r usage.Record) { records = append(records, r) })
 			res := compactTestRun(t, ctx, ex, a, req, o, 200)
+			if len(records) != 1 || records[0].Execution == nil || records[0].Execution.CompactionMode != "native" || records[0].Execution.SummaryModel != "" {
+				t.Fatal("native attribution missing")
+			}
 			if calls != 1 || len(records) != 1 || records[0].Detail.TotalTokens != 14 || records[0].AuthIndex != a.Index || records[0].Failed || len(res.Get("output").Array()) != 1 || res.Get("output.0.encrypted_content").Str != native || res.Get("usage.total_tokens").Int() != 14 {
 				t.Fatalf("calls=%d, records=%d, result=%s", calls, len(records), res.Raw)
 			}

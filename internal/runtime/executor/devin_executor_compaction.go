@@ -52,6 +52,7 @@ func (e *DevinExecutor) executeDevinResponsesCompactionWithDecision(ctx context.
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.CompactionHooks = nil
 
+	ctx = helps.WithSummaryExecution(ctx)
 	summaryResp, errSummary := e.Execute(context.WithValue(ctx, summaryTurnKey{}, true), auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary
