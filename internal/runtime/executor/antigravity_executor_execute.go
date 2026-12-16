@@ -223,6 +223,9 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTrigger(req.Payload) || helps.HasResponsesCompactionTrigger(opts.OriginalRequest) {
 		return e.executeCompaction(ctx, auth, req, opts)
 	}
+	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+		return resp, errPrev
+	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	if antigravityInTOSPause(e.cfg, auth) {
 		return resp, newAntigravityTOSPauseStatusErr()
@@ -919,6 +922,9 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 	if helps.PluginCompactionHasTakeover(decision) {
 		return helps.BuildPluginCompactionResponse(ctx, nil, auth, e.Identifier(), req, opts, baseModel, decision)
 	}
+	if err := helps.ValidateLocalCompactionSource(ctx, payload, decision); err != nil {
+		return resp, err
+	}
 
 	replaySessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts)
 	summaryPayload, errPrep := helps.ResolveCompactionPromptSpec(e.cfg).PreparePluginOrDefaultCompactionSummaryPayload(payload, baseModel, decision, true)
@@ -939,6 +945,7 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.CompactionHooks = nil
 
+	ctx = helps.WithSummaryExecution(ctx)
 	summaryResp, errSummary := e.Execute(withAntigravityPublicCompaction(ctx, replaySessionKey), auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary

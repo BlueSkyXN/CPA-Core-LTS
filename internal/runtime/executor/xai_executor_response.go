@@ -867,6 +867,11 @@ func sanitizeXAIInputEncryptedContentWithOptionsDoc(doc *ojson.Doc, allowRouterS
 	firstItemType := ""
 	for _, item := range input.Array() {
 		itemType := strings.TrimSpace(item.Get("type").String())
+		// xAI accepts Grok compaction items, not OpenAI context events.
+		if itemType == "context_compaction" {
+			changed = true
+			continue
+		}
 		if itemType != "reasoning" && itemType != "compaction" {
 			items = append(items, json.RawMessage(item.Raw))
 			continue

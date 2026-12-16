@@ -185,6 +185,9 @@ features:
       - internal/runtime/executor/helps/usage_helpers.go
       - internal/runtime/executor/helps/usage_timing.go
       - internal/runtime/executor/helps/usage_request_size.go
+      - internal/runtime/executor/helps/usage_execution.go
+      - sdk/cliproxy/usage/execution.go
+      - internal/usage/query.go
       - sdk/cliproxy/usage/manager.go
       - sdk/cliproxy/usage/request_size.go
       - internal/api/handlers/management/usage.go
@@ -202,6 +205,12 @@ features:
       - trace_id
       - client_request_bytes
       - upstream_transport
+      - execution_version
+      - request_kind
+      - compaction_mode
+      - client_transport
+      - inference_requests
+      - planning_requests
       - upstream_request_bytes
       - upstream_request_wire_bytes
       - upstream_response_bytes
@@ -900,12 +909,18 @@ features:
       - Dockerfile.pat-providers
       - scripts/package-pat-providers.py
       - scripts/smoke-pat-providers.py
+      - scripts/patproviders/copilot_test.go
+      - internal/pluginhost/copilot_execution.go
+      - sdk/cliproxy/service_copilot_route_dynamic_test.go
     required_markers:
       - /auth-files/models/refresh
       - cpa-provider-codebuddy
       - cpa-provider-copilot
+      - CopilotExecutionV1
+      - TestCopilotDelivery
       - cpa-provider-qoder
     validation:
+      - go test -count=1 ./internal/pluginhost ./sdk/cliproxy -run '^TestCopilot(EngineIdentity|ContinuationAfterReplacement|PluginAccountRoutes)$'
       - go test -count=1 ./test -run '^TestCodeBuddyDynamic'
       - python3 -m unittest discover -s scripts -p 'test_*pat_providers.py'
       - scripts/check-lts-contract.sh

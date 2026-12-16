@@ -46,6 +46,9 @@ func (e *ClaudeExecutor) executeClaudeCompaction(ctx context.Context, auth *clip
 	if helps.PluginCompactionHasTakeover(decision) {
 		return helps.BuildPluginCompactionResponse(ctx, nil, auth, "claude", req, opts, baseModel, decision)
 	}
+	if err := helps.ValidateLocalCompactionSource(ctx, sourcePayload, decision); err != nil {
+		return resp, err
+	}
 
 	var summaryPayload []byte
 	if decision.Handled && len(bytes.TrimSpace(decision.SummaryBody)) > 0 {
@@ -74,6 +77,7 @@ func (e *ClaudeExecutor) executeClaudeCompaction(ctx context.Context, auth *clip
 	summaryOpts.ResponseFormat = sdktranslator.FormatClaude
 	summaryOpts.CompactionHooks = nil
 
+	ctx = helps.WithSummaryExecution(ctx)
 	summaryResp, errSummary := e.Execute(withClaudeCompactionSummary(ctx), auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary

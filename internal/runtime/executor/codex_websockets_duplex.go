@@ -593,7 +593,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				consumedPayload = nil
 				return true
 			}
-			nextReporter := helps.NewExecutorUsageReporter(coreusage.WithServiceTier(followupCtx, requestedTier), e, req.Model, auth)
+			turnCtx := helps.WithInboundExecution(followupCtx, true, true, nextOpts.Alt, nextReq.Payload, nextOpts.OriginalRequest)
+			nextReporter := helps.NewExecutorUsageReporter(coreusage.WithServiceTier(turnCtx, requestedTier), e, req.Model, auth)
 			nextReporter.SetDiagnosticsInput(nextReq.Payload)
 			nextDiagnosticsCtx := nextReporter.DiagnosticsContext(streamCtx)
 			diagnostics.Record(nextDiagnosticsCtx, diagnostics.Event{Layer: "account", Method: "websocket_connection", Result: "reused", AuthIndex: auth.Index})

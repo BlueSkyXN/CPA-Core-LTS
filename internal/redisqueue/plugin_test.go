@@ -33,6 +33,7 @@ func TestUsageQueuePluginPayloadIncludesStableFieldsAndSuccess(t *testing.T) {
 
 		plugin := &usageQueuePlugin{}
 		plugin.HandleUsage(ctx, coreusage.Record{
+			Execution:            &coreusage.Execution{RequestKind: "inference", ClientTransport: "http", PlanningRequests: new(uint32)},
 			Provider:             "openai",
 			ExecutorType:         "KimiExecutor",
 			Model:                "gpt-5.4",
@@ -63,6 +64,13 @@ func TestUsageQueuePluginPayloadIncludesStableFieldsAndSuccess(t *testing.T) {
 		responseHeaders.Set("Retry-After", "999")
 
 		payload := popSinglePayload(t)
+		var execution map[string]json.RawMessage
+		if err := json.Unmarshal(payload["execution"], &execution); err != nil {
+			t.Fatal(err)
+		}
+		requireIntField(t, execution, "planning_requests", 0)
+		requireStringField(t, execution, "client_transport", "http")
+		requireMissingField(t, execution, "inference_requests")
 		requireStringField(t, payload, "provider", "openai")
 		requireStringField(t, payload, "executor_type", "KimiExecutor")
 		requireStringField(t, payload, "model", "gpt-5.4")

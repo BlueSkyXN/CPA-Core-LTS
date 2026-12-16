@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -218,8 +219,87 @@ func TestGeminiCompactionUsageAndCount(t *testing.T) {
 		t.Fatalf("want one record per execution, got %d", len(records))
 	}
 	for i, r := range records {
+		if i != 1 && (r.Execution == nil || r.Execution.CompactionMode != "cpa" || r.Execution.SummaryModel != model || r.Execution.InferenceRequests == nil || *r.Execution.InferenceRequests != 1) {
+			t.Fatalf("wrong summary execution: %+v", r.Execution)
+		}
 		if r.AuthIndex != a.Index || r.AuthID != a.ID || r.Model != model || r.Detail.InputTokens != 11 || r.Detail.CachedTokens != 4 || r.Detail.OutputTokens != 3 || r.Detail.TotalTokens != 14 || r.Failed != (i == 2) {
 			t.Fatalf("record %d model=%s index=%s tokens=%+v failed=%t", i, r.Model, r.AuthIndex, r.Detail, r.Failed)
+		}
+	}
+}
+
+func TestGeminiCompactionReplayAliases(t *testing.T) {
+	capsule, err := helps.SealAntigravityCompaction("only-once-marker", "other-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"compaction", "compaction_summary", "context_compaction"} {
+		t.Run(kind, func(t *testing.T) {
+			ex := NewGeminiExecutor(&config.Config{})
+			a := &auth.Auth{ID: t.Name(), Provider: "gemini", Attributes: map[string]string{"api_key": "fixture"}}
+			var sent string
+			ctx := compactionTransport(t, func(_ string, b []byte) string { sent = string(b); return geminiSummaryReply })
+			req := compactionReplay("gemini-2.5-pro", capsule)
+			req.Payload = []byte(strings.Replace(string(req.Payload), `"type":"compaction"`, `"type":"`+kind+`"`, 1))
+			o := x.Options{SourceFormat: tr.FormatOpenAIResponse, OriginalRequest: req.Payload}
+			compactTestRun(t, ctx, ex, a, req, o, 200)
+			if strings.Count(sent, "only-once-marker") != 1 || strings.Contains(sent, "foreign-fixture") {
+				t.Errorf("successful replay: summary count %d", strings.Count(sent, "only-once-marker"))
+			}
+			for _, invalid := range []string{`"encrypted_content":"cpa-ag-compact-v1:invalid"`, `"id":"cmp_ag_compact_missing"`} {
+				req.Payload = []byte(`{"input":[{"type":"` + kind + `",` + invalid + `},{"role":"user","content":"continue"}]}`)
+				compactTestRun(t, ctx, ex, a, req, o, 400)
+				if _, err := ex.CountTokens(ctx, a, req, o); err == nil {
+					t.Fatal("corrupt capsule counted")
+				} else {
+					compactTestStatus(t, err, 400)
+				}
+			}
+		})
+	}
+}
+
+func TestGeminiCompactionCodexControlHistory(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Client.Codex.OptimizeMultiAgentV2 = true
+	ex := NewGeminiExecutor(cfg)
+	a := &auth.Auth{ID: t.Name(), Provider: "gemini", Attributes: map[string]string{"api_key": "fixture"}}
+	var sent string
+	ctx := compactionTransport(t, func(_ string, b []byte) string { sent = string(b); return geminiSummaryReply })
+	ctx = context.WithValue(ctx, "gin", codexSpawnAgentTestContext().Value("gin"))
+	payload := `{"model":"gemini-2.5-pro","include":["reasoning.encrypted_content"],"input":[
+ {"type":"additional_tools","role":"developer","tools":[{"type":"custom","name":"apply_patch"},{"type":"function","name":"lookup","parameters":{"type":"object"}}]},
+ {"type":"configuration_update","reasoning":{"effort":"high"}},
+ {"type":"agent_message","author":"/root","recipient":"/root/fixture","content":[{"type":"input_text","text":"delegate-marker"}]},
+ {"type":"reasoning","encrypted_content":"private-reasoning-marker"},
+ {"type":"custom_tool_call","name":"apply_patch","call_id":"call_patch","input":"*** Begin Patch\n*** Add File: fixture.txt\n+patch-marker\n*** End Patch"},
+ {"type":"custom_tool_call_output","call_id":"call_patch","output":"patch-result"},
+ ` + compactionHistory + `,{"type":"compaction_trigger"}]}`
+	for _, opaque := range []bool{false, true} {
+		req, opts := compactTestRequest("gemini-2.5-pro", "sse")
+		req.Payload = []byte(payload)
+		sent = ""
+		if opaque {
+			req.Payload = []byte(strings.Replace(payload, `"type":"input_text","text":"delegate-marker"`, `"type":"encrypted_content","encrypted_content":"opaque-task"`, 1))
+			compactTestRun(t, ctx, ex, a, req, opts, 400)
+			if sent != "" {
+				t.Fatal("opaque task sent upstream")
+			}
+			continue
+		}
+		checkCompactionCapsule(t, compactTestRun(t, ctx, ex, a, req, opts, 200), true)
+		for _, marker := range []string{"delegate-marker", "patch-marker", "patch-result", "fixture result", "lookup", "apply_patch"} {
+			if !strings.Contains(sent, marker) {
+				t.Errorf("missing history marker %s", marker)
+			}
+		}
+		for _, marker := range []string{"configuration_update", "compaction_trigger", "private-reasoning-marker", "/root/fixture"} {
+			if strings.Contains(sent, marker) {
+				t.Error("control or private data leaked")
+			}
+		}
+		if ojson.Get(sent, "toolConfig.functionCallingConfig.mode").Str != "NONE" {
+			t.Fatal("tools enabled during summary")
 		}
 	}
 }

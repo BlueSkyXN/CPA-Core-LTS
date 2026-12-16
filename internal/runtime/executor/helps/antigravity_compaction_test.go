@@ -468,3 +468,30 @@ func TestAntigravityCompactionIDsAreDistinctAndStableWithinStream(t *testing.T) 
 		}
 	}
 }
+
+func TestCompactionMixedHistoryAndOptionalContext(t *testing.T) {
+	a, err := SealAntigravityCompaction("first-marker", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := SealAntigravityCompaction("second-marker", "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(`{"input":[{"type":"context_compaction","id":"context-only"},{"type":"compaction_summary","encrypted_content":"native"},{"type":"compaction","encrypted_content":"` + a + `"},{"type":"context_compaction","encrypted_content":"` + a + `"},{"type":"compaction_summary","encrypted_content":"` + b + `"},{"type":"compaction_trigger"}]}`)
+	for _, drop := range []bool{true, false} {
+		req := cliproxyexecutor.Request{Payload: bytes.Clone(raw)}
+		opts := cliproxyexecutor.Options{OriginalRequest: bytes.Clone(raw)}
+		for i := 0; i < 2; i++ {
+			if err := ResolveCompactionPromptSpec(nil).expandResponsesCompactionCapsulesWithContext(t.Context(), &req, &opts, "fixture", drop); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !bytes.Equal(opts.OriginalRequest, req.Payload) || bytes.Count(req.Payload, []byte("first-marker")) != 1 || bytes.Count(req.Payload, []byte("second-marker")) != 1 || !HasResponsesCompactionTrigger(req.Payload) {
+			t.Fatal("history replay changed order or multiplicity")
+		}
+		if bytes.Contains(req.Payload, []byte("context-only")) == drop || bytes.Contains(req.Payload, []byte("native")) == drop || bytes.Contains(req.Payload, []byte("compaction_summary")) {
+			t.Fatal("incorrect native state handling")
+		}
+	}
+}

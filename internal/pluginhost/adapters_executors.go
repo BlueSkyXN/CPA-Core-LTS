@@ -678,6 +678,11 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 		}
 	}
 	if inputRequested == sdktranslator.FormatOpenAIResponse {
+		if !countTokens && (a.hasCopilotEngine() || inputFormat != sdktranslator.FormatOpenAIResponse) {
+			if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+				return preparedExecutorCall{}, errPrev
+			}
+		}
 		if errExpand := a.expandResponsesCompactionCapsules(ctx, &req, &opts, inputFormat); errExpand != nil {
 			return preparedExecutorCall{}, errExpand
 		}

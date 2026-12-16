@@ -56,22 +56,64 @@ func HasResponsesCompactionConversationInput(payload []byte) bool {
 	}
 	for _, item := range input.Array() {
 		switch strings.TrimSpace(item.Get("type").String()) {
-		case "compaction_trigger", "additional_tools", "configuration_update", "reasoning":
+		case "compaction_trigger", "additional_tools", "configuration_update", "reasoning", "item_reference":
 			continue
-		case "", "message":
+		case "compaction", "compaction_summary", "context_compaction":
+			// Only routes that can retain native state reach this point with
+			// unexpanded checkpoints. An empty context marker has no history.
+			if strings.TrimSpace(item.Get("encrypted_content").Str) != "" {
+				return true
+			}
+		case "", "message", "agent_message":
 			content := item.Get("content")
-			if content.IsArray() && len(content.Array()) > 0 || content.Type == ojson.String && strings.TrimSpace(content.Str) != "" {
+			if strings.TrimSpace(content.Str) != "" {
+				return true
+			}
+			for _, part := range content.Array() {
+				if hasCompactionContentPart(part) {
+					return true
+				}
+			}
+		case "input_image", "image_url", "image", "input_file", "file", "input_audio", "audio", "input_video", "video":
+			if hasCompactionContentPart(item) {
 				return true
 			}
 		default:
+			// Tool calls and results can be the only history in a turn.
 			return true
 		}
 	}
 	return false
 }
 
+func hasCompactionContentPart(part ojson.Result) bool {
+	switch part.Get("type").Str {
+	case "input_image", "image_url", "image", "input_file", "file", "input_audio", "audio", "input_video", "video":
+		// A media declaration, file name or format alone carries no data.
+		for _, key := range []string{
+			"image_url", "image_url.url", "file_id", "file_data", "file_url", "file_url.url",
+			"file.file_id", "file.file_data", "file.file_url", "input_audio.data", "audio.data",
+			"audio_url", "audio_url.url", "input_video.data", "video.data", "video_url", "video_url.url",
+			"url", "data", "source.data",
+		} {
+			if strings.TrimSpace(part.Get(key).Str) != "" {
+				return true
+			}
+		}
+		return false
+	default:
+		return strings.TrimSpace(part.Get("text").Str) != "" || strings.TrimSpace(part.Get("refusal").Str) != ""
+	}
+}
+
+// IsCompactionHistoryType includes the independent context item only for
+// inspection. Its optional state is not a Codex Compaction output.
+func IsCompactionHistoryType(kind string) bool {
+	return kind == "compaction" || kind == "compaction_summary" || kind == "context_compaction"
+}
+
 func isRecognizedCPACompactionItem(item ojson.Result) bool {
-	if item.Get("type").String() != "compaction" {
+	if !IsCompactionHistoryType(item.Get("type").Str) {
 		return false
 	}
 	if RecognizedAntigravityCompactionCapsule(item.Get("encrypted_content").String()) {
@@ -82,6 +124,9 @@ func isRecognizedCPACompactionItem(item ojson.Result) bool {
 
 // HasRecognizedResponsesCompactionItem checks whether input contains a CPA-minted compaction item.
 func HasRecognizedResponsesCompactionItem(payload []byte) bool {
+	if !bytes.Contains(payload, []byte(antigravityCompactionCapsulePrefix)) && !bytes.Contains(payload, []byte(antigravityCompactionItemIDPrefix)) && !bytes.Contains(payload, []byte(`\u`)) {
+		return false
+	}
 	input := ojson.GetBytesNoCopy(payload, "input")
 	if !input.IsArray() {
 		return false
@@ -101,7 +146,19 @@ func HasResponsesCompactionTrigger(payload []byte) bool {
 
 // HasResponsesCompactionItem checks whether input contains a compaction item.
 func HasResponsesCompactionItem(payload []byte) bool {
-	return hasResponsesInputItem(payload, "compaction")
+	if !bytes.Contains(payload, []byte("compaction")) && !bytes.Contains(payload, []byte(`\u`)) {
+		return false
+	}
+	input := ojson.GetBytesNoCopy(payload, "input")
+	if !input.IsArray() {
+		return false
+	}
+	for _, item := range input.Array() {
+		if IsCompactionHistoryType(item.Get("type").Str) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasResponsesInputItem(payload []byte, kind string) bool {
@@ -163,7 +220,7 @@ func DropForeignResponsesCompactionItemsDoc(doc *ojson.Doc, provider string) boo
 	dropped := 0
 	items := make([]string, 0, len(input.Array()))
 	for _, item := range input.Array() {
-		if item.Get("type").String() == "compaction" && !isRecognizedCPACompactionItem(item) {
+		if IsCompactionHistoryType(item.Get("type").Str) && !isRecognizedCPACompactionItem(item) {
 			dropped++
 			continue
 		}
@@ -178,60 +235,12 @@ func DropForeignResponsesCompactionItemsDoc(doc *ojson.Doc, provider string) boo
 
 // ExpandResponsesCompactionCapsules drops foreign compaction items and expands recognized CPA compaction capsules in req and opts.
 func ExpandResponsesCompactionCapsules(req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options, provider string) error {
-	sameOriginal := req != nil && opts != nil && len(opts.OriginalRequest) > 0 && bytes.Equal(req.Payload, opts.OriginalRequest)
-	if req != nil && len(req.Payload) > 0 {
-		doc := ojson.NewDoc(req.Payload)
-		changed := DropForeignResponsesCompactionItemsDoc(doc, provider)
-		expanded, errExpand := ExpandAntigravityCompactionCapsulesDoc(doc)
-		if errExpand != nil {
-			return errExpand
-		}
-		if changed || expanded {
-			req.Payload = doc.Bytes()
-		}
-	}
-	if opts != nil && len(opts.OriginalRequest) > 0 {
-		if sameOriginal {
-			opts.OriginalRequest = req.Payload
-			return nil
-		}
-		doc := ojson.NewDoc(opts.OriginalRequest)
-		changed := DropForeignResponsesCompactionItemsDoc(doc, provider)
-		expanded, errExpand := ExpandAntigravityCompactionCapsulesDoc(doc)
-		if errExpand != nil {
-			return errExpand
-		}
-		if changed || expanded {
-			opts.OriginalRequest = doc.Bytes()
-		}
-	}
-	return nil
+	return ExpandResponsesCompactionCapsulesWithContext(nil, req, opts, provider)
 }
 
 // ExpandRecognizedResponsesCompactionCapsules expands recognized CPA compaction capsules in req and opts while preserving foreign compaction items.
 func ExpandRecognizedResponsesCompactionCapsules(req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options) error {
-	sameOriginal := req != nil && opts != nil && len(opts.OriginalRequest) > 0 && bytes.Equal(req.Payload, opts.OriginalRequest)
-	if req != nil && HasRecognizedResponsesCompactionItem(req.Payload) {
-		expanded, errExpand := ExpandRecognizedAntigravityCompactionCapsules(req.Payload)
-		if errExpand != nil {
-			return errExpand
-		}
-		req.Payload = expanded
-	}
-	if opts != nil && len(opts.OriginalRequest) > 0 {
-		if sameOriginal {
-			opts.OriginalRequest = req.Payload
-			return nil
-		}
-		if HasRecognizedResponsesCompactionItem(opts.OriginalRequest) {
-			expanded, errExpand := ExpandRecognizedAntigravityCompactionCapsules(opts.OriginalRequest)
-			if errExpand != nil {
-				return errExpand
-			}
-			opts.OriginalRequest = expanded
-		}
-	}
-	return nil
+	return ExpandRecognizedResponsesCompactionCapsulesWithContext(nil, req, opts, "")
 }
 
 // PrepareAntigravityCompactionSummaryPayload prepares a payload for non-stream Antigravity summary generation.
@@ -269,7 +278,7 @@ func preparePublicSummary(payload []byte, modelName, summaryPrompt string, route
 		retained := make([]string, 0, len(items))
 		for _, item := range items {
 			kind := strings.TrimSpace(item.Get("type").String())
-			if kind == "reasoning" || (kind == "compaction" && !routed) {
+			if kind == "reasoning" || (IsCompactionHistoryType(kind) && !routed) {
 				continue
 			}
 			retained = append(retained, item.Raw)
@@ -481,6 +490,9 @@ func UnsealAntigravityCompaction(encryptedContent string) (string, error) {
 	if errUnmarshal := json.Unmarshal(plaintext, &data); errUnmarshal != nil {
 		return "", fmt.Errorf("unmarshal compaction capsule: %w", errUnmarshal)
 	}
+	if strings.TrimSpace(data.Summary) == "" {
+		return "", fmt.Errorf("empty compaction summary")
+	}
 	return data.Summary, nil
 }
 
@@ -502,42 +514,7 @@ func ExpandAntigravityCompactionCapsules(payload []byte) ([]byte, error) {
 
 // ExpandAntigravityCompactionCapsulesDoc expands compaction items in input into developer context in place on doc.
 func ExpandAntigravityCompactionCapsulesDoc(doc *ojson.Doc) (bool, error) {
-	if doc == nil || doc.Len() == 0 {
-		return false, nil
-	}
-	input := doc.Get("input")
-	if !input.IsArray() {
-		return false, nil
-	}
-
-	type capsuleExpansion struct {
-		index   int
-		summary string
-	}
-	var expansions []capsuleExpansion
-	for idx, item := range input.Array() {
-		if item.Get("type").String() == "compaction" {
-			encryptedContent := item.Get("encrypted_content").String()
-			summary, errUnseal := UnsealAntigravityCompaction(encryptedContent)
-			if errUnseal != nil {
-				return false, fmt.Errorf("invalid compaction capsule: %w", errUnseal)
-			}
-			expansions = append(expansions, capsuleExpansion{index: idx, summary: summary})
-		}
-	}
-	if len(expansions) == 0 {
-		return false, nil
-	}
-	for _, exp := range expansions {
-		itemPath := fmt.Sprintf("input.%d", exp.index)
-		if errSet := doc.SetRaw(itemPath, `{"type":"message","role":"developer","content":[{"type":"input_text"}]}`); errSet != nil {
-			return false, errSet
-		}
-		if errSet := doc.Set(itemPath+".content.0.text", DefaultCompactionSummaryPrefix+"\n"+exp.summary); errSet != nil {
-			return false, errSet
-		}
-	}
-	return true, nil
+	return ResolveCompactionPromptSpec(nil).expandCompactionCapsulesDocWithHooks(nil, doc, "", "", "", cliproxyexecutor.Options{}, true, nil)
 }
 
 // ExpandRecognizedAntigravityCompactionCapsules expands recognized CPA compaction items in input into developer context while leaving non-CPA compaction items untouched.
@@ -558,42 +535,7 @@ func ExpandRecognizedAntigravityCompactionCapsules(payload []byte) ([]byte, erro
 
 // ExpandRecognizedAntigravityCompactionCapsulesDoc expands recognized CPA compaction items in input in place on doc.
 func ExpandRecognizedAntigravityCompactionCapsulesDoc(doc *ojson.Doc) (bool, error) {
-	if doc == nil || doc.Len() == 0 {
-		return false, nil
-	}
-	input := doc.Get("input")
-	if !input.IsArray() {
-		return false, nil
-	}
-
-	type capsuleExpansion struct {
-		index   int
-		summary string
-	}
-	var expansions []capsuleExpansion
-	for idx, item := range input.Array() {
-		if isRecognizedCPACompactionItem(item) {
-			encryptedContent := item.Get("encrypted_content").String()
-			summary, errUnseal := UnsealAntigravityCompaction(encryptedContent)
-			if errUnseal != nil {
-				return false, fmt.Errorf("invalid compaction capsule: %w", errUnseal)
-			}
-			expansions = append(expansions, capsuleExpansion{index: idx, summary: summary})
-		}
-	}
-	if len(expansions) == 0 {
-		return false, nil
-	}
-	for _, exp := range expansions {
-		itemPath := fmt.Sprintf("input.%d", exp.index)
-		if errSet := doc.SetRaw(itemPath, `{"type":"message","role":"developer","content":[{"type":"input_text"}]}`); errSet != nil {
-			return false, errSet
-		}
-		if errSet := doc.Set(itemPath+".content.0.text", DefaultCompactionSummaryPrefix+"\n"+exp.summary); errSet != nil {
-			return false, errSet
-		}
-	}
-	return true, nil
+	return ResolveCompactionPromptSpec(nil).expandCompactionCapsulesDocWithHooks(nil, doc, "", "", "", cliproxyexecutor.Options{}, false, nil)
 }
 
 // ExtractAntigravitySummaryText extracts summary text from Antigravity or Responses response.

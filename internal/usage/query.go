@@ -36,20 +36,27 @@ type QueryIdentity struct {
 }
 
 type QueryFilter struct {
-	Model           *string         `json:"model,omitempty"`
-	API             *string         `json:"api,omitempty"`
-	AuthIndex       *string         `json:"auth_index,omitempty"`
-	Identities      []QueryIdentity `json:"identities,omitempty"`
-	Tier            string          `json:"tier,omitempty"`
-	TierFlow        string          `json:"tier_flow,omitempty"`
-	Effort          *string         `json:"effort,omitempty"`
-	Failed          *bool           `json:"failed,omitempty"`
-	Cached          *bool           `json:"cached,omitempty"`
-	CacheReadState  string          `json:"cache_read_state,omitempty"`
-	CacheWriteState string          `json:"cache_write_state,omitempty"`
-	Metric          string          `json:"metric,omitempty"`
-	Minimum         *float64        `json:"minimum,omitempty"`
-	Maximum         *float64        `json:"maximum,omitempty"`
+	RequestKind       *string         `json:"request_kind,omitempty"`
+	ClientTransport   *string         `json:"client_transport,omitempty"`
+	UpstreamTransport *string         `json:"upstream_transport,omitempty"`
+	CompactionMode    *string         `json:"compaction_mode,omitempty"`
+	SummaryModel      *string         `json:"summary_model,omitempty"`
+	PlanningRequests  *uint32         `json:"planning_requests,omitempty"`
+	InferenceRequests *uint32         `json:"inference_requests,omitempty"`
+	Model             *string         `json:"model,omitempty"`
+	API               *string         `json:"api,omitempty"`
+	AuthIndex         *string         `json:"auth_index,omitempty"`
+	Identities        []QueryIdentity `json:"identities,omitempty"`
+	Tier              string          `json:"tier,omitempty"`
+	TierFlow          string          `json:"tier_flow,omitempty"`
+	Effort            *string         `json:"effort,omitempty"`
+	Failed            *bool           `json:"failed,omitempty"`
+	Cached            *bool           `json:"cached,omitempty"`
+	CacheReadState    string          `json:"cache_read_state,omitempty"`
+	CacheWriteState   string          `json:"cache_write_state,omitempty"`
+	Metric            string          `json:"metric,omitempty"`
+	Minimum           *float64        `json:"minimum,omitempty"`
+	Maximum           *float64        `json:"maximum,omitempty"`
 }
 
 // 规则由 Panel 当前价格配置生成；Core 只分类，不存储单价或历史金额。
@@ -93,6 +100,7 @@ type queryCursor struct {
 }
 
 type QueryCapabilities struct {
+	ExecutionVersion int      `json:"execution_version"`
 	Version          int      `json:"version"`
 	Bound            string   `json:"bound"`
 	NowMS            int64    `json:"now_ms"`
@@ -144,7 +152,7 @@ func (s *RequestStatistics) QueryCapabilities() QueryCapabilities {
 		Version: QueryVersion, ServiceTierVersion: serviceTierVersion, Bound: queryEncode(s.queryBoundLocked()),
 		NowMS: time.Now().UnixMilli(), Models: models, MaxPageSize: MaxQueryPageSize,
 		AnalyticsVersion: AnalyticsVersion, MaxAnalyticsRows: MaxAnalyticsRows,
-		RequestSizeVersion: coreusage.RequestSizeVersionV1, CacheObservationVersion: 1,
+		ExecutionVersion: 1, RequestSizeVersion: coreusage.RequestSizeVersionV1, CacheObservationVersion: 1,
 		ExportVersion: QueryExportVersion, MaxExportPageSize: MaxQueryExportPageSize,
 	}
 }
@@ -343,12 +351,18 @@ type QueryGroup struct {
 	StartMS   int64        `json:"start_ms,omitempty"`
 	Metrics   QueryMetrics `json:"metrics"`
 }
+type QueryCompaction struct {
+	Metrics  QueryMetrics     `json:"metrics"`
+	Failures map[string]int64 `json:"failures"`
+}
 type QuerySummary struct {
-	Version int                     `json:"version"`
-	Bound   string                  `json:"bound"`
-	NowMS   int64                   `json:"now_ms"`
-	Totals  QueryMetrics            `json:"totals"`
-	Groups  map[string][]QueryGroup `json:"groups"`
+	Compaction *QueryCompaction        `json:"compaction,omitempty"`
+	Classified int64                   `json:"classified,omitempty"`
+	Version    int                     `json:"version"`
+	Bound      string                  `json:"bound"`
+	NowMS      int64                   `json:"now_ms"`
+	Totals     QueryMetrics            `json:"totals"`
+	Groups     map[string][]QueryGroup `json:"groups"`
 }
 type queryGroupKey struct {
 	module, api, model, source, auth string
@@ -369,6 +383,14 @@ func validateQuery(q *QueryRequest) (*time.Location, error) {
 		return nil, ErrQueryInvalid
 	}
 	if q.Filter.Minimum != nil && *q.Filter.Minimum < 0 || q.Filter.Maximum != nil && *q.Filter.Maximum < 0 || q.Filter.Minimum != nil && q.Filter.Maximum != nil && *q.Filter.Minimum > *q.Filter.Maximum {
+		return nil, ErrQueryInvalid
+	}
+	f := q.Filter
+	if f.RequestKind != nil && *f.RequestKind != "" && *f.RequestKind != "compaction" && *f.RequestKind != "inference" ||
+		f.ClientTransport != nil && *f.ClientTransport != "" && *f.ClientTransport != "http" && *f.ClientTransport != "sse" && *f.ClientTransport != "websocket" ||
+		f.UpstreamTransport != nil && *f.UpstreamTransport != "" && *f.UpstreamTransport != "http" && *f.UpstreamTransport != "websocket" ||
+		f.CompactionMode != nil && *f.CompactionMode != "" && *f.CompactionMode != "native" && *f.CompactionMode != "cpa" ||
+		f.SummaryModel != nil && len(*f.SummaryModel) > 256 {
 		return nil, ErrQueryInvalid
 	}
 	for _, state := range []string{q.Filter.CacheReadState, q.Filter.CacheWriteState} {
@@ -429,6 +451,17 @@ func queryTimeMatches(q QueryRequest, d RequestDetail) bool {
 	return q.ToMS == nil || ms > 0 && ms <= *q.ToMS
 }
 func queryFilterMatches(f QueryFilter, api, model string, d RequestDetail, tierVersion int) bool {
+	var e coreusage.Execution
+	if d.Execution != nil {
+		e = *d.Execution
+	}
+	if f.RequestKind != nil && *f.RequestKind != e.RequestKind || f.ClientTransport != nil && *f.ClientTransport != e.ClientTransport ||
+		f.UpstreamTransport != nil && *f.UpstreamTransport != d.UpstreamTransport || f.CompactionMode != nil && *f.CompactionMode != e.CompactionMode ||
+		f.SummaryModel != nil && *f.SummaryModel != e.SummaryModel ||
+		f.PlanningRequests != nil && (e.PlanningRequests == nil || *e.PlanningRequests != *f.PlanningRequests) ||
+		f.InferenceRequests != nil && (e.InferenceRequests == nil || *e.InferenceRequests != *f.InferenceRequests) {
+		return false
+	}
 	if f.Model != nil && *f.Model != model || f.API != nil && *f.API != api || f.AuthIndex != nil && *f.AuthIndex != d.AuthIndex || f.Failed != nil && *f.Failed != d.Failed {
 		return false
 	}
@@ -594,6 +627,26 @@ func (s *RequestStatistics) QuerySummary(ctx context.Context, q QueryRequest, pr
 			return nil
 		}
 		result.Totals.add(d, model, q.Rules[model], prices, q.ServiceTierVersion)
+		if d.Execution != nil {
+			result.Classified++
+			if d.Execution.RequestKind == "compaction" {
+				if result.Compaction == nil {
+					result.Compaction = &QueryCompaction{Failures: map[string]int64{}}
+				}
+				c := result.Compaction
+				c.Metrics.add(d, model, q.Rules[model], prices, q.ServiceTierVersion)
+				if d.Failed {
+					reason := d.FailureReason
+					if reason == "" {
+						reason = "unknown"
+					}
+					if _, exists := c.Failures[reason]; !exists && len(c.Failures) >= 128 {
+						reason = "other"
+					}
+					c.Failures[reason]++
+				}
+			}
+		}
 		keys := make([]queryGroupKey, 0, 8)
 		if modules["models"] {
 			keys = append(keys, queryGroupKey{module: "models", model: model})
@@ -642,6 +695,9 @@ func (s *RequestStatistics) QuerySummary(ctx context.Context, q QueryRequest, pr
 	}
 	result.Bound = q.Bound
 	result.Totals.finish()
+	if result.Compaction != nil {
+		result.Compaction.Metrics.finish()
+	}
 	for key, g := range groups {
 		g.Metrics.finish()
 		result.Groups[key.module] = append(result.Groups[key.module], *g)

@@ -301,6 +301,7 @@ func validateUsageImportRawShape(data []byte, version int) error {
 					"size_version",
 					"client_request_bytes",
 					"client_request_encoding",
+					"execution",
 					"upstream_transport",
 					"upstream_request_bytes",
 					"upstream_request_wire_bytes",
@@ -310,6 +311,9 @@ func validateUsageImportRawShape(data []byte, version int) error {
 					return err
 				}
 				if err := validateUsageTokenBreakdownRawShape(detailObject, version); err != nil {
+					return err
+				}
+				if err := validateUsageExecutionShape(detailObject, version); err != nil {
 					return err
 				}
 				if err := validateUsageTimingRawShape(detailObject, version); err != nil {
@@ -345,6 +349,43 @@ func validateUsageImportRawShape(data []byte, version int) error {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func validateUsageExecutionShape(detail map[string]json.RawMessage, version int) error {
+	raw, ok := detail["execution"]
+	if !ok {
+		return nil
+	}
+	if version != 3 {
+		return errors.New("execution requires canonical usage v3")
+	}
+	fields, err := unmarshalUsageObject(raw)
+	if err != nil {
+		return err
+	}
+	// The typed record omits empty strings and ignores unknown keys. Reject
+	// either before decoding so accepted v3 archives round-trip losslessly.
+	for key, value := range fields {
+		v := bytes.TrimSpace(value)
+		if bytes.Equal(v, []byte("null")) {
+			return errors.New("null execution field")
+		}
+		switch key {
+		case "request_kind", "client_transport", "compaction_mode", "summary_model":
+			if bytes.Equal(v, []byte(`""`)) {
+				return errors.New("empty execution field")
+			}
+		case "planning_requests", "inference_requests":
+			// A present zero survives as a non-nil counter.
+		default:
+			return errors.New("unknown execution field")
+		}
+	}
+	var e coreusage.Execution
+	if json.Unmarshal(raw, &e) != nil || !e.Valid() {
+		return errors.New("invalid usage execution")
 	}
 	return nil
 }

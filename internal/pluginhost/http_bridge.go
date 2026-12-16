@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -189,7 +190,7 @@ func (c *hostHTTPClient) doHTTP(ctx context.Context, req pluginapi.HTTPRequest) 
 		if transport == nil {
 			transport = http.DefaultTransport
 		}
-		copyClient.Transport = hostHTTPUsageRoundTripper{base: transport, reporter: reporter}
+		copyClient.Transport = hostHTTPUsageRoundTripper{base: transport, reporter: reporter, model: strings.Clone(ojson.GetBytesNoCopy(req.Body, "model").Str)}
 		client = &copyClient
 	}
 	cliproxyexecutor.MarkUpstreamAttempt(ctx)
@@ -205,12 +206,14 @@ func (c *hostHTTPClient) doHTTP(ctx context.Context, req pluginapi.HTTPRequest) 
 }
 
 type hostHTTPUsageRoundTripper struct {
+	model    string
 	base     http.RoundTripper
 	reporter *helps.UsageReporter
 }
 
 func (t hostHTTPUsageRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	// 每次实际发送都建立独立计数，重定向后的请求也遵守最终尝试语义。
+	t.reporter.ObserveExecutionHTTP(req, t.model)
 	addResponseBytes := t.reporter.ObserveUpstreamHTTPRequest(req)
 	resp, err := t.base.RoundTrip(req)
 	if err == nil && resp != nil && resp.Body != nil {

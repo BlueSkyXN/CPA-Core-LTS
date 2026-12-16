@@ -28,6 +28,9 @@ func (a *executorAdapter) formalUsageReporter(ctx context.Context, auth *coreaut
 		modelName = prepared.req.Model
 	}
 	reporter := helps.NewExecutorUsageReporter(ctx, a, modelName, auth)
+	if a.hasCopilotEngine() {
+		reporter.ObserveCopilotExecution()
+	}
 	reporter.SetTranslatedReasoningEffort(prepared.req.Payload, prepared.inputFormat.String())
 	reporter.SetOutboundServiceTier(prepared.req.Payload)
 	reporter.SetUsageProvenance(coreusage.UsageProvenanceUnavailable)

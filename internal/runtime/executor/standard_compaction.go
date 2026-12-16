@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"bytes"
 	"context"
 	"net/http"
 	"strings"
@@ -52,10 +51,8 @@ func executeStandardCompaction(ctx context.Context, cfg *config.Config, ex summa
 	if helps.PluginCompactionHasTakeover(decision) {
 		return helps.BuildPluginCompactionResponse(ctx, nil, a, provider, req, opts, model, decision)
 	}
-	if !decision.Handled || len(bytes.TrimSpace(decision.SummaryBody)) == 0 {
-		if err := validateCodexLocalCompactionSource(ctx, source); err != nil {
-			return x.Response{}, err
-		}
+	if err := helps.ValidateLocalCompactionSource(ctx, source, decision); err != nil {
+		return x.Response{}, err
 	}
 	payload, err := spec.PrepareRoutedSummary(source, model, decision)
 	if err != nil {
@@ -70,6 +67,7 @@ func executeStandardCompaction(ctx context.Context, cfg *config.Config, ex summa
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx = helps.WithSummaryExecution(ctx)
 	summary, err := ex.Execute(context.WithValue(ctx, summaryTurnKey{}, true), a, inner, o)
 	if err != nil {
 		return x.Response{}, err

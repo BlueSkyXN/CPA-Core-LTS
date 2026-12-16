@@ -33,6 +33,8 @@ class PackageTests(unittest.TestCase):
                 libraries = [item for item in archive.namelist() if item.endswith(".so")]
                 self.assertEqual(len(libraries), 1)
                 self.assertNotIn("/", libraries[0])
+                if name.startswith("cpa-provider-copilot_"):
+                    self.assertEqual(libraries, ["cpa-provider-copilot.so"])
                 if name.startswith("cpa-provider-qoder_"):
                     self.assertIn("THIRD_PARTY_NOTICES.md", archive.namelist())
         self.assertEqual(self.package(), manifest)

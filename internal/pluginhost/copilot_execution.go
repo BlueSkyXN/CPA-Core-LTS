@@ -24,7 +24,10 @@ import (
 )
 
 func (a *executorAdapter) hasCopilotEngine() bool {
-	return a != nil && a.pluginID == copilot.Provider && a.provider == copilot.Provider && a.copilotV1 != nil
+	// Discovery strips valid -v<version> suffixes. Keep the actual file ID
+	// for ownership, configuration, Home grants and usage attribution.
+	return a != nil && (a.pluginID == "cpa-provider-copilot" || a.pluginID == "copilot") &&
+		a.provider == copilot.Provider && a.copilotV1 != nil
 }
 
 func (a *executorAdapter) copilotHome(ctx context.Context, auth *coreauth.Auth) bool {

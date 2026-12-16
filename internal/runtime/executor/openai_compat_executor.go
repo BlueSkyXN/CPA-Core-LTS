@@ -130,6 +130,9 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 			}
 		}
 	}
+	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+		return resp, errPrev
+	}
 
 	if opts.SourceFormat.String() == "embeddings" {
 		return e.executeEmbeddings(ctx, auth, req, opts)
@@ -506,6 +509,9 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 			return e.executeOpenAICompatResponsesCompactionStream(ctx, auth, req, opts, baseURL, apiKey, compat)
 		}
+	}
+	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+		return nil, errPrev
 	}
 
 	if opts.Alt != "responses/compact" && (opts.SourceFormat.String() == "openai-response" || opts.SourceFormat.String() == "codex") {
@@ -1034,6 +1040,9 @@ func (e *OpenAICompatExecutor) executeOpenAICompatResponsesCompaction(ctx contex
 	if helps.PluginCompactionHasTakeover(decision) {
 		return helps.BuildPluginCompactionResponse(ctx, nil, auth, e.Identifier(), req, opts, baseModel, decision)
 	}
+	if err := helps.ValidateLocalCompactionSource(ctx, sourcePayload, decision); err != nil {
+		return resp, err
+	}
 
 	summaryPayload, errPrep := helps.ResolveCompactionPromptSpec(e.cfg).PreparePluginOrDefaultCompactionSummaryPayload(sourcePayload, baseModel, decision, false)
 	if errPrep != nil {
@@ -1049,6 +1058,7 @@ func (e *OpenAICompatExecutor) executeOpenAICompatResponsesCompaction(ctx contex
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.CompactionHooks = nil
 
+	ctx = helps.WithSummaryExecution(ctx)
 	summaryResp, errSummary := e.executeWithCredentials(context.WithValue(ctx, summaryTurnKey{}, true), auth, summaryReq, summaryOpts, baseURL, apiKey, compat)
 	if errSummary != nil {
 		return resp, errSummary

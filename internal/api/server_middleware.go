@@ -34,6 +34,7 @@ var corsExposedResponseHeaders = []string{
 	"X-CPA-Config-Raw",
 	"X-CPA-REASONING-EFFORT-POLICY",
 	"X-CPA-AUTO-MODEL",
+	"X-CPA-Codex-Compaction",
 	managementHandlers.ServerIDHeader,
 	"X-CPA-HOME-VERSION",
 	"X-CPA-HOME-BUILD-DATE",

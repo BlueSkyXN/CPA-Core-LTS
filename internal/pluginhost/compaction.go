@@ -8,6 +8,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
@@ -256,7 +257,7 @@ func normalizeCompactionExpandResponse(pluginID string, resp pluginapi.Compactio
 				return pluginapi.CompactionExpandResponse{}, false
 			}
 			itemType := strings.TrimSpace(parsed.Get("type").String())
-			if itemType == "compaction" || itemType == "compaction_trigger" {
+			if helps.IsCompactionHistoryType(itemType) || itemType == "compaction_trigger" {
 				log.WithFields(log.Fields{"plugin_id": pluginID, "item_type": itemType}).Warn("pluginhost: compaction provider returned forbidden replacement item type")
 				return pluginapi.CompactionExpandResponse{}, false
 			}

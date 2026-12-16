@@ -15,6 +15,9 @@ import (
 )
 
 func (e *CopilotExecutor) expandCompaction(ctx context.Context, a *auth.Auth, req *x.Request, opts *x.Options) error {
+	if err := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); err != nil && !requestsCompaction(*req, *opts) {
+		return err
+	}
 	if !helps.HasResponsesCompactionItem(req.Payload) && !helps.HasResponsesCompactionItem(opts.OriginalRequest) {
 		return nil
 	}

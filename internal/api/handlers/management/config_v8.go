@@ -37,6 +37,9 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	}
 	raw := onDisk.Bytes()
 	c.Header("ETag", configRevision(raw))
+	if c.Request.Method == http.MethodGet {
+		c.Header("X-CPA-Codex-Compaction", "1")
+	}
 	if c.Request.Method != http.MethodGet && !checkConfigRevision(c, raw, true) {
 		return
 	}
