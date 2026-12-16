@@ -589,6 +589,9 @@ func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeKimiResponsesCompaction(ctx, auth, req, opts)
 	}
+	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+		return resp, errPrev
+	}
 
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
@@ -728,6 +731,9 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeKimiResponsesCompactionStream(ctx, auth, req, opts)
+	}
+	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+		return nil, errPrev
 	}
 
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)

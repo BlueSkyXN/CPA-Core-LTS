@@ -33,7 +33,7 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	if e.shouldCompactCompatResponsesTrigger(isCompat, req, opts) {
 		return e.CodexExecutor.executeCodexResponsesCompaction(ctx, auth, req, opts)
 	}
-	if errPrev := rejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
 		return resp, errPrev
 	}
 	apiKey, baseURL := codexCredsForRequest(ctx, auth, opts.Headers)

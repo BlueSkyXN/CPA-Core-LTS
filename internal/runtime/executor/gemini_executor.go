@@ -136,6 +136,9 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	if requestsCompaction(req, opts) {
 		return executeStandardCompaction(ctx, e.cfg, e, auth, req, opts)
 	}
+	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+		return resp, errPrev
+	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if shouldExecuteNativeInteractions(auth, opts) {
 		return e.executeInteractions(ctx, auth, req, opts)
@@ -327,6 +330,9 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	}
 	if requestsCompaction(req, opts) {
 		return streamStandardCompaction(ctx, e.cfg, e, auth, req, opts)
+	}
+	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+		return nil, errPrev
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if shouldExecuteNativeInteractions(auth, opts) {

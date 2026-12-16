@@ -44,3 +44,16 @@ func ValidateLocalCompactionSource(ctx context.Context, payload []byte, decision
 	}
 	return nil
 }
+
+// RejectSyntheticCompactionPreviousResponseID runs after session-local replay.
+// A remaining CPA response ID has no upstream parent and cannot identify a
+// transcript on another connection or provider.
+func RejectSyntheticCompactionPreviousResponseID(ctx context.Context, payload []byte) error {
+	if !bytes.Contains(payload, []byte(antigravityCompactionResponseIDPrefix)) && !bytes.Contains(payload, []byte(`\u`)) {
+		return nil
+	}
+	if !RecognizedResponsesCompactionResponseID(ojson.GetBytesNoCopy(payload, "previous_response_id").Str) {
+		return nil
+	}
+	return missingCompactionParent(ctx, payload, "previous_response_id references a local compaction response; resend full conversation input without previous_response_id")
+}

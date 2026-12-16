@@ -745,6 +745,23 @@ func TestResponsesWebsocketGeminiLocalCompactionReplay(t *testing.T) {
 		if prev != "" {
 			frame["previous_response_id"] = prev
 		}
+		if i == 2 {
+			// Another websocket has no checkpoint for this ID. The original
+			// websocket below must still be able to continue from it.
+			other, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/responses", nil)
+			if errDial != nil {
+				t.Fatal(errDial)
+			}
+			defer other.Close()
+			_ = other.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if errWrite := other.WriteJSON(frame); errWrite != nil {
+				t.Fatal(errWrite)
+			}
+			_, data, errRead := other.ReadMessage()
+			if errRead != nil || ojson.GetBytes(data, "error.code").Str != "previous_response_not_found" || len(requests) != 0 {
+				t.Fatalf("foreign websocket continuation was not rejected locally: %s, %v", data, errRead)
+			}
+		}
 		if err := c.WriteJSON(frame); err != nil {
 			t.Fatal(err)
 		}

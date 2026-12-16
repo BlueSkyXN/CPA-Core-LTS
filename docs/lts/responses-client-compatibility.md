@@ -53,6 +53,10 @@ Codex 的 `compaction_trigger` 请求一次压缩，历史中的 `compaction` �
 
 CPA 仅解封具有自身封装格式的历史。相同胶囊在同一输入数组只展开一次，保留不同胶囊的顺序和开发者上下文角色。损坏的 CPA 数据或只有 CPA 标识却没有可用密文时返回 400。原生 Responses 路径保留原生状态，xAI 按 Grok 协议过滤，无法表示的目标丢弃外来状态。CPA 无法把原生密文还原成可携带的明文摘要。已有插件接管、展开和封包接口保持不变。
 
+CPA 在本地生成摘要前检查可用历史。请提供完整输入，省略 `previous_response_id`。只有控制项、无法解析的引用、空媒体声明或过滤后没有可用内容的请求会返回 400。插件可接管压缩或提供自己的完整摘要请求。原生压缩沿用上游协议。
+
+普通续聊可以在当前 WebSocket 上引用本连接仍可恢复的压缩响应。改用 HTTP、SSE 或其他连接时，请将返回的完整压缩项连同后续消息放入 `input`，去掉 `previous_response_id`。`resp_ag_compact_*` 只标识本地响应，上游无法凭该 ID 找回历史。
+
 默认 `client.codex.compaction.prompt-profile` 为 `codex`，也可用 `legacy`。可单独设置多行 `summary-prompt` 与 `summary-prefix`。v8 管理配置读取返回 `X-CPA-Codex-Compaction: 1` 供面板判断支持状态。客户端的 `remote_compaction` 仍由客户端管理。
 
 ### 本地回归

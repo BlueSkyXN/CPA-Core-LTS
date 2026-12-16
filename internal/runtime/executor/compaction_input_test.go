@@ -117,3 +117,23 @@ func TestLocalCompactionRetainedNativeHistory(t *testing.T) {
 		}
 	}
 }
+
+func TestSyntheticCompactionParentRequiresReplay(t *testing.T) {
+	cfg := &config.Config{}
+	providers := append(localSummaryProviders(), NewGoogleUltraExecutor(cfg), NewXAIExecutor(cfg), NewCodexExecutor(cfg), NewCopilotExecutor(cfg))
+	for _, ex := range providers {
+		t.Run(ex.Identifier(), func(t *testing.T) {
+			requireRejectedCompaction(t, ex, `{"event_id":"ev_retry","previous_response_id":"resp_ag_compact_fixture","input":[{"role":"user","content":"delta"}]}`, true)
+		})
+	}
+	for _, body := range []string{
+		`{"previous_response_id":"resp_native"}`,
+		`{"input":"resp_ag_compact_fixture"}`,
+		`{"input":[{"type":"function_call_output","output":"resp_ag_compact_fixture"}]}`,
+	} {
+		if err := helps.RejectSyntheticCompactionPreviousResponseID(t.Context(), []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	compactTestStatus(t, helps.RejectSyntheticCompactionPreviousResponseID(t.Context(), []byte(`{"previous_response_id":"resp_ag_comp\u0061ct_fixture"}`)), 400)
+}

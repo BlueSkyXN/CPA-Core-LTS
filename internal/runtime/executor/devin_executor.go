@@ -247,6 +247,9 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	if requestsCompaction(req, opts) {
 		return e.executeDevinResponsesCompaction(ctx, auth, req, opts)
 	}
+	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+		return resp, errPrev
+	}
 	targetModel := thinking.ParseSuffix(req.Model).ModelName
 
 	reporter := helps.NewExecutorUsageReporter(ctx, e, targetModel, auth)
@@ -383,6 +386,9 @@ func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeDevinResponsesCompactionStream(ctx, auth, req, opts)
+	}
+	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+		return nil, errPrev
 	}
 	targetModel := thinking.ParseSuffix(req.Model).ModelName
 

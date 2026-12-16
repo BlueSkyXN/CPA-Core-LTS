@@ -130,6 +130,9 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 			}
 		}
 	}
+	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+		return resp, errPrev
+	}
 
 	if opts.SourceFormat.String() == "embeddings" {
 		return e.executeEmbeddings(ctx, auth, req, opts)
@@ -506,6 +509,9 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 			return e.executeOpenAICompatResponsesCompactionStream(ctx, auth, req, opts, baseURL, apiKey, compat)
 		}
+	}
+	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+		return nil, errPrev
 	}
 
 	if opts.Alt != "responses/compact" && (opts.SourceFormat.String() == "openai-response" || opts.SourceFormat.String() == "codex") {
