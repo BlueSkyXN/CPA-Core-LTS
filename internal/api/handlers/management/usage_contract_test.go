@@ -1654,3 +1654,73 @@ func TestUsageExecutionImportValidation(t *testing.T) {
 		t.Fatal("execution lost or duplicated")
 	}
 }
+
+func TestUsageExecutionArchiveLosslessImport(t *testing.T) {
+	const full = `{"request_kind":"compaction","compaction_mode":"cpa","summary_model":"fixture","client_transport":"sse","planning_requests":0,"inference_requests":1}`
+	const row = `"tokens":{"input_tokens":1,"output_tokens":1,"reasoning_tokens":0,"cached_tokens":0,"total_tokens":2}`
+	for _, tc := range []struct {
+		name, fields string
+		valid        bool
+	}{
+		{"absent", "", true},
+		{"missing_counts", `"execution":{"request_kind":"inference"},`, true},
+		{"native", `"execution":{"request_kind":"compaction","compaction_mode":"native"},`, true},
+		{"all", `"execution":` + full + `,`, true},
+		{"max_count", `"execution":{"request_kind":"inference","inference_requests":4294967295},`, true},
+		{"detail_alias", `"EXECUTION":` + full + `,`, false},
+		{"detail_duplicate_alias", `"execution":` + full + `,"EXECUTION":` + full + `,`, false},
+		{"member_alias", `"execution":{"CLIENT_TRANSPORT":"sse",` + full[1:] + `,`, false},
+		{"unrecognized", `"execution":{"future_counter":1,` + full[1:] + `,`, false},
+		{"empty_transport", `"execution":{"request_kind":"compaction","client_transport":""},`, false},
+		{"empty_mode", `"execution":{"request_kind":"compaction","compaction_mode":""},`, false},
+		{"empty_model", `"execution":{"request_kind":"compaction","compaction_mode":"cpa","summary_model":""},`, false},
+		{"count_overflow", `"execution":{"request_kind":"inference","inference_requests":4294967296},`, false},
+		{"null_count", `"execution":{"request_kind":"compaction","planning_requests":null},`, false},
+		{"blank_model", `"execution":{"request_kind":"compaction","compaction_mode":"cpa","summary_model":" "},`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A valid row precedes the candidate so that a partial merge is observable.
+			snapshot := `{"apis":{"fixture":{"models":{"model":{"details":[{"timestamp":"2026-09-01T10:00:00Z",` + row + `},{"timestamp":"2026-09-01T10:00:01Z",` + tc.fields + row + `}]}}}}}`
+			for _, raw := range []string{`{"version":3,"usage":` + snapshot + `}`, `{"usage":` + snapshot + `,"version":3}`} {
+				body := []byte(raw)
+				if err := validateUsageImportRawShape(body, 3); (err == nil) != tc.valid {
+					t.Fatalf("raw shape check: %v", err)
+				}
+				h := &Handler{}
+				h.SetUsageStatistics(usage.NewRequestStatistics())
+				resp := performUsageImport(h, body)
+				if !tc.valid {
+					if resp.Code != http.StatusBadRequest || !bytes.Contains(resp.Body.Bytes(), []byte(usageCodeShapeInvalid)) || exportUsageStatistics(t, h).Usage.TotalRequests != 0 {
+						t.Fatalf("expected atomic shape rejection, got %d %s", resp.Code, resp.Body.String())
+					}
+					continue
+				}
+				if resp.Code != http.StatusOK {
+					t.Fatalf("valid archive rejected: %d %s", resp.Code, resp.Body.String())
+				}
+				archive := exportUsageStatistics(t, h)
+				if archive.Version != 3 || archive.Usage.TotalRequests != 2 || archive.Usage.TotalTokens != 4 {
+					t.Fatal("archive totals changed")
+				}
+				var expected, actual map[string]any
+				if err := json.Unmarshal([]byte(`{`+tc.fields+row+`}`), &expected); err != nil {
+					t.Fatal(err)
+				}
+				detail := archive.Usage.APIs["fixture"].Models["model"].Details[1]
+				data, err := json.Marshal(detail)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = json.Unmarshal(data, &actual); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(expected["execution"], actual["execution"]) {
+					t.Fatalf("execution changed: %v vs %v", expected["execution"], actual["execution"])
+				}
+				if receipt := importUsageStatistics(t, h, archive.Usage); receipt.Added != 0 || receipt.Skipped != 2 {
+					t.Fatal("reimport changed identity")
+				}
+			}
+		})
+	}
+}

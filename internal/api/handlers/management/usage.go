@@ -365,12 +365,22 @@ func validateUsageExecutionShape(detail map[string]json.RawMessage, version int)
 	if err != nil {
 		return err
 	}
-	if err = rejectUsageFieldAliases(fields, "request_kind", "client_transport", "compaction_mode", "summary_model", "planning_requests", "inference_requests"); err != nil {
-		return err
-	}
-	for _, key := range []string{"request_kind", "client_transport", "compaction_mode", "summary_model", "planning_requests", "inference_requests"} {
-		if v, present := fields[key]; present && bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+	// The typed record omits empty strings and ignores unknown keys. Reject
+	// either before decoding so accepted v3 archives round-trip losslessly.
+	for key, value := range fields {
+		v := bytes.TrimSpace(value)
+		if bytes.Equal(v, []byte("null")) {
 			return errors.New("null execution field")
+		}
+		switch key {
+		case "request_kind", "client_transport", "compaction_mode", "summary_model":
+			if bytes.Equal(v, []byte(`""`)) {
+				return errors.New("empty execution field")
+			}
+		case "planning_requests", "inference_requests":
+			// A present zero survives as a non-nil counter.
+		default:
+			return errors.New("unknown execution field")
 		}
 	}
 	var e coreusage.Execution

@@ -138,6 +138,8 @@ Canonical v3 可选 `token_breakdown` 复用 SDK 的 accounting schema 2（`sche
 | `planning_requests` | 已识别的动态 Copilot 宿主回调中，实际发往 /auto、/model/fusion 的 POST 次数。观测到推理且无规划时为 0。 |
 | `inference_requests` | 同一计量记录中可识别的 Responses、compact、Chat、Messages、Gemini 生成、Interactions HTTP 发送以及已观测的 WS create/append 尝试，包含重试和失败。模型目录、凭据交换、计数请求不计入。 |
 
+v3 导入时，`execution` 可以省略。提供时必须包含 `request_kind`，只接受上表的六个原名字段。空字符串、null、大小写别名和未知成员会使整份导入返回 `usage_shape_invalid`，避免复导时丢失字段。计数可省略，显式 0 会原样保留。读取运行态时仍可忽略新增成员。
+
 计量单元沿用既有 Usage reporter。一次客户端操作可能有多个账号或重试明细，单条记录也可能涉及多次物理请求。副模型不重复分摊同次发送。调用计数不能证明供应商实际扣费、底层部署模型或手动、自动触发来源。未经过观测点的 SDK、外部插件、转发或提前失败路径保留未知。队列原有 `is_compaction` 是会话拓扑信息，不能用来识别本次操作。
 
 summary 和 pricing 的 `classified` 为已分类匹配条数，缺省表示零。存在压缩记录时返回 `compaction.metrics` 和 `compaction.failures`，后者按安全原因码计数，缺失归入 unknown，超过 128 种后新类别合并为 other。复用同一查询边界、时间、筛选、Token 和价格分组，不改变去重键、历史总量或 canonical v3 版本。旧 Core 可忽略可选字段，降级后重新导出会失去观测，严格逐字段恢复校验应阻止将其作为无损恢复。
