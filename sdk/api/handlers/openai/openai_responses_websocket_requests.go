@@ -10,6 +10,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
 )
@@ -102,7 +103,13 @@ func normalizeResponseSubsequentRequest(rawJSON []byte, lastRequest []byte, last
 	// compact transcript on the next `response.create`. When the input already
 	// contains historical model output items, treating it as an incremental append
 	// duplicates stale turn-state and can leave late orphaned function_call items.
-	if shouldReplaceWebsocketTranscript(rawJSON, nextInput) {
+	// Portable CPA history supersedes the prior turn even after a route change.
+	// Preserve malformed envelopes for validation at the selected executor.
+	portable := helps.HasRecognizedResponsesCompactionItem(rawJSON)
+	if portable && helps.HasResponsesCompactionTrigger(rawJSON) && strings.TrimSpace(ojson.GetBytesNoCopy(rawJSON, "previous_response_id").Str) != "" {
+		return nil, lastRequest, &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: fmt.Errorf("compaction requires full history without previous_response_id")}
+	}
+	if portable || shouldReplaceWebsocketTranscript(rawJSON, nextInput) {
 		normalized := normalizeResponseTranscriptReplacement(rawJSON, lastRequest)
 		return normalized, bytes.Clone(normalized), nil
 	}

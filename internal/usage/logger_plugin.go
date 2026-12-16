@@ -110,6 +110,7 @@ type modelStats struct {
 
 // RequestDetail stores request-level metadata and token usage for a single request.
 type RequestDetail struct {
+	Execution             *coreusage.Execution        `json:"execution,omitempty"`
 	CacheObservation      *coreusage.CacheObservation `json:"cache_observation,omitempty"`
 	RequestID             string                      `json:"request_id,omitempty"`
 	DiagnosticsID         string                      `json:"diagnostics_id,omitempty"`
@@ -475,7 +476,7 @@ func (snapshot StatisticsSnapshot) ValidateCanonicalV3TokenStats() error {
 	for _, api := range snapshot.APIs {
 		for _, model := range api.Models {
 			for _, detail := range model.Details {
-				if !validTokenBreakdownDetail(detail) || !detail.CacheObservation.Valid() {
+				if !validTokenBreakdownDetail(detail) || !detail.CacheObservation.Valid() || !detail.Execution.Valid() {
 					return ErrInvalidCanonicalTokenStats
 				}
 			}
@@ -661,6 +662,7 @@ func (s *RequestStatistics) Record(ctx context.Context, record coreusage.Record)
 		responseCyberProgram = record.Detail.ResponseCyberProgram
 	}
 	requestDetail := RequestDetail{
+		Execution:             record.Execution.Clone(),
 		CacheObservation:      record.Detail.CacheObservation.Clone(),
 		RequestID:             record.RequestID,
 		DiagnosticsID:         record.DiagnosticsID,
@@ -1314,6 +1316,7 @@ var failureReasonSignatures = []struct {
 	signature string
 	class     string
 }{
+	{signature: "upstream returned an incomplete or invalid compaction summary", class: "invalid_compaction_summary"},
 	{signature: "upstream connect error or disconnect/reset before headers", class: "upstream_connect_failure"},
 	{signature: "connection reset by peer", class: "connection_reset"},
 	{signature: "connection refused", class: "connection_refused"},
@@ -1549,6 +1552,7 @@ func sumNonNegativeTokenCounts(tokens ...int64) (int64, bool) {
 }
 
 func cloneRequestDetail(detail RequestDetail) RequestDetail {
+	detail.Execution = detail.Execution.Clone()
 	detail.CacheObservation = detail.CacheObservation.Clone()
 	detail.Tokens = cloneTokenStats(detail.Tokens)
 	detail.OutputTiming = detail.OutputTiming.Clone()

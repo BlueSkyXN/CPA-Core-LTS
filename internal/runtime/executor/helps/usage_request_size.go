@@ -105,6 +105,7 @@ func (r *UsageReporter) ObserveUpstreamWebsocketRequestTo(body []byte, endpoint,
 }
 
 func (r *UsageReporter) observeWebsocketRequest(payloadBytes int, body []byte, endpoint string, headers http.Header) {
+	r.observeExecutionWebsocket(body)
 	r.ObserveWebsocketHandshakePayload(body, endpoint, headers)
 	attempt := &upstreamSizeAttempt{transport: usage.UpstreamTransportWebsocket}
 	if payloadBytes > 0 {

@@ -143,13 +143,13 @@ func TestObserveFormalPluginStreamUsageRecordsEmptyAndCancelledStreamsAsFailures
 
 func TestFormalPluginResponseHeadersReachUsageRecord(t *testing.T) {
 	const sinkName = "test:formal-plugin-response-headers"
+	const authID = "auth-headers"
 	records := make(chan coreusage.Record, 1)
-	coreusage.RegisterNamedPlugin(sinkName, coreUsagePluginFunc(func(_ context.Context, record coreusage.Record) {
-		if record.Provider == "plugin-provider" {
+	registerTestUsagePlugin(t, sinkName, coreUsagePluginFunc(func(_ context.Context, record coreusage.Record) {
+		if record.Provider == "plugin-provider" && record.AuthID == authID {
 			records <- record
 		}
 	}))
-	t.Cleanup(func() { coreusage.RegisterNamedPlugin(sinkName, noopFormalPluginUsageSink{}) })
 
 	host := New()
 	adapter := newCurrentExecutorAdapterForTest(host, "usage-headers", &fakeExecutor{
@@ -161,7 +161,7 @@ func TestFormalPluginResponseHeadersReachUsageRecord(t *testing.T) {
 		},
 	}, []sdktranslator.Format{sdktranslator.FormatOpenAI}, []sdktranslator.Format{sdktranslator.FormatOpenAI})
 	ctx := internallogging.WithResponseHeadersHolder(context.Background())
-	_, errExecute := adapter.Execute(ctx, &coreauth.Auth{ID: "auth-headers", Provider: "plugin-provider"}, coreexecutor.Request{
+	_, errExecute := adapter.Execute(ctx, &coreauth.Auth{ID: authID, Provider: "plugin-provider"}, coreexecutor.Request{
 		Model: "model-headers", Payload: []byte(`{"model":"model-headers"}`),
 	}, coreexecutor.Options{})
 	if errExecute != nil {

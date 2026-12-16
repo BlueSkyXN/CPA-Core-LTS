@@ -14,6 +14,10 @@ on:
       - 'LICENSE'
       - 'examples/plugin/pat-providers.config.yaml'
       - 'scripts/*pat*providers*'
+      - 'scripts/patproviders/**'
+      - 'internal/pluginhost/**'
+      - 'sdk/cliproxy/service_copilot*'
+      - 'internal/runtime/executor/copilot*'
       - '.github/workflows/pat-provider-delivery.yml'
   workflow_dispatch:
     inputs:
@@ -57,7 +61,7 @@ jobs:
         run: |
           set -eu
           if [ "$PUBLISH" = true ]; then
-            printf '%s' "$RELEASE_TAG" | grep -Eq '^v[0-9][A-Za-z0-9._-]*-lts-[A-Za-z0-9._-]+$'
+            grep -Eq '^v[0-9][A-Za-z0-9._-]*-lts-[A-Za-z0-9._-]+$' <<< "$RELEASE_TAG"
             test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
           fi
           {
@@ -82,6 +86,7 @@ jobs:
           fi
           (cd examples/plugin/qoder/go && go test -count=1 ./... && go test -race -count=1 ./... && go vet ./...)
           (cd examples/plugin/copilot/go && go test -count=1 ./... && go test -race -count=1 ./... && go vet ./...)
+          go test -count=1 -v ./sdk/cliproxy -run '^TestCopilotPluginAccountRoutes$'
           (cd examples/plugin/codebuddy/go && go test -race -count=1 ./... && go vet ./...)
           go test -count=1 ./test -run '^TestCodeBuddyDynamic'
           CP_NODE="$(command -v node)" go -C examples/plugin/zcode-coding-plan/go test -race -count=1 ./...
@@ -152,6 +157,8 @@ jobs:
                   assert len(so_infos) == 1, f"{asset}: expected 1 .so, found {[i.filename for i in so_infos]}"
                   so_info = so_infos[0]
                   assert package.read(so_info.filename)[:4] == bytes.fromhex("7f454c46"), f"{asset}: {so_info.filename} is not ELF"
+                  if asset.startswith("cpa-provider-copilot_"):
+                      assert so_info.filename == "cpa-provider-copilot.so"
                   if asset.startswith("zcode-coding-plan_"):
                       assert so_info.filename == "zcode-coding-plan.so"
                       assert "api_key" in json.loads(package.read("auth.example.json"))
@@ -203,6 +210,27 @@ jobs:
               with open(summary_path, "a", encoding="utf-8") as fh:
                   fh.write("\n".join(lines))
           PY
+      - name: Exercise Copilot in the PAT image and the unmodified release ZIP
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          version="$(jq -er '.plugins.copilot' provider-artifacts/pat-provider-bundle.json)"
+          archive="provider-artifacts/cpa-provider-copilot_${version}_linux_${ARCH}.zip"
+          fixture="$(mktemp -d)"
+          unzip -q "$archive" cpa-provider-copilot.so -d "$fixture/plugins"
+          CPA_TEST_COPILOT_ROUTE_LIBRARY="$fixture/plugins/cpa-provider-copilot.so" \
+            CPA_TEST_COPILOT_COMPACTION=1 go test -count=1 -v ./sdk/cliproxy -run '^TestCopilotPluginAccountRoutes$'
+          CGO_ENABLED=0 go test -c -o "$fixture/check" ./scripts/patproviders
+          run_copilot_check() {
+            local library="$1"
+            shift
+            docker run --rm --network none -v "$fixture/check:/check:ro" \
+              -e CPA_PAT_CORE=/CLIProxyAPI/sky-cpa-core-lts -e CPA_PAT_COPILOT_LIBRARY="$library" \
+              "$@" cpa-pat:test /check -test.v -test.timeout=3m
+          }
+          run_copilot_check /opt/cpa-pat-plugins/cpa-provider-copilot.so
+          run_copilot_check /zip/cpa-provider-copilot.so -v "$fixture/plugins/cpa-provider-copilot.so:/zip/cpa-provider-copilot.so:ro"
       - name: Save image and platform metadata
         env:
           ARCH: ${{ matrix.arch }}

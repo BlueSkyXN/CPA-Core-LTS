@@ -202,3 +202,34 @@ func BenchmarkUsageQuery(b *testing.B) {
 		})
 	}
 }
+
+func TestUsageExecutionQueryAndDedupe(t *testing.T) {
+	s := queryFixture(3)
+	ctx := t.Context()
+	zero, one := uint32(0), uint32(1)
+	e := &coreusage.Execution{RequestKind: "compaction", ClientTransport: "sse", CompactionMode: "cpa", SummaryModel: "wire-model", PlanningRequests: &zero, InferenceRequests: &one}
+	s.Record(ctx, coreusage.Record{Model: "virtual", APIKey: "query-fixture", RequestedAt: time.UnixMilli(1800000000010), Execution: e, Detail: coreusage.Detail{InputTokens: 9, OutputTokens: 3, TotalTokens: 12}, Size: coreusage.RequestSize{UpstreamTransport: "http"}})
+	e.SummaryModel = "changed"
+	session := s.QueryCapabilities()
+	q := QueryRequest{Bound: session.Bound, NowMS: session.NowMS}
+	summary, err := s.QuerySummary(ctx, q, true)
+	if err != nil || summary.Classified != 1 || summary.Totals.Requests != 4 || summary.Compaction == nil || summary.Compaction.Metrics.Tokens != 12 || summary.Compaction.Metrics.Prices[0].Model != "virtual" {
+		t.Fatal("bad filtered compaction totals", err)
+	}
+	httpTransport, wire := "http", "wire-model"
+	q.Filter = QueryFilter{RequestKind: &e.RequestKind, CompactionMode: &e.CompactionMode, ClientTransport: &e.ClientTransport, UpstreamTransport: &httpTransport, SummaryModel: &wire, PlanningRequests: &zero, InferenceRequests: &one}
+	page, err := s.QueryDetails(ctx, q)
+	if err != nil || page.Total != 1 {
+		t.Fatalf("execution filters: %v %+v", err, page)
+	}
+	q.Filter = QueryFilter{PlanningRequests: &zero}
+	page, err = s.QueryDetails(ctx, q)
+	if err != nil || page.Total != 1 {
+		t.Fatal("unknown planning counted as zero")
+	}
+	snap := s.Snapshot()
+	snap.APIs["query-fixture"].Models["virtual"].Details[0].Execution = nil
+	if receipt, err := s.MergeSnapshot(snap); err != nil || receipt.Skipped != 4 || receipt.Added != 0 {
+		t.Fatal("optional fields changed identity", receipt, err)
+	}
+}

@@ -3248,3 +3248,39 @@ func TestFilterSSEUsageMetadataStaleTimerDoesNotDeleteNewerTraceEntry(t *testing
 		})
 	})
 }
+
+func TestUsageExecutionObservation(t *testing.T) {
+	ctx := WithInboundExecution(t.Context(), true, true, "", []byte(`{"input":[{"type":"compaction_summary","encrypted_content":"native"}]}`), nil)
+	r := NewUsageReporter(ctx, "copilot", "virtual", nil)
+	r.ObserveCopilotExecution()
+	send := func(path string) {
+		req, err := http.NewRequest(http.MethodPost, "https://example.invalid"+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.ObserveExecutionHTTP(req, "wire")
+	}
+	send("/copilot_internal/v2/token")
+	if e := r.executionSnapshot(""); e.RequestKind != "inference" || e.ClientTransport != "" || e.InferenceRequests != nil || e.PlanningRequests != nil {
+		t.Fatalf("unobserved was measured: %+v", e)
+	}
+	send("/model/fusion")
+	send("/chat/completions")
+	send("/chat/completions")
+	send("/responses")
+	send("/messages")
+	e := r.executionSnapshot("")
+	if *e.PlanningRequests != 1 || *e.InferenceRequests != 4 || e.SummaryModel != "" {
+		t.Fatalf("bad request counts: %+v", e)
+	}
+	send("/messages")
+	if *e.InferenceRequests != 4 {
+		t.Fatal("previous snapshot changed")
+	}
+	ws := NewUsageReporter(ctx, "codex", "native", nil)
+	ws.ObserveUpstreamWebsocketRequestTo([]byte(`{"type":"response.create","input":[{"type":"compaction_trigger"}]}`), "wss://example.invalid", "")
+	e = ws.executionSnapshot("")
+	if e.CompactionMode != "native" || *e.InferenceRequests != 1 || e.ClientTransport != "" {
+		t.Fatal("native WS observation")
+	}
+}

@@ -189,7 +189,7 @@ func (r *CopilotAutoRouter) PrepareHistory(ctx context.Context, plan *CopilotAut
 			case "reasoning":
 				_ = doc.Delete(key)
 				continue
-			case "compaction", "item_reference":
+			case "compaction", "compaction_summary", "context_compaction", "item_reference":
 				return nil, copilotAutoHistoryError()
 			}
 			_ = doc.Delete(key + ".id") // Upstream item ID; call_id still associates tools.

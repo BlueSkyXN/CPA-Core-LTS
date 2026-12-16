@@ -589,6 +589,9 @@ func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeKimiResponsesCompaction(ctx, auth, req, opts)
 	}
+	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+		return resp, errPrev
+	}
 
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
@@ -728,6 +731,9 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeKimiResponsesCompactionStream(ctx, auth, req, opts)
+	}
+	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
+		return nil, errPrev
 	}
 
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
@@ -1166,6 +1172,9 @@ func (e *KimiExecutor) executeKimiResponsesCompactionWithDecision(ctx context.Co
 	if helps.PluginCompactionHasTakeover(decision) {
 		return helps.BuildPluginCompactionResponse(ctx, nil, auth, "kimi", req, opts, baseModel, decision)
 	}
+	if err := helps.ValidateLocalCompactionSource(ctx, helps.ResponsesCompactionSourcePayload(req, opts), decision); err != nil {
+		return resp, err
+	}
 	summaryPayload, errPrep := helps.ResolveCompactionPromptSpec(e.cfg).PreparePluginOrDefaultCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel, decision, false)
 	if errPrep != nil {
 		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
@@ -1183,6 +1192,7 @@ func (e *KimiExecutor) executeKimiResponsesCompactionWithDecision(ctx context.Co
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.CompactionHooks = nil
 
+	ctx = helps.WithSummaryExecution(ctx)
 	summaryResp, errSummary := e.executeResponses(ctx, auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary

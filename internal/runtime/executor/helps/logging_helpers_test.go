@@ -840,7 +840,7 @@ func TestSummarizeErrorBodyRedactsInlineSecrets(t *testing.T) {
 
 func TestCompactionUpstreamLogRedaction(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
-		for _, mode := range []string{"trigger", "compact", "replay", "original", "regular"} {
+		for _, mode := range []string{"trigger", "compact", "replay", "compaction_summary", "context_compaction", "original", "regular"} {
 			t.Run(fmt.Sprintf("%s/log=%t", mode, enabled), func(t *testing.T) {
 				c, _ := gin.CreateTestContext(httptest.NewRecorder())
 				parent := context.WithValue(t.Context(), "gin", c)
@@ -854,6 +854,8 @@ func TestCompactionUpstreamLogRedaction(t *testing.T) {
 					req = []byte(`{"input":[{"type":"compaction_trigger"}]}`)
 				case "original":
 					orig = []byte(`{"input":[{"type":"compact\u0069on_trigger"}]}`)
+				case "context_compaction", "compaction_summary":
+					req = []byte(`{"input":[{"type":"` + mode + `"}]}`)
 				case "replay":
 					req = []byte(`{"input":[{"type":"compaction","encrypted_content":"opaque"}]}`)
 				}
