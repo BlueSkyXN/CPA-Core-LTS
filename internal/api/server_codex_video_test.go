@@ -131,3 +131,28 @@ func TestVideoFileToResponses(t *testing.T) {
 	request("DELETE", "/v1/files/"+id, owner, "", nil, 200)
 	request("POST", "/v1/responses", owner, "application/json", strings.NewReader(prompt), 404)
 }
+
+func TestCodexVideoDefaultAndReload(t *testing.T) {
+	cfg, err := config.ParseConfigBytes([]byte("config-version: 8\n"))
+	if err != nil || cfg.CodexVideo {
+		t.Fatalf("default: %v", err)
+	}
+	cfg.APIKeys = []string{"video-reload-test"}
+	s := newTestServerWithConfig(t, cfg)
+	for i, enabled := range []bool{false, true, false} {
+		if i > 0 {
+			updated := cfg.CloneForRuntime()
+			updated.CodexVideo = enabled
+			if !s.UpdateClientsContext(t.Context(), updated) {
+				t.Fatal("reload failed")
+			}
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/files", strings.NewReader("invalid upload"))
+		req.Header.Set("Authorization", "Bearer video-reload-test")
+		w := httptest.NewRecorder()
+		s.engine.ServeHTTP(w, req)
+		if (!enabled && w.Code != 404) || (enabled && w.Code != 400) {
+			t.Fatalf("enabled=%t status=%d", enabled, w.Code)
+		}
+	}
+}

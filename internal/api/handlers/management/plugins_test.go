@@ -1057,3 +1057,44 @@ func setPluginRawScalarValue(t *testing.T, node *yaml.Node, key, value string) {
 	}
 	t.Fatalf("plugin raw missing scalar key %q", key)
 }
+
+type managementBindingAdvisor struct{}
+
+func (managementBindingAdvisor) Pick(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, error) {
+	return pluginapi.SchedulerPickResponse{}, nil
+}
+func TestListPluginsV8SchemaAndBindingAdvisor(t *testing.T) {
+	host := pluginhost.New()
+	host.RegisterPluginForTest("advisor", pluginapi.Plugin{SchemaVersion: 14, Capabilities: pluginapi.Capabilities{SessionBindingAdvisor: managementBindingAdvisor{}}})
+	host.RegisterPluginForTest("previous", pluginapi.Plugin{SchemaVersion: 13})
+	h := &Handler{cfg: &config.Config{Plugins: config.PluginsConfig{Dir: t.TempDir(), Configs: map[string]config.PluginInstanceConfig{"inactive": {}}}}, pluginHost: host}
+	for _, version := range []string{"v8", "v0"} {
+		router := gin.New()
+		path := "/" + version + "/management/plugins"
+		router.GET(path, h.ListPlugins)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		body := ojson.ParseBytes(w.Body.Bytes())
+		if w.Code != 200 || body.Get("plugins.#").Int() != 3 {
+			t.Fatalf("unexpected %s plugin list: %d", version, w.Code)
+		}
+		if version == "v8" {
+			if body.Get("plugin_abi_version").Int() != 1 || body.Get("plugin_schema_version").Int() != 14 {
+				t.Fatal("missing host contract")
+			}
+		} else if body.Get("plugin_abi_version").Exists() || body.Get("plugin_schema_version").Exists() {
+			t.Fatal("v0 exposed new host fields")
+		}
+		for _, entry := range body.Get("plugins").Array() {
+			id := entry.Get("id").String()
+			schema, advisor := entry.Get("schema_version"), entry.Get("supports_session_binding_advisor")
+			if version == "v0" || id == "inactive" {
+				if schema.Exists() || advisor.Exists() {
+					t.Fatalf("unexpected %s metadata on %s", version, id)
+				}
+			} else if !advisor.Exists() || advisor.Bool() != (id == "advisor") || schema.Int() != map[string]int64{"advisor": 14, "previous": 13}[id] {
+				t.Fatalf("unexpected metadata for %s", id)
+			}
+		}
+	}
+}

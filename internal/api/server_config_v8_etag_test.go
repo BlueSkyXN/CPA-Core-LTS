@@ -124,6 +124,17 @@ func TestConfigV8RawYAMLThroughServer(t *testing.T) {
 		t.Fatalf("Access-Control-Expose-Headers missing ETag: %q", rec.Header().Get("Access-Control-Expose-Headers"))
 	}
 
+	for _, query := range []string{"", "?raw=1"} {
+		probe := httptest.NewRequest(http.MethodGet, "/v8/management/config.yaml"+query, nil)
+		probe.Header = req.Header.Clone()
+		w := httptest.NewRecorder()
+		server.engine.ServeHTTP(w, probe)
+		for _, name := range []string{"X-CPA-Codex-Video", "X-CPA-Config-Raw"} {
+			if w.Code != 200 || w.Header().Get(name) != "1" || !strings.Contains(w.Header().Get("Access-Control-Expose-Headers"), name) {
+				t.Fatalf("GET config.yaml%s status=%d missing exposed %s", query, w.Code, name)
+			}
+		}
+	}
 	// Home mode disables local management routes including raw config reads.
 	homeCfg := cfg.CloneForRuntime()
 	homeCfg.Home.Enabled = true

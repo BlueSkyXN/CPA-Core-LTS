@@ -41,6 +41,10 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		return
 	}
 	yamlRequest := strings.HasSuffix(c.FullPath(), "/config.yaml")
+	if c.Request.Method == http.MethodGet && yamlRequest {
+		c.Header("X-CPA-Codex-Video", "1")
+		c.Header("X-CPA-Config-Raw", "1")
+	}
 	if c.Request.Method == http.MethodGet && yamlRequest && configV8RawYAMLRequested(c) {
 		c.Header("Cache-Control", "no-store")
 		c.Header("X-Content-Type-Options", "nosniff")
