@@ -42,22 +42,23 @@ func TestResponsesParallelToolImagesFollowAllResults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertToolTurnMessageShapesForTest(t, out, []string{"assistant[a,b]", "tool(a)", "tool(b)", "user", "user", "user"})
+	assertToolTurnMessageShapesForTest(t, out, []string{"assistant[a,b]", "tool(a)", "tool(b)", "user"})
 	for _, i := range []int{1, 2} {
 		content := ojson.GetBytesNoCopy(out, fmt.Sprintf("messages.%d.content", i))
-		for _, part := range content.Array() {
-			if part.Get("type").String() != "text" || strings.Contains(part.Get("text").String(), "base64,") {
-				t.Fatalf("tool result still carries image data: %s", content.Raw)
-			}
+		if content.Type != ojson.String || strings.Contains(content.String(), "base64,") {
+			t.Fatalf("tool result must be text-only: %s", content.Raw)
 		}
+
 	}
 	for path, want := range map[string]string{
-		"messages.1.content.0.text":             "image A",
-		"messages.3.content.1.image_url.url":    "data:image/png;base64,AA==",
-		"messages.4.content.1.image_url.url":    "data:image/png;base64,AQ==",
-		"messages.4.content.2.image_url.url":    "https://example.com/third.png",
-		"messages.4.content.2.image_url.detail": "low",
-		"messages.5.content.0.text":             "compare",
+		"messages.3.content.1.text":             "Tool call a:",
+		"messages.3.content.3.text":             "Tool call b:",
+		"messages.1.content":                    "image A",
+		"messages.3.content.2.image_url.url":    "data:image/png;base64,AA==",
+		"messages.3.content.4.image_url.url":    "data:image/png;base64,AQ==",
+		"messages.3.content.5.image_url.url":    "https://example.com/third.png",
+		"messages.3.content.5.image_url.detail": "low",
+		"messages.3.content.6.text":             "compare",
 	} {
 		if got := ojson.GetBytesNoCopy(out, path).String(); got != want {
 			t.Fatalf("%s = %q, want %q; output=%s", path, got, want, out)
@@ -83,16 +84,16 @@ func TestResponsesMultipleFullParallelToolGroupsFlushMediaPerGroup(t *testing.T)
 		t.Fatal(err)
 	}
 	assertToolTurnMessageShapesForTest(t, out, []string{
-		"assistant[g1_a,g1_b]", "tool(g1_a)", "tool(g1_b)", "user", "user", "user",
-		"assistant[g2_a,g2_b]", "tool(g2_a)", "tool(g2_b)", "user", "user", "user",
+		"assistant[g1_a,g1_b]", "tool(g1_a)", "tool(g1_b)", "user",
+		"assistant[g2_a,g2_b]", "tool(g2_a)", "tool(g2_b)", "user",
 	})
 	for path, want := range map[string]string{
-		"messages.3.content.1.image_url.url":  "data:image/png;base64,AA==",
-		"messages.4.content.1.image_url.url":  "data:image/png;base64,AQ==",
-		"messages.5.content.0.text":           "next group",
-		"messages.9.content.1.image_url.url":  "data:image/png;base64,Ag==",
-		"messages.10.content.1.image_url.url": "data:image/png;base64,Aw==",
-		"messages.11.content.0.text":          "done",
+		"messages.3.content.2.image_url.url": "data:image/png;base64,AA==",
+		"messages.3.content.4.image_url.url": "data:image/png;base64,AQ==",
+		"messages.3.content.5.text":          "next group",
+		"messages.7.content.2.image_url.url": "data:image/png;base64,Ag==",
+		"messages.7.content.4.image_url.url": "data:image/png;base64,Aw==",
+		"messages.7.content.5.text":          "done",
 	} {
 		if got := ojson.GetBytesNoCopy(out, path).String(); got != want {
 			t.Fatalf("%s = %q, want %q; output=%s", path, got, want, out)
@@ -119,17 +120,15 @@ func TestResponsesInterleavedMessagesInParallelGroupPreserveImageOrder(t *testin
 		"tool(call_a)",
 		"tool(call_b)",
 		"user",
-		"user",
-		"user",
 		"assistant(text)",
 		"user",
 	})
 	for path, want := range map[string]string{
-		"messages.3.content.1.image_url.url": "data:image/png;base64,AA==",
-		"messages.4.content.1.image_url.url": "data:image/png;base64,AQ==",
-		"messages.5.content.0.text":          "interleaved user note",
-		"messages.6.content.0.text":          "interleaved assistant note",
-		"messages.7.content.0.text":          "final question",
+		"messages.3.content.2.image_url.url": "data:image/png;base64,AA==",
+		"messages.3.content.4.image_url.url": "data:image/png;base64,AQ==",
+		"messages.3.content.5.text":          "interleaved user note",
+		"messages.4.content.0.text":          "interleaved assistant note",
+		"messages.5.content.0.text":          "final question",
 	} {
 		if got := ojson.GetBytesNoCopy(out, path).String(); got != want {
 			t.Fatalf("%s = %q, want %q; output=%s", path, got, want, out)
@@ -299,17 +298,15 @@ func TestResponsesCompleteParallelGroupPreservedDespiteLaterDuplicateCallID(t *t
 		"tool(call_a)",
 		"tool(call_b)",
 		"user",
-		"user",
-		"user",
 		"assistant[dup_id]",
 		"tool(dup_id)",
 		"user",
 	})
 	for path, want := range map[string]string{
-		"messages.3.content.1.image_url.url": "data:image/png;base64,AA==",
-		"messages.4.content.1.image_url.url": "data:image/png;base64,AQ==",
-		"messages.5.content.0.text":          "next turn",
-		"messages.8.content":                 "second dup",
+		"messages.3.content.2.image_url.url": "data:image/png;base64,AA==",
+		"messages.3.content.4.image_url.url": "data:image/png;base64,AQ==",
+		"messages.3.content.5.text":          "next turn",
+		"messages.6.content":                 "second dup",
 	} {
 		if got := ojson.GetBytesNoCopy(out, path).String(); got != want {
 			t.Fatalf("%s = %q, want %q; output=%s", path, got, want, out)
@@ -338,9 +335,9 @@ func TestResponsesToolMediaOrderIsLocalToMatchedGroup(t *testing.T) {
 			}
 			for path, want := range map[string]string{
 				"messages.1.tool_call_id": "a", "messages.2.tool_call_id": "b",
-				"messages.3.content.1.image_url.url": "data:image/png;base64,AA==",
-				"messages.4.content.1.image_url.url": "data:image/png;base64,AQ==",
-				"messages.5.content":                 "interleaved", "messages.6.content": "next turn",
+				"messages.3.content.2.image_url.url": "data:image/png;base64,AA==",
+				"messages.3.content.4.image_url.url": "data:image/png;base64,AQ==",
+				"messages.3.content.5.text":          "interleaved", "messages.4.content": "next turn",
 			} {
 				if got := ojson.GetBytesNoCopy(out, path).String(); got != want {
 					t.Errorf("%s = %q, want %q", path, got, want)
