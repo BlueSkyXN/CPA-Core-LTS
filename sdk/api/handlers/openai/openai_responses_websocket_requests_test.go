@@ -16,3 +16,11 @@ func TestWebsocketPortableCompactionReplacesStaleHistory(t *testing.T) {
 		}
 	}
 }
+
+func TestWebsocketPortableCompactionDoesNotHideAmbiguousParent(t *testing.T) {
+	raw := []byte(`{"type":"response.create","model":"new","previous_response_id":"resp_old","input":[{"type":"compaction_summary","encrypted_content":"cpa-ag-compact-v1:invalid"},{"type":"compaction_trigger"}]}`)
+	_, _, err := normalizeResponsesWebsocketRequestWithLastResponseID(raw, []byte(`{"model":"old","input":[]}`), []byte("[]"), "resp_old", true, false)
+	if err == nil || err.StatusCode != 400 {
+		t.Fatal("accepted simultaneous portable history and incremental compaction")
+	}
+}

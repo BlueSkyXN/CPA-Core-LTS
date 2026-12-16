@@ -105,7 +105,11 @@ func normalizeResponseSubsequentRequest(rawJSON []byte, lastRequest []byte, last
 	// duplicates stale turn-state and can leave late orphaned function_call items.
 	// Portable CPA history supersedes the prior turn even after a route change.
 	// Preserve malformed envelopes for validation at the selected executor.
-	if helps.HasRecognizedResponsesCompactionItem(rawJSON) || shouldReplaceWebsocketTranscript(rawJSON, nextInput) {
+	portable := helps.HasRecognizedResponsesCompactionItem(rawJSON)
+	if portable && helps.HasResponsesCompactionTrigger(rawJSON) && strings.TrimSpace(ojson.GetBytesNoCopy(rawJSON, "previous_response_id").Str) != "" {
+		return nil, lastRequest, &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: fmt.Errorf("compaction requires full history without previous_response_id")}
+	}
+	if portable || shouldReplaceWebsocketTranscript(rawJSON, nextInput) {
 		normalized := normalizeResponseTranscriptReplacement(rawJSON, lastRequest)
 		return normalized, bytes.Clone(normalized), nil
 	}

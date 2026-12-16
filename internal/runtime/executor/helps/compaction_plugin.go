@@ -523,6 +523,9 @@ func (spec CompactionPromptSpec) expandCompactionCapsulesDocWithHooks(ctx contex
 			continue
 		}
 
+		if item.Get("type").Str != "context_compaction" && strings.TrimSpace(encryptedContent) == "" {
+			return false, fmt.Errorf("compaction requires encrypted_content")
+		}
 		if isRecognizedCPACompactionItem(item) {
 			summary, errUnseal := UnsealAntigravityCompaction(encryptedContent)
 			if errUnseal != nil {

@@ -88,6 +88,9 @@ func isRecognizedCPACompactionItem(item ojson.Result) bool {
 
 // HasRecognizedResponsesCompactionItem checks whether input contains a CPA-minted compaction item.
 func HasRecognizedResponsesCompactionItem(payload []byte) bool {
+	if !bytes.Contains(payload, []byte(antigravityCompactionCapsulePrefix)) && !bytes.Contains(payload, []byte(antigravityCompactionItemIDPrefix)) && !bytes.Contains(payload, []byte(`\u`)) {
+		return false
+	}
 	input := ojson.GetBytesNoCopy(payload, "input")
 	if !input.IsArray() {
 		return false
@@ -107,7 +110,19 @@ func HasResponsesCompactionTrigger(payload []byte) bool {
 
 // HasResponsesCompactionItem checks whether input contains a compaction item.
 func HasResponsesCompactionItem(payload []byte) bool {
-	return hasResponsesInputItem(payload, "compaction") || hasResponsesInputItem(payload, "compaction_summary") || hasResponsesInputItem(payload, "context_compaction")
+	if !bytes.Contains(payload, []byte("compaction")) && !bytes.Contains(payload, []byte(`\u`)) {
+		return false
+	}
+	input := ojson.GetBytesNoCopy(payload, "input")
+	if !input.IsArray() {
+		return false
+	}
+	for _, item := range input.Array() {
+		if IsCompactionHistoryType(item.Get("type").Str) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasResponsesInputItem(payload []byte, kind string) bool {
