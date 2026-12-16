@@ -35,6 +35,7 @@ type rpcCapabilities struct {
 	SchedulerAcrossPriorities                bool                         `json:"scheduler_across_priorities,omitempty"`
 	SchedulerPickCancel                      bool                         `json:"scheduler_pick_cancel,omitempty"`
 	SchedulerContinuity                      bool                         `json:"scheduler_continuity,omitempty"`
+	SessionBindingAdvisor                    bool                         `json:"session_binding_advisor,omitempty"`
 	ModelRouter                              bool                         `json:"model_router"`
 	Executor                                 bool                         `json:"executor"`
 	ExecutionCanceller                       bool                         `json:"execution_canceller"`
@@ -288,14 +289,21 @@ func schedulerWantsAcrossPriorities(caps pluginapi.Capabilities) bool {
 }
 
 func schedulerWantsPickCancel(caps pluginapi.Capabilities) bool {
-	if caps.Scheduler == nil {
+	if caps.Scheduler == nil && caps.SessionBindingAdvisor == nil {
 		return false
 	}
 	if caps.SchedulerPickCancel {
 		return true
 	}
-	if opt, ok := caps.Scheduler.(interface{ SchedulerWantsPickCancel() bool }); ok && opt != nil {
-		return opt.SchedulerWantsPickCancel()
+	if caps.Scheduler != nil {
+		if opt, ok := caps.Scheduler.(interface{ SchedulerWantsPickCancel() bool }); ok && opt != nil {
+			return opt.SchedulerWantsPickCancel()
+		}
+	}
+	if caps.SessionBindingAdvisor != nil {
+		if opt, ok := caps.SessionBindingAdvisor.(interface{ SchedulerWantsPickCancel() bool }); ok && opt != nil {
+			return opt.SchedulerWantsPickCancel()
+		}
 	}
 	return false
 }
@@ -316,6 +324,7 @@ func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 		SchedulerAcrossPriorities:                schedulerWantsAcrossPriorities(caps),
 		SchedulerPickCancel:                      schedulerWantsPickCancel(caps),
 		SchedulerContinuity:                      caps.SchedulerContinuity != nil,
+		SessionBindingAdvisor:                    caps.SessionBindingAdvisor != nil,
 		ModelRouter:                              caps.ModelRouter != nil,
 		Executor:                                 caps.Executor != nil,
 		ExecutionCanceller:                       caps.ExecutionCanceller != nil,

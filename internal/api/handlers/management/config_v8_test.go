@@ -1622,7 +1622,7 @@ func TestConfigV8GetRawYAML(t *testing.T) {
 		if errRead != nil {
 			t.Fatal(errRead)
 		}
-		wantETag := configV8ETag(config.ComputeSourceHash(diskBytes))
+		wantETag := configRevision(diskBytes)
 
 		h := &Handler{cfg: cfg, configFilePath: path}
 		router := gin.New()
@@ -1703,6 +1703,11 @@ func TestConfigV8GetRawYAML(t *testing.T) {
 
 		// raw=true must not bypass v8 validation on PUT.
 		invalidPutReq := httptest.NewRequest(http.MethodPut, "/v8/management/config.yaml?raw=true", strings.NewReader("unknown-setting: true\n"))
+		current, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		invalidPutReq.Header.Set("If-Match", configRevision(current))
 		invalidPutRec := httptest.NewRecorder()
 		router.ServeHTTP(invalidPutRec, invalidPutReq)
 		if invalidPutRec.Code != http.StatusBadRequest {
@@ -1756,8 +1761,8 @@ func TestConfigV8GetRawYAML(t *testing.T) {
 		if got := rec.Header().Get("Content-Type"); got != "application/yaml; charset=utf-16" {
 			t.Fatalf("utf-16 Content-Type = %q, want application/yaml; charset=utf-16", got)
 		}
-		if got := rec.Header().Get("ETag"); got != configV8ETag(config.ComputeSourceHash(utf16LE)) {
-			t.Fatalf("utf-16 ETag = %q, want %q", got, configV8ETag(config.ComputeSourceHash(utf16LE)))
+		if got := rec.Header().Get("ETag"); got != configRevision(utf16LE) {
+			t.Fatalf("utf-16 ETag = %q, want %q", got, configRevision(utf16LE))
 		}
 	})
 
@@ -1776,8 +1781,8 @@ func TestConfigV8GetRawYAML(t *testing.T) {
 		if rawRec.Code != http.StatusOK || !bytes.Equal(rawRec.Body.Bytes(), raw) {
 			t.Fatalf("raw GET on invalid YAML: status=%d got=%q want=%q", rawRec.Code, rawRec.Body.Bytes(), raw)
 		}
-		if got := rawRec.Header().Get("ETag"); got != configV8ETag(config.ComputeSourceHash(raw)) {
-			t.Fatalf("raw GET ETag = %q, want %q", got, configV8ETag(config.ComputeSourceHash(raw)))
+		if got := rawRec.Header().Get("ETag"); got != configRevision(raw) {
+			t.Fatalf("raw GET ETag = %q, want %q", got, configRevision(raw))
 		}
 
 		projRec := httptest.NewRecorder()
@@ -1801,8 +1806,8 @@ func TestConfigV8GetRawYAML(t *testing.T) {
 		if rec.Code != http.StatusOK || len(rec.Body.Bytes()) != 0 {
 			t.Fatalf("empty raw GET: status=%d len=%d body=%q", rec.Code, len(rec.Body.Bytes()), rec.Body.Bytes())
 		}
-		if got := rec.Header().Get("ETag"); got != configV8ETag(config.ComputeSourceHash(nil)) {
-			t.Fatalf("empty raw GET ETag = %q, want %q", got, configV8ETag(config.ComputeSourceHash(nil)))
+		if got := rec.Header().Get("ETag"); got != configRevision(nil) {
+			t.Fatalf("empty raw GET ETag = %q, want %q", got, configRevision(nil))
 		}
 	})
 }

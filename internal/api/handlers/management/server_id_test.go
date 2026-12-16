@@ -229,7 +229,7 @@ func TestConfigV8RawYAMLServerIDMatchesDiskSnapshot(t *testing.T) {
 			if rec.Body.String() != tc.disk {
 				t.Fatalf("raw body mismatch:\ngot:  %q\nwant: %q", rec.Body.String(), tc.disk)
 			}
-			if gotETag, wantETag := rec.Header().Get("ETag"), configV8ETag(config.ComputeSourceHash([]byte(tc.disk))); gotETag != wantETag {
+			if gotETag, wantETag := rec.Header().Get("ETag"), configRevision([]byte(tc.disk)); gotETag != wantETag {
 				t.Fatalf("ETag = %q, want %q", gotETag, wantETag)
 			}
 			if gotID := rec.Header().Get(ServerIDHeader); gotID != tc.wantID {

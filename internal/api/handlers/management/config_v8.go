@@ -42,12 +42,10 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	}
 	yamlRequest := strings.HasSuffix(c.FullPath(), "/config.yaml")
 	if c.Request.Method == http.MethodGet && yamlRequest && configV8RawYAMLRequested(c) {
-		rawBytes := onDisk.Bytes()
 		c.Header("Cache-Control", "no-store")
 		c.Header("X-Content-Type-Options", "nosniff")
-		c.Header("ETag", configV8ETag(diskHash))
-		useConfigServerID(c, rawConfigServerID(rawBytes, managementRequestIdentity(c).id))
-		c.Data(http.StatusOK, configYAMLContentType(rawBytes), rawBytes)
+		useConfigServerID(c, rawConfigServerID(raw, managementRequestIdentity(c).id))
+		c.Data(http.StatusOK, configYAMLContentType(raw), raw)
 		return
 	}
 	data, commentedSections, err := config.ProjectV8ConfigLayout(onDisk.Bytes())
@@ -327,8 +325,8 @@ func configV8RawYAMLRequested(c *gin.Context) bool {
 	return strings.EqualFold(raw, "true") || raw == "1"
 }
 
-func rawConfigServerID(rawBytes []byte, fallback string) string {
-	doc, errDecode := config.DecodeFirstConfigDocument(rawBytes)
+func rawConfigServerID(raw []byte, fallback string) string {
+	doc, errDecode := config.DecodeFirstConfigDocument(raw)
 	if errDecode != nil || doc == nil || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
 		return fallback
 	}
