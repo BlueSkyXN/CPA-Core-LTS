@@ -85,7 +85,8 @@ func fitCarbonImages(req pluginapi.ExecutorRequest, messages []any) error {
 	if end == last+1 || !completeChatToolBatch(messages[last:end]) {
 		return failure
 	}
-	allowed, ok := carbonEvictable(req, images)
+	relayCalls := make(map[string]string)
+	allowed, ok := carbonEvictable(req, images, relayCalls)
 	if !ok {
 		return failure
 	}
@@ -96,7 +97,7 @@ func fitCarbonImages(req pluginapi.ExecutorRequest, messages []any) error {
 		case "assistant":
 			answered, continued = true, false
 		case "user", "system", "developer":
-			if !carbonContinuationContent(m["content"], allowed) {
+			if !carbonContinuationContent(m, allowed, relayCalls) {
 				return failure
 			}
 			if answered && m["role"] == "user" {
@@ -149,17 +150,33 @@ func fitCarbonImages(req pluginapi.ExecutorRequest, messages []any) error {
 	return nil
 }
 
-func carbonContinuationContent(content any, allowed map[string]bool) bool {
-	switch v := content.(type) {
+func carbonContinuationContent(message map[string]any, allowed map[string]bool, relayCalls map[string]string) bool {
+	switch v := message["content"].(type) {
 	case string:
 		return carbonPinInstruction(v, allowed)
 	case []any:
-		for _, p := range v {
+		relay := false
+		for i, p := range v {
 			part, _ := p.(map[string]any)
 			switch part["type"] {
 			case "image_url":
 			case "text":
 				s, ok := part["text"].(string)
+				if i == 0 && message["role"] == "user" && s == carbonToolImageNotice {
+					relay = true
+					continue
+				}
+				// A Responses relay labels parallel tool images. Only accept a
+				// label bound to the next image by the original tool output.
+				if relay && i+1 < len(v) {
+					next, _ := v[i+1].(map[string]any)
+					image, _ := next["image_url"].(map[string]any)
+					url, _ := image["url"].(string)
+					if id := relayCalls[url]; id != "" && next["type"] == "image_url" && s == "Tool call "+id+":" {
+						continue
+					}
+				}
+				relay = false
 				if !ok || !carbonPinInstruction(s, allowed) {
 					return false
 				}
@@ -175,7 +192,7 @@ func carbonContinuationContent(content any, allowed map[string]bool) bool {
 
 // Reconcile source and wire occurrences before editing. Repeated URLs, unsupported
 // shapes, non-user carriers and ambiguous tool IDs fail closed. No URL is fetched or stored.
-func carbonEvictable(req pluginapi.ExecutorRequest, images []carbonImageSlot) (map[string]bool, bool) {
+func carbonEvictable(req pluginapi.ExecutorRequest, images []carbonImageSlot, relayCalls map[string]string) (map[string]bool, bool) {
 	var src map[string]any
 	if json.Unmarshal(req.OriginalRequest, &src) != nil {
 		return nil, false
@@ -265,6 +282,9 @@ func carbonEvictable(req pluginapi.ExecutorRequest, images []carbonImageSlot) (m
 					u, _ := part["image_url"].(string)
 					if !add(u, eligible) {
 						return nil, false
+					}
+					if typ == "function_call_output" || typ == "custom_tool_call_output" {
+						relayCalls[u] = id
 					}
 				}
 			}

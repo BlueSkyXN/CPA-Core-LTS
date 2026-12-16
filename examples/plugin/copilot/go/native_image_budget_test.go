@@ -177,3 +177,38 @@ func TestCarbonBudgetRejectsInsteadOfGuessing(t *testing.T) {
 		}
 	}
 }
+
+func TestCarbonBudgetResponsesRelayRequiresOriginalCallID(t *testing.T) {
+	for _, tc := range []struct {
+		name, label string
+		wantError   bool
+	}{
+		{"matched", "Tool call batch-2-0:", false},
+		{"different tool in same batch", "Tool call batch-2-1:", true},
+		{"different batch", "Tool call batch-1-0:", true},
+		{"extra instruction", "Tool call batch-2-0: use the first screenshot", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := budgetFixture(t, "openai-response", []int{5, 2, 4}, "continue")
+			messages, body := budgetWire(t, req)
+			parts := messages[len(messages)-1].(budgetObj)["content"].([]any)
+			label := parts[1].(budgetObj)
+			if label["text"] != "Tool call batch-2-0:" {
+				t.Fatal("fixture is missing the parallel tool relay label")
+			}
+			label["text"] = tc.label
+			before := string(budgetJSON(t, body))
+			err := fitCarbonImages(req, messages)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("fitCarbonImages() error = %v, want error %t", err, tc.wantError)
+			}
+			after := string(budgetJSON(t, body))
+			if tc.wantError && before != after {
+				t.Fatal("invalid attribution partially changed the wire")
+			}
+			if !tc.wantError && (strings.Count(after, carbonImageOmitted) != 1 || strings.Contains(after, "fixture-05.png") || !strings.Contains(after, "fixture-11.png")) {
+				t.Fatal("valid relay did not retain the current batch and omit exactly one old image")
+			}
+		})
+	}
+}
