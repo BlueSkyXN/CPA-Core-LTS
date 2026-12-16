@@ -11,16 +11,15 @@ import (
 
 func withCatalogStores(t *testing.T) {
 	t.Helper()
-	priorModels := getModels()
-	priorClient, priorRevision := GetCodexClientModelsSnapshot()
+	modelsCatalogStore.mu.RLock()
+	priorModels, priorClient := modelsCatalogStore.data, modelsCatalogStore.codex
+	priorData, priorRevision := modelsCatalogStore.codexData, modelsCatalogStore.codexRevision
+	modelsCatalogStore.mu.RUnlock()
 	t.Cleanup(func() {
 		modelsCatalogStore.mu.Lock()
-		modelsCatalogStore.data = priorModels
+		modelsCatalogStore.data, modelsCatalogStore.codex = priorModels, priorClient
+		modelsCatalogStore.codexData, modelsCatalogStore.codexRevision = priorData, priorRevision
 		modelsCatalogStore.mu.Unlock()
-		codexClientCatalogStore.mu.Lock()
-		codexClientCatalogStore.data = priorClient
-		codexClientCatalogStore.revision = priorRevision
-		codexClientCatalogStore.mu.Unlock()
 	})
 }
 
@@ -68,7 +67,7 @@ func clientCatalogWithoutBlue(t *testing.T) []byte {
 func TestModelsCatalogRefreshMergesGuardModels(t *testing.T) {
 	withCatalogStores(t)
 
-	if err := loadModelsFromBytes(catalogWithoutBlue(t), "test-remote-without-blue"); err != nil {
+	if _, err := publishCatalogBytes(catalogWithoutBlue(t)); err != nil {
 		t.Fatalf("load remote catalog without blue: %v", err)
 	}
 	for _, tier := range []struct {
@@ -104,7 +103,7 @@ func TestModelsCatalogRemoteGuardModelWins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := loadModelsFromBytes(data, "test-remote-with-blue"); err != nil {
+	if _, err := publishCatalogBytes(data); err != nil {
 		t.Fatalf("load remote catalog with blue: %v", err)
 	}
 	got := modelSectionFind(t, getModels().CodexPro, "gpt-daybreak-blue-latest")
@@ -152,7 +151,7 @@ func TestModelsCatalogRemoteRefreshMergesGuardModels(t *testing.T) {
 				name = "remote-guard-wins"
 			}
 			t.Run(refresh.name+"/"+name, func(t *testing.T) {
-				if err := loadModelsFromBytes(embeddedModelsJSON, "test-reset"); err != nil {
+				if _, err := publishCatalogBytes(embeddedModelsJSON); err != nil {
 					t.Fatal(err)
 				}
 				var candidate staticModelsJSON
