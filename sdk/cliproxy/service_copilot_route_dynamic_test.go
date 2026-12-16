@@ -40,18 +40,28 @@ func TestCopilotPluginAccountRoutes(t *testing.T) {
 		testCopilotPluginAccountRoutes(t, library)
 		return
 	}
-	library := filepath.Join(t.TempDir(), "copilot"+pluginhost.PluginExtension(runtime.GOOS))
+	ext := pluginhost.PluginExtension(runtime.GOOS)
+	library := filepath.Join(t.TempDir(), "cpa-provider-copilot"+ext)
 	build := exec.CommandContext(t.Context(), "go", "build", "-buildmode=c-shared", "-o", library, ".")
 	build.Dir = "../../examples/plugin/copilot/go"
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build Copilot: %v\n%s", err, output)
 	}
-	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
-	child.Env = append(os.Environ(), "CPA_TEST_COPILOT_ROUTE_LIBRARY="+library, "CPA_TEST_COPILOT_COMPACTION=1")
-	child.Stdout = t.Output()
-	child.Stderr = child.Stdout
-	if err := child.Run(); err != nil {
-		t.Fatalf("Copilot account routing: %v", err)
+	short := filepath.Join(t.TempDir(), "copilot"+ext)
+	if err := os.Link(library, short); err != nil {
+		t.Fatal(err)
+	}
+	testName := t.Name()
+	for _, path := range []string{library, short} {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+testName+"$", "-test.v")
+			child.Env = append(os.Environ(), "CPA_TEST_COPILOT_ROUTE_LIBRARY="+path, "CPA_TEST_COPILOT_COMPACTION=1")
+			child.Stdout = t.Output()
+			child.Stderr = child.Stdout
+			if err := child.Run(); err != nil {
+				t.Fatalf("Copilot account routing: %v", err)
+			}
+		})
 	}
 }
 
@@ -59,10 +69,28 @@ type copilotRouteUsage chan usage.Record
 
 func (s copilotRouteUsage) HandleUsage(_ context.Context, record usage.Record) { s <- record }
 
+// The usage manager dispatches asynchronously in FIFO order. A channel
+// length check can miss the last settlement from the preceding scenario.
+func (s copilotRouteUsage) drain(t *testing.T) {
+	t.Helper()
+	usage.PublishRecord(t.Context(), usage.Record{RequestID: "copilot-usage-barrier"})
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case rec := <-s:
+			if rec.RequestID == "copilot-usage-barrier" {
+				return
+			}
+		case <-deadline:
+			t.Fatal("usage dispatcher did not drain")
+		}
+	}
+}
+
 type copilotWireCall struct {
-	path, account, previous string
-	limit                   int64
-	hasToolOutput           bool
+	path, account, previous     string
+	limit                       int64
+	hasToolOutput, codexSummary bool
 }
 
 func testCopilotPluginAccountRoutes(t *testing.T, library string) {
@@ -126,10 +154,15 @@ func testCopilotPluginAccountRoutes(t *testing.T, library string) {
 			body, _ := io.ReadAll(r.Body)
 			root := ojson.ParseBytes(body)
 			mu.Lock()
-			calls = append(calls, copilotWireCall{path: r.URL.Path, account: account, previous: root.Get("previous_response_id").String(), limit: root.Get("max_tokens").Int(), hasToolOutput: root.Get(`input.#(type=="function_call_output").call_id`).String() == "call_fixture"})
+			summary := bytes.Contains(body, []byte("CONTEXT CHECKPOINT COMPACTION"))
+			calls = append(calls, copilotWireCall{
+				path: r.URL.Path, account: account, codexSummary: summary,
+				previous: root.Get("previous_response_id").String(), limit: root.Get("max_tokens").Int(),
+				hasToolOutput: root.Get(`input.#(type=="function_call_output").call_id`).String() == "call_fixture",
+			})
 			id := fmt.Sprintf("resp_fixture_%d", len(calls))
 			mu.Unlock()
-			if bytes.Contains(body, []byte("CONTEXT CHECKPOINT COMPACTION")) {
+			if summary {
 				if root.Get("stream").Bool() || bytes.Contains(body, []byte("compaction_trigger")) {
 					t.Error("invalid summary request")
 				}
@@ -220,7 +253,12 @@ data: {"type":"error","error":{"message":"fixture-private-detail"}}
 		}
 	}))
 	defer upstream.Close()
-	cfg, err := config.ParseConfigBytes([]byte(fmt.Sprintf("plugins:\n  enabled: true\n  dir: %q\n  configs:\n    copilot:\n      enabled: true\n      permissions:\n        auth-read: true\n      github_endpoint: %s\n      github_api_endpoint: %s\n      copilot_api_endpoint: %s\n", filepath.Dir(library), upstream.URL, upstream.URL, upstream.URL)))
+	files, err := pluginhost.DiscoverPluginFiles(filepath.Dir(library))
+	if err != nil || len(files) != 1 || files[0].Path != filepath.Clean(library) {
+		t.Fatalf("expected isolated Copilot library %s: %v, %v", library, files, err)
+	}
+	pluginID := files[0].ID
+	cfg, err := config.ParseConfigBytes([]byte(fmt.Sprintf("plugins:\n  enabled: true\n  dir: %q\n  configs:\n    %s:\n      enabled: true\n      permissions:\n        auth-read: true\n      github_endpoint: %s\n      github_api_endpoint: %s\n      copilot_api_endpoint: %s\n", filepath.Dir(library), pluginID, upstream.URL, upstream.URL, upstream.URL)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +271,7 @@ data: {"type":"error","error":{"message":"fixture-private-detail"}}
 	host := pluginhost.New()
 	host.ApplyConfig(t.Context(), cfg)
 	defer host.ShutdownAll()
-	if !host.PluginRegistered("copilot") {
+	if !host.PluginRegistered(pluginID) {
 		t.Fatal("Copilot did not register")
 	}
 	gin.SetMode(gin.TestMode)
@@ -299,13 +337,13 @@ data: {"type":"error","error":{"message":"fixture-private-detail"}}
 						out = post(api, map[string]any{"model": tc.model, "input": []any{map[string]string{"role": "user", "content": "remember this"}, map[string]string{"type": "compaction_trigger"}}, "stream": stream})
 					}
 					calls := wire()[before:]
-					if out.Code != 200 || len(calls) != 1 || calls[0].path != tc.path || calls[0].account != tc.account || !strings.Contains(out.Body.String(), "cpa-ag-compact-v1:") || strings.Contains(out.Body.String(), "route-ok") {
+					if out.Code != 200 || len(calls) != 1 || !calls[0].codexSummary || calls[0].path != tc.path || calls[0].account != tc.account || !strings.Contains(out.Body.String(), "cpa-ag-compact-v1:") || strings.Contains(out.Body.String(), "route-ok") {
 						t.Fatalf("stream=%t: HTTP %d, calls=%v, body=%s", stream, out.Code, calls, out.Body)
 					}
 					select {
 					case rec := <-sink:
-						if rec.Failed || rec.AuthIndex != tc.account+"-index" || rec.Model != tc.model || rec.Detail.TotalTokens != 5 {
-							t.Fatalf("unexpected summary usage: model=%s index=%s failed=%t tokens=%d", rec.Model, rec.AuthIndex, rec.Failed, rec.Detail.TotalTokens)
+						if rec.Failed || rec.Provider != "copilot" || rec.ExecutorType != "plugin:"+pluginID || rec.AuthIndex != tc.account+"-index" || rec.Model != tc.model || rec.Detail.TotalTokens != 5 {
+							t.Fatalf("unexpected summary usage: provider=%s executor=%s model=%s index=%s failed=%t tokens=%d", rec.Provider, rec.ExecutorType, rec.Model, rec.AuthIndex, rec.Failed, rec.Detail.TotalTokens)
 						}
 					case <-time.After(3 * time.Second):
 						t.Fatal("missing summary usage")
@@ -320,16 +358,14 @@ data: {"type":"error","error":{"message":"fixture-private-detail"}}
 		t.Run("Copilot phase and account contracts", func(t *testing.T) {
 			api := client(t, "parity-a", "parity-b")
 			exerciseCopilotParity(t, api, parity, sink)
-			t.Run("Home dispatch executes only its bound grant", func(t *testing.T) { exerciseCopilotHome(t, host) })
+			t.Run("Home dispatch executes only its bound grant", func(t *testing.T) { exerciseCopilotHome(t, host, pluginID, sink) })
 		})
 	}
 	t.Run("Fusion Decisions and Grok over dynamic plugin", func(t *testing.T) {
 		if legacyRoutes {
 			t.Skip("Fusion was introduced in 0.3.0")
 		}
-		for len(sink) > 0 {
-			<-sink
-		}
+		sink.drain(t)
 		api := client(t, "plugin-features")
 		exerciseCopilotPluginFeatures(t, api, sink)
 	})
@@ -488,9 +524,7 @@ data: {"type":"error","error":{"message":"fixture-private-detail"}}
 	}
 
 	t.Run("retry before output", func(t *testing.T) {
-		for len(sink) > 0 {
-			<-sink
-		}
+		sink.drain(t)
 		api := client(t, "a-first", "b-next")
 		before := len(wire())
 		out := post(api, map[string]any{"model": shared, "input": "hello", "stream": true})

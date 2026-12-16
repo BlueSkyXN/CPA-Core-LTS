@@ -154,9 +154,7 @@ func exerciseCopilotParity(t *testing.T, api *openai.OpenAIResponsesAPIHandler, 
 	t.Run("rules and stop", func(t *testing.T) {
 		api.AuthManager.SetRetryConfig(0, 0, 2)
 		for _, fail := range []bool{false, true} {
-			for len(sink) > 0 {
-				<-sink
-			}
+			sink.drain(t)
 			up.mu.Lock()
 			up.failEditor = fail
 			up.mu.Unlock()
@@ -201,9 +199,9 @@ type copilotHomeTestTransport func(*http.Request) (*http.Response, error)
 
 func (f copilotHomeTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func exerciseCopilotHome(t *testing.T, host *pluginhost.Host) {
+func exerciseCopilotHome(t *testing.T, host *pluginhost.Host, pluginID string, sink copilotRouteUsage) {
 	t.Helper()
-	adapter, err := host.ResolveHomePluginExecutor("copilot", "copilot")
+	adapter, err := host.ResolveHomePluginExecutor(pluginID, "copilot")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,9 +221,18 @@ func exerciseCopilotHome(t *testing.T, host *pluginhost.Host) {
 	})))
 	req := x.Request{Model: "gpt-4.1", Format: translator.FormatOpenAI, Payload: []byte(`{"model":"gpt-4.1","messages":[{"role":"user","content":"test"}]}`)}
 	opts := x.Options{SourceFormat: translator.FormatOpenAI, Metadata: map[string]any{x.RequestIDMetadataKey: "home-fixture"}}
+	sink.drain(t)
 	resp, err := adapter.Execute(ctx, auth, req, opts)
 	if err != nil || calls != 1 || !strings.Contains(string(resp.Payload), "home-answer") {
 		t.Fatalf("Home calls=%d err=%v", calls, err)
+	}
+	select {
+	case rec := <-sink:
+		if rec.Failed || rec.AuthIndex != auth.Index || rec.Provider != "copilot" || rec.ExecutorType != "plugin:"+pluginID || rec.Detail.TotalTokens != 5 {
+			t.Fatalf("unexpected Home usage: provider=%s executor=%s index=%s tokens=%d", rec.Provider, rec.ExecutorType, rec.AuthIndex, rec.Detail.TotalTokens)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing Home usage")
 	}
 	auth.CopilotCatalog = copilot.UnavailableCatalog
 	if _, err = adapter.Execute(ctx, auth, req, opts); err == nil || calls != 1 {
