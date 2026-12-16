@@ -47,6 +47,13 @@ jobs:
             ./sdk/api/handlers/openai ./internal/runtime/executor \
             -run 'ResponsesControl|AstraControls|CodexParallel|ChatExecutorRejects'
 
+      - name: Test video, raw configuration and plugin negotiation
+        run: |
+          go test -race -count=1 ./internal/codexvideo
+          go test -count=1 ./internal/api ./internal/api/middleware ./internal/api/handlers/management \
+            ./internal/runtime/executor ./sdk/api/handlers ./sdk/cliproxy/auth \
+            -run 'Video|FilesAreNotCaptured|ConfigV8.*Raw|ListPluginsV8SchemaAndBindingAdvisor|ForcedProvider'
+
       - name: Test local Flow V3 contracts
         run: |
           go test -race -count=1 ./sdk/cliproxy/flowcontrol
