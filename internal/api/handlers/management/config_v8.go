@@ -21,6 +21,8 @@ const ConfigV8ContextKey = "management.config-v8"
 
 // ConfigV8 serves the persisted configuration using v8 names. GET is a view;
 // only a successful configuration mutation migrates the stored document.
+// GET /config.yaml?raw=true returns the exact stored file bytes without v8
+// layout projection or re-encoding.
 //
 // Reads return an ETag holding the SHA-256 of the on-disk config bytes.
 // Writes require the exact ETag of the edited snapshot in If-Match.
@@ -36,6 +38,16 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	raw := onDisk.Bytes()
 	c.Header("ETag", configRevision(raw))
 	if c.Request.Method != http.MethodGet && !checkConfigRevision(c, raw, true) {
+		return
+	}
+	yamlRequest := strings.HasSuffix(c.FullPath(), "/config.yaml")
+	if c.Request.Method == http.MethodGet && yamlRequest && configV8RawYAMLRequested(c) {
+		rawBytes := onDisk.Bytes()
+		c.Header("Cache-Control", "no-store")
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("ETag", configV8ETag(diskHash))
+		useConfigServerID(c, rawConfigServerID(rawBytes, managementRequestIdentity(c).id))
+		c.Data(http.StatusOK, configYAMLContentType(rawBytes), rawBytes)
 		return
 	}
 	data, commentedSections, err := config.ProjectV8ConfigLayout(onDisk.Bytes())
@@ -54,7 +66,6 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	if path != "" {
 		parts = strings.Split(path, "/")
 	}
-	yamlRequest := strings.HasSuffix(c.FullPath(), "/config.yaml")
 	if c.Request.Method == http.MethodGet {
 		id, errID := config.ProjectConfigServerID(root, managementRequestIdentity(c).id)
 		if errID != nil {
@@ -306,6 +317,26 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	c.Header("ETag", "")
 	useConfigServerID(c, id)
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "config-version": 8, "server-id": id})
+}
+
+func configV8RawYAMLRequested(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	raw := strings.TrimSpace(c.Query("raw"))
+	return strings.EqualFold(raw, "true") || raw == "1"
+}
+
+func rawConfigServerID(rawBytes []byte, fallback string) string {
+	doc, errDecode := config.DecodeFirstConfigDocument(rawBytes)
+	if errDecode != nil || doc == nil || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return fallback
+	}
+	id, errID := config.ProjectConfigServerID(doc.Content[0], fallback)
+	if errID != nil || id == "" {
+		return fallback
+	}
+	return id
 }
 
 func configYAMLContentType(data []byte) string {
