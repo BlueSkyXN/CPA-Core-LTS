@@ -30,10 +30,8 @@ func (e *DevinExecutor) executeDevinResponsesCompactionWithDecision(ctx context.
 	if helps.PluginCompactionHasTakeover(decision) {
 		return helps.BuildPluginCompactionResponse(ctx, nil, auth, "devin", req, opts, baseModel, decision)
 	}
-	if !decision.Handled || len(decision.SummaryBody) == 0 {
-		if err := validateCodexLocalCompactionSource(ctx, helps.ResponsesCompactionSourcePayload(req, opts)); err != nil {
-			return resp, err
-		}
+	if err := helps.ValidateLocalCompactionSource(ctx, helps.ResponsesCompactionSourcePayload(req, opts), decision); err != nil {
+		return resp, err
 	}
 	summaryPayload, errPrep := helps.ResolveCompactionPromptSpec(e.cfg).PreparePluginOrDefaultCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel, decision, false)
 	if errPrep != nil {

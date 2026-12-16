@@ -77,30 +77,6 @@ func rejectSyntheticCompactionPreviousResponseID(ctx context.Context, payload []
 	}
 }
 
-func validateCodexLocalCompactionSource(ctx context.Context, payload []byte) error {
-	prevID := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "previous_response_id").String())
-	reqType := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String())
-	if prevID != "" || reqType == "response.append" {
-		if cliproxyexecutor.DownstreamWebsocket(ctx) {
-			return &cliproxyexecutor.UpstreamWebsocketTurnError{
-				FullContextRequired: true,
-				EventID:             strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(payload, "event_id").String())),
-			}
-		}
-		return statusErr{
-			code: http.StatusBadRequest,
-			msg:  "local summary compaction requires full conversation input without previous_response_id",
-		}
-	}
-	if !helps.HasResponsesCompactionConversationInput(payload) {
-		return statusErr{
-			code: http.StatusBadRequest,
-			msg:  "local summary compaction requires non-empty conversation input",
-		}
-	}
-	return nil
-}
-
 func (e *CodexExecutor) expandCodexResponsesCompaction(ctx context.Context, auth *cliproxyauth.Auth, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options, baseModel string) (bool, error) {
 	if req == nil || opts == nil {
 		return false, nil
@@ -550,9 +526,6 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 func (e *CodexExecutor) executeCodexResponsesCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	var resp cliproxyexecutor.Response
 	sourcePayload := helps.ResponsesCompactionSourcePayload(req, opts)
-	if errValidate := validateCodexLocalCompactionSource(ctx, sourcePayload); errValidate != nil {
-		return resp, errValidate
-	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	decision := helps.ResolveCompactionPromptSpec(e.cfg).EvaluatePluginCompaction(ctx, e.Identifier(), req, opts, baseModel, sourcePayload)
 	if errReject := helps.PluginCompactionRejectionError(decision); errReject != nil {
@@ -560,6 +533,9 @@ func (e *CodexExecutor) executeCodexResponsesCompaction(ctx context.Context, aut
 	}
 	if helps.PluginCompactionHasTakeover(decision) {
 		return helps.BuildPluginCompactionResponse(ctx, nil, auth, e.Identifier(), req, opts, baseModel, decision)
+	}
+	if err := helps.ValidateLocalCompactionSource(ctx, sourcePayload, decision); err != nil {
+		return resp, err
 	}
 
 	summaryPayload, errPrep := helps.ResolveCompactionPromptSpec(e.cfg).PreparePluginOrDefaultCompactionSummaryPayload(sourcePayload, baseModel, decision, false)

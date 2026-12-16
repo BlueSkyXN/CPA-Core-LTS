@@ -56,18 +56,54 @@ func HasResponsesCompactionConversationInput(payload []byte) bool {
 	}
 	for _, item := range input.Array() {
 		switch strings.TrimSpace(item.Get("type").String()) {
-		case "compaction_trigger", "additional_tools", "configuration_update", "reasoning":
+		case "compaction_trigger", "additional_tools", "configuration_update", "reasoning", "item_reference":
 			continue
-		case "", "message":
+		case "compaction", "compaction_summary", "context_compaction":
+			// Only routes that can retain native state reach this point with
+			// unexpanded checkpoints. An empty context marker has no history.
+			if strings.TrimSpace(item.Get("encrypted_content").Str) != "" {
+				return true
+			}
+		case "", "message", "agent_message":
 			content := item.Get("content")
-			if content.IsArray() && len(content.Array()) > 0 || content.Type == ojson.String && strings.TrimSpace(content.Str) != "" {
+			if strings.TrimSpace(content.Str) != "" {
+				return true
+			}
+			for _, part := range content.Array() {
+				if hasCompactionContentPart(part) {
+					return true
+				}
+			}
+		case "input_image", "image_url", "image", "input_file", "file", "input_audio", "audio", "input_video", "video":
+			if hasCompactionContentPart(item) {
 				return true
 			}
 		default:
+			// Tool calls and results can be the only history in a turn.
 			return true
 		}
 	}
 	return false
+}
+
+func hasCompactionContentPart(part ojson.Result) bool {
+	switch part.Get("type").Str {
+	case "input_image", "image_url", "image", "input_file", "file", "input_audio", "audio", "input_video", "video":
+		// A media declaration, file name or format alone carries no data.
+		for _, key := range []string{
+			"image_url", "image_url.url", "file_id", "file_data", "file_url", "file_url.url",
+			"file.file_id", "file.file_data", "file.file_url", "input_audio.data", "audio.data",
+			"audio_url", "audio_url.url", "input_video.data", "video.data", "video_url", "video_url.url",
+			"url", "data", "source.data",
+		} {
+			if strings.TrimSpace(part.Get(key).Str) != "" {
+				return true
+			}
+		}
+		return false
+	default:
+		return strings.TrimSpace(part.Get("text").Str) != "" || strings.TrimSpace(part.Get("refusal").Str) != ""
+	}
 }
 
 // IsCompactionHistoryType includes the independent context item only for

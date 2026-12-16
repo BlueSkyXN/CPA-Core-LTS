@@ -1,14 +1,12 @@
 package pluginhost
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
-	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -52,30 +50,6 @@ func pluginCompactionExpandError(err error) error {
 		code: http.StatusBadRequest,
 		msg:  err.Error(),
 	}
-}
-
-func validatePluginLocalCompactionSource(ctx context.Context, payload []byte) error {
-	prevID := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "previous_response_id").String())
-	reqType := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String())
-	if prevID != "" || reqType == "response.append" {
-		if coreexecutor.DownstreamWebsocket(ctx) {
-			return &coreexecutor.UpstreamWebsocketTurnError{
-				FullContextRequired: true,
-				EventID:             strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(payload, "event_id").String())),
-			}
-		}
-		return &pluginCompactionStatusError{
-			code: http.StatusBadRequest,
-			msg:  "local summary compaction requires full conversation input without previous_response_id",
-		}
-	}
-	if !helps.HasResponsesCompactionConversationInput(payload) {
-		return &pluginCompactionStatusError{
-			code: http.StatusBadRequest,
-			msg:  "local summary compaction requires non-empty conversation input",
-		}
-	}
-	return nil
 }
 
 func (a *executorAdapter) compactionPromptSpec() helps.CompactionPromptSpec {
@@ -175,12 +149,9 @@ func (a *executorAdapter) executeHostResponsesCompaction(ctx context.Context, au
 		resp, errBuild := helps.BuildPluginCompactionResponse(ctx, a.newUsageReporter(ctx, auth, req.Model), auth, a.Identifier(), req, opts, baseModel, decision)
 		return resp, nil, errBuild
 	}
-	if !decision.Handled || len(bytes.TrimSpace(decision.SummaryBody)) == 0 {
-		if errValidate := validatePluginLocalCompactionSource(ctx, sourcePayload); errValidate != nil {
-			return coreexecutor.Response{}, nil, errValidate
-		}
+	if err := helps.ValidateLocalCompactionSource(ctx, sourcePayload, decision); err != nil {
+		return coreexecutor.Response{}, nil, err
 	}
-
 	var summaryPayload []byte
 	var errPrep error
 	if a.hasCopilotEngine() {

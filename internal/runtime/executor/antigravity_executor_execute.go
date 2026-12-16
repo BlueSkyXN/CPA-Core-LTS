@@ -919,6 +919,9 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 	if helps.PluginCompactionHasTakeover(decision) {
 		return helps.BuildPluginCompactionResponse(ctx, nil, auth, e.Identifier(), req, opts, baseModel, decision)
 	}
+	if err := helps.ValidateLocalCompactionSource(ctx, payload, decision); err != nil {
+		return resp, err
+	}
 
 	replaySessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts)
 	summaryPayload, errPrep := helps.ResolveCompactionPromptSpec(e.cfg).PreparePluginOrDefaultCompactionSummaryPayload(payload, baseModel, decision, true)

@@ -343,6 +343,9 @@ func (e *MetaExecutor) executeMetaCompactionWithDecision(ctx context.Context, au
 	if helps.PluginCompactionHasTakeover(decision) {
 		return helps.BuildPluginCompactionResponse(ctx, nil, auth, "meta", req, opts, baseModel, decision)
 	}
+	if err := helps.ValidateLocalCompactionSource(ctx, helps.ResponsesCompactionSourcePayload(req, opts), decision); err != nil {
+		return resp, err
+	}
 	summaryPayload, errPrep := helps.ResolveCompactionPromptSpec(e.cfg).PreparePluginOrDefaultCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel, decision, false)
 	if errPrep != nil {
 		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
