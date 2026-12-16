@@ -187,3 +187,59 @@ func TestCopilotRetryClearsPriorPlanWhenNextAccountUsesNegotiatedChat(t *testing
 		t.Fatal("retry did not isolate the two attempts' protocols")
 	}
 }
+
+func TestCopilotCarbonToolImageRelayScope(t *testing.T) {
+	const carbon = "gemini-4-carbon"
+	body := []byte(`{"model":"visual-alias","input":[
+		{"type":"function_call","call_id":"a","name":"read","arguments":"{}"},
+		{"type":"custom_tool_call","call_id":"b","name":"view","input":"b"},
+		{"type":"function_call_output","call_id":"a","output":[{"type":"input_image","image_url":"https://example.com/a.png"}]},
+		{"type":"custom_tool_call_output","call_id":"b","output":[{"type":"input_image","image_url":"https://example.com/b.png"}]},
+		{"role":"user","content":"continue"}]}`)
+	for _, tc := range []struct {
+		name, pluginID, provider, model, plannedModel string
+		separate                                      bool
+	}{
+		{"legacy", "copilot", "copilot", carbon, "", true},
+		{"distribution ID", "cpa-provider-copilot", "copilot", carbon, "", true},
+		{"similar ID", "cpa-provider-copilot-extra", "copilot", carbon, "", false},
+		{"different provider", "cpa-provider-copilot", "other", carbon, "", false},
+		{"qualified suffix", "copilot", "copilot", "copilot/gemini-4-carbon(high)", "", true},
+		{"alias resolved to Carbon", "copilot", "copilot", "visual-alias", carbon, true},
+		{"alias resolved away from Carbon", "copilot", "copilot", carbon, "gemini-4-argon", false},
+		{"other Copilot model", "copilot", "copilot", "gemini-4-argon", "", false},
+		{"other provider", "other", "other", carbon, "", false},
+		{"other plugin", "other", "copilot", carbon, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, adapter := copilotRoutedAdapterForTest(t)
+			adapter.pluginID, adapter.provider = tc.pluginID, tc.provider
+			req := coreexecutor.Request{Model: tc.model, Payload: body}
+			opts := coreexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: body}
+			if tc.plannedModel != "" {
+				auth := copilotCatalogAuthForTest("account", copilot.Model{ID: tc.plannedModel, Endpoints: []string{copilot.Chat}})
+				opts = adapter.PlanRequestRoute(auth, coreexecutor.Request{Model: tc.plannedModel}, opts)
+				if plan, ok := copilotPluginRoutePlan(opts); !ok || plan.route.Info == nil || plan.route.Info.ID != tc.plannedModel {
+					t.Fatal("fixture did not resolve the canonical Chat route")
+				}
+			}
+			prepared, err := adapter.prepareExecutorCall(t.Context(), req, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			messages := ojson.GetBytesNoCopy(prepared.req.Payload, "messages").Array()
+			if len(messages) < 4 || messages[1].Get("tool_call_id").String() != "a" || messages[2].Get("tool_call_id").String() != "b" {
+				t.Fatal("lost parallel tool result order")
+			}
+			if tc.separate {
+				if len(messages) != 6 || messages[3].Get("content.1.image_url.url").String() != "https://example.com/a.png" ||
+					messages[4].Get("content.1.image_url.url").String() != "https://example.com/b.png" || messages[5].Get("content").String() != "continue" {
+					t.Fatal("Carbon requires separate image carriers before the user instruction")
+				}
+			} else if len(messages) != 4 || messages[3].Get("content.1.text").String() != "Tool call a:" ||
+				messages[3].Get("content.3.text").String() != "Tool call b:" || messages[3].Get("content.5.text").String() != "continue" {
+				t.Fatal("expected the grouped and attributed upstream relay")
+			}
+		})
+	}
+}

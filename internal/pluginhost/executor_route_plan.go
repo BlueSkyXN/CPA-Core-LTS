@@ -39,6 +39,13 @@ func copilotPluginRoutePlan(opts coreexecutor.Options) (copilotPluginRoute, bool
 	return plan, ok && plan.route.Format != ""
 }
 
+// Copilot releases use both the short and distribution file IDs. Legacy
+// Chat plugins can require media compatibility without the V1 engine.
+func (a *executorAdapter) isCopilotPlugin() bool {
+	return a != nil && a.provider == copilot.Provider &&
+		(a.pluginID == copilot.Provider || a.pluginID == "cpa-provider-copilot")
+}
+
 func (a *executorAdapter) routeProtocolsEnabled() bool {
 	return a != nil && a.provider == copilot.Provider && len(a.routeProtocols) != 0
 }

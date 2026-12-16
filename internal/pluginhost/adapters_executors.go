@@ -14,6 +14,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
@@ -734,6 +735,13 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 		)
 		if errEnvelope != nil {
 			return preparedExecutorCall{}, errEnvelope
+		}
+		// Released Copilot Carbon plugins treat attribution labels as user
+		// instructions and reject otherwise valid image-budget continuations.
+		if inputRequested == sdktranslator.FormatOpenAIResponse && inputFormat == sdktranslator.FormatOpenAI &&
+			a.isCopilotPlugin() &&
+			strings.TrimPrefix(thinking.ParseSuffix(baseModel).ModelName, copilot.ModelPrefix) == "gemini-4-carbon" {
+			ctx = context.WithValue(ctx, common.SeparateChatToolMediaKey{}, true)
 		}
 		var translated sdktranslator.RequestEnvelope
 		if translators := executorTranslationRegistry(opts, inputRequested, inputFormat); translators != sdktranslator.Default() {

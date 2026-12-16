@@ -37,9 +37,12 @@ func ConvertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 // audio part Chat Completions cannot receive when it leaves a user turn with
 // nothing to send.
 func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inputRawJSON []byte, stream bool, inlineToolMedia ...bool) ([]byte, error) {
-	rawJSON := inputRawJSON
+	return convertResponsesToChatWithMedia(modelName, inputRawJSON, stream, len(inlineToolMedia) > 0 && inlineToolMedia[0], false)
+}
+
+func convertResponsesToChatWithMedia(modelName string, rawJSON []byte, stream, inline, separate bool) ([]byte, error) {
 	toolMedia := relayToolMedia
-	if len(inlineToolMedia) > 0 && inlineToolMedia[0] {
+	if inline {
 		toolMedia = inlineToolAttachments
 	}
 	if err := translatorcommon.RejectUnconvertedAgentMessages(rawJSON); err != nil {
@@ -421,7 +424,7 @@ func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 	if len(messages) > 0 {
 		messages = translatorcommon.AlignOpenAIToolCallMessages(messages, toolTracker.extraAmbiguousIDs()...)
 		if toolTracker != nil {
-			messages = insertRelayedToolMediaMessages(messages, toolTracker.mediaByKey, mergeableUserTurns)
+			messages = insertRelayedToolMediaMessages(messages, toolTracker.mediaByKey, mergeableUserTurns, separate)
 		}
 		_ = outDoc.SetRawBytes("messages", translatorcommon.JoinRawArray(messages))
 	}
@@ -610,7 +613,7 @@ type responsesToolMediaRelayGroup struct {
 	items    [][]byte
 }
 
-func insertRelayedToolMediaMessages(messages [][]byte, mediaByKey map[responsesToolMediaKey]responsesToolMediaRelayGroup, mergeableUserTurns []bool) [][]byte {
+func insertRelayedToolMediaMessages(messages [][]byte, mediaByKey map[responsesToolMediaKey]responsesToolMediaRelayGroup, mergeableUserTurns []bool, separate bool) [][]byte {
 	if len(mediaByKey) == 0 {
 		return messages
 	}
@@ -648,6 +651,13 @@ func insertRelayedToolMediaMessages(messages [][]byte, mediaByKey map[responsesT
 			continue
 		}
 
+		if separate {
+			for j := range groups {
+				items := buildPendingToolMediaRelayItems(groups[j:j+1], 1)
+				out = append(out, newToolMediaUserMessage(items))
+			}
+			continue
+		}
 		relayItems := buildPendingToolMediaRelayItems(groups, batchToolOutputs)
 		if len(relayItems) == 0 {
 			continue
@@ -663,11 +673,15 @@ func insertRelayedToolMediaMessages(messages [][]byte, mediaByKey map[responsesT
 			}
 		}
 
-		userDoc := ojson.NewDocString(`{"role":"user","content":[]}`)
-		translatorcommon.SetRawArrayItemsDoc(userDoc, "content", relayItems)
-		out = append(out, userDoc.Bytes())
+		out = append(out, newToolMediaUserMessage(relayItems))
 	}
 	return out
+}
+
+func newToolMediaUserMessage(items [][]byte) []byte {
+	userDoc := ojson.NewDocString(`{"role":"user","content":[]}`)
+	translatorcommon.SetRawArrayItemsDoc(userDoc, "content", items)
+	return userDoc.Bytes()
 }
 
 func mergeRelayedToolMediaIntoUserMessage(userMsg []byte, relayItems [][]byte) []byte {
