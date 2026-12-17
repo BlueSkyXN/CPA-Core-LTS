@@ -1,4 +1,4 @@
-# Qoder / CodeBuddy / Copilot / Coding Plan 原生插件
+# Qoder / CodeBuddy / Copilot / Ollama Cloud / Coding Plan 原生插件
 
 三家保持原有 Provider 身份 `qoder`、`codebuddy`、`copilot`，通过 CPA 的账号选择、模型注册、协议转换和 usage 链路执行。CodeBuddy（`0.2.4`）已经是原生 Go HTTP Provider；Qoder（`0.3.3`）从插件 0.3.0 起只支持 PAT 认证和原生 Go HTTP，不再包含 runner、Node、Qoder CLI/SDK 或 `sdk_cli` 兼容路径。中国区默认使用 COSY 签名推理；显式配置的 OpenAI 兼容 `direct_endpoint` 保留原有 Bearer 请求格式。Copilot（`0.3.4`）支持 GitHub OAuth device 登录与自备 `github_token` 两种认证，同为纯 Go 原生动态库。
 
@@ -6,7 +6,7 @@
 
 ## 配置与兼容
 
-使用 `examples/plugin/pat-providers.config.yaml` 作为新部署示例，合并所需插件字段到现有配置，不覆盖已有 API key、auth、流控或 usage 配置。`Dockerfile.pat-providers` 的完整运行镜像包含 Core 和五家原生动态库，不包含 Node、厂商 CLI、Qoder SDK 或 runner。原生插件与 Core 由同一份源码构建。Coding Plan 沿用 `zcode-coding-plan` 插件/账号身份，账号为单文件内联凭据，不要求任何挂载。既有镜像/tag/workflow 名称不改，详见 `examples/plugin/PAT_DOCKER.md`。
+使用 `examples/plugin/pat-providers.config.yaml` 作为新部署示例，合并所需插件字段到现有配置，不覆盖已有 API key、auth、流控或 usage 配置。`Dockerfile.pat-providers` 的完整运行镜像包含 Core 和五家原生动态库，不包含 Node、厂商 CLI、Qoder SDK 或 runner。原生插件与 Core 由同一份源码构建。Coding Plan 沿用 `zcode-coding-plan` 插件/账号身份，账号为单文件内联凭据，无需额外的私有凭据挂载；容器重建仍需保留 Core 配置和 auth 目录。既有镜像/tag/workflow 名称不改，详见[完整插件版部署说明](../../examples/plugin/PAT_DOCKER.md)。
 
 Qoder 插件 0.3.1 的中国区原生默认值：`transport` 固定为 `direct_openai` 兼容名称，`direct_endpoint` 默认指向 `/algo/api/v2/service/pro/sse/agent_chat_generation`，`direct_models_endpoint` / `openapi_endpoint` / `direct_catalog_format=qoder` 也有默认值，最小启用配置只需 `enabled` 与 `auth-read` 权限。auth 或配置中的 `transport` 仅作为兼容字段：`direct_openai` 等价无操作，`sdk_cli` 明确拒绝。认证只接受 `pat`（legacy `access_token` 继续作为旧 PAT 文件的读取别名）；`local_cli` 已移除并明确报错。国际区或私有网关实例需显式覆盖并验证相应 endpoint，显式覆盖永远优先于默认值。已有显式 `/model/v1/chat/completions` 覆盖仍按 OpenAI wire 发送；若要使用已验证的中国区 COSY 推理，需移除该覆盖或改为上述 COSY endpoint。
 
@@ -63,7 +63,14 @@ Codex Remote Compaction V2 支持非流式和 SSE 的 `compaction_trigger`，以
 
 ### 插件版本、Schema 与升级/回滚兼容边界
 
-本仓库随 Core 同步发布的五款原生插件当前版本与注册 Schema 如下：
+以下是 Core `v1-lts-0.2.16` 源码对应的插件组合，适用于支持动态库的构建。按 Core 注释标签的 `Companion-Panel` 字段选择面板，不能按两个仓库的同号版本或各自的 Latest 猜测：
+
+| Core | 配套 Panel | 宿主最高 RPC Schema | Copilot |
+| --- | --- | ---: | --- |
+| `v1-lts-0.2.15` | [v1-lts-0.2.13](https://github.com/BlueSkyXN/CPA-Panel-LTS/releases/tag/v1-lts-0.2.13) | 13 | `0.3.3`，有上文所述正式库名问题 |
+| `v1-lts-0.2.16` | [v1-lts-0.2.14](https://github.com/BlueSkyXN/CPA-Panel-LTS/releases/tag/v1-lts-0.2.14) | 14 | `0.3.4`，宿主已修复正式库名识别 |
+
+这是版本对应关系，不是发布或安装回执。先按[独立产物与发布边界](../../examples/plugin/PAT_DOCKER.md#独立产物与发布边界)核对所需文件和镜像；启用自动更新的实例还要核对实际加载的面板。
 
 | 插件 | 当前版本 | 注册 Schema | 最低 Core 宿主要求 |
 | --- | --- | ---: | --- |
@@ -75,9 +82,9 @@ Codex Remote Compaction V2 支持非流式和 SSE 的 `compaction_trigger`，以
 
 原生库 ABI 维持 1。四个随 SDK 构建的插件注册时声明 RPC Schema 14，因而分别更新补丁版本。ZCode 独立声明 Schema 6，沿用原版本。Schema 14 新增可选的 `session_binding_advisor`。仅在创建或更换原生会话绑定时咨询已声明此能力的插件，完整调度器优先。候选信息限于账号 ID、Provider 和优先级。计数、固定账号和已命中绑定跳过建议，建议不可用时仍按内置策略选取。
 
-- 正常升级时保留原配置、账号文件及整套旧动态库，先切换宿主，再安装同一 Release 的完整插件包，也可整套切换。重启前如需保留内存中的使用统计，请先通过 Management API 导出，重启后导入。
-- 上一正式版 `v1-lts-0.2.15` 的 Copilot `0.3.3`、Qoder `0.3.2`、CodeBuddy `0.2.3`、Ollama Cloud `0.1.0` 使用 Schema 13，可在新宿主过渡使用。CI 用该版本的 Copilot 源码独立构建动态库，验证旧账号、登录、目录、工具续接和用量归属。Copilot `0.3.4` 还会核对合并媒体标签与原始调用、图片的对应关系。
-- Schema 13 宿主拒绝 Schema 14 插件。回滚时同时恢复原宿主与该版本配套插件。更早的插件仍按协商能力加载，过渡业务验证以过去一个正式版本为范围。
+- 正常升级时保留原配置、账号文件及整套旧动态库，先切换宿主，再安装同一 Release 的完整插件包，也可整套切换。重启前请按 [Usage 备份与恢复核验](usage-query-v1.md#备份与恢复核验)保存原档、做恢复预演，重启后导入并对账。
+- 从 `v1-lts-0.2.15` 带来的 Copilot `0.3.3`、Qoder `0.3.2`、CodeBuddy `0.2.3`、Ollama Cloud `0.1.0` 使用 Schema 13，可在新宿主过渡使用。CI 用该版本的 Copilot 源码重新构建库，验证旧账号、登录、目录、工具续接和用量归属；这不替代用上一版发行 ZIP 中的原名库验证实际升级路径。Copilot `0.3.4` 还会核对合并媒体标签与原始调用、图片的对应关系。
+- Schema 13 宿主拒绝 Schema 14 插件。回滚时同时恢复原宿主与该版本配套插件。更早的插件仍按协商能力加载，这里的过渡兼容范围限于上述两个版本。启动后用 [GET `/v8/management/plugins`](../management-api-v8.md) 核对宿主的 `plugin_schema_version` 和各插件的 `schema_version`，再验证实际路由；v0 列表不提供这两个字段。
 
 Chat 路径上，上游结束或读尽但没有正文、推理或工具片段时，插件在同一账号内补试一次，两次尝试的 usage 合并到该请求。已有输出的截断流直接报错；`length` 和 `content_filter` 保留原终结语义。客户端的 `reasoning_effort` 与 `tool_choice` 沿用 Core 转换和配置规则。
 
@@ -93,7 +100,7 @@ Chat 路径上，上游结束或读尽但没有正文、推理或工具片段时
 
 默认模型为 `glm-5.3`、`glm-5.3-flash` 和 `glm-5.4`，插件采用 1M 上下文和 low/high/max 思考档。`glm-5.3` 通过默认开启的 `gateway_vision` 接收图片，`glm-5.3-flash` 和 `glm-5.4` 接收原生图片。将 `glm-5.3-flashx` 显式加入 `models` 或账号 `exmodel` 可启用 Flashx 的原生图片能力。
 
-完整插件版包含 `zcode-coding-plan.so`，每个 Linux 架构导出 `zcode-coding-plan_<version>_linux_<arch>.zip`。版本来自插件 `types.go` 的单一 `pluginVersion`；包内只有动态库、说明、许可证和占位配置，不携带个人值。原三插件包保持不变。bundle 清单新增插件版本及 `plugin_transports`，总 `transport=mixed`，Coding Plan 为 `direct_anthropic`。
+完整插件版包含 `zcode-coding-plan.so`，每个 Linux 架构导出 `zcode-coding-plan_<version>_linux_<arch>.zip`。版本来自插件 `types.go` 的单一 `pluginVersion`；包内只有动态库、说明、许可证和占位配置，不携带个人值。每个架构还分别打包 CodeBuddy、Copilot、Ollama Cloud 和 Qoder。bundle 清单记录五个插件的版本及 `plugin_transports`，总 `transport=mixed`，Coding Plan 为 `direct_anthropic`，其余四个为 `direct_openai`。
 
 Panel 添加账号表单直接提交内联凭据形态；管理配置的 `host_logging_disabled` 布尔字段是日志审计确认门，`upstream`/`models`/`model_limits` 为可选覆盖。Panel 复用通用插件配置、Auth Files 上传和账号级 readiness。provider-only 不能声称账号就绪，选定账号仅验证本地配置，不调用签名握手、模型或额度。提示词固定透传，旧私有配置和提示词覆盖字段明确拒绝。日志确认改为 false 或清除并成功热重载后，缓存凭据失效且调用被阻止。从 0.5.0 源码起，同一插件支持多个 AuthID，凭据、签名缓存、关闭状态和并发计数按账号隔离，默认每账号最多 10 个在途请求。Core 继续负责账号选择、权重与 usage 归属。更新 key/device ID 只受该账号的在途请求限制；删除只取消并清理该账号，不影响其他账号，同一 AuthID 在清理后可重新添加。停用沿用 Core 的调度语义，不等于立即取消在途请求。管理设置为插件级，每个实例选择一个 upstream；现有内联 auth 文件无需迁移。Panel 表单要求插件 ≥0.4.0，按实际 upstream 显示端点，并移除旧账号的 config_file 引用。完整产品规则与限制见 `examples/plugin/zcode-coding-plan/SPEC.md` 和 README。镜像构建通过不等于真实服务/计费验收，发布仍需固定 Core tag、校验附件并配套包含通用管理能力的 Panel。
 
@@ -127,7 +134,7 @@ schema 语义在 LTS 与 upstream 存在一处分叉，第三方作者必须区�
 
 ## 发布前验证
 
-1. 分别在 `examples/plugin/qoder/go`、`examples/plugin/copilot/go`、`examples/plugin/codebuddy/go` 和 `examples/plugin/zcode-coding-plan/go` 运行 `go test -race -count=1 ./...`、`go vet ./...`；Coding Plan 用 `CP_NODE` 指向 Node24.14.0 执行合成差分，再运行 `sh examples/plugin/zcode-coding-plan/test-cpa.sh`。
+1. 分别在 `examples/plugin/` 下的 `qoder/go`、`copilot/go`、`codebuddy/go`、`ollama-cloud/go`、`zcode-coding-plan/go` 运行 `go test -race -count=1 ./...`、`go vet ./...`。Coding Plan 测试用 `CP_NODE` 指向 Node 24.14.0。另在仓库根运行 `python3 examples/plugin/ollama-cloud/test_cpa.py` 和 `sh examples/plugin/zcode-coding-plan/test-cpa.sh`。
 2. Qoder 与 Copilot 的非 race 测试包含动态库构建与真实 Core host 加载，使用本地假上游检查目录、流式/非流式、登录状态、usage 归属；不依赖真实凭证。
    CodeBuddy 在仓库根执行 `go test -count=1 ./test -run TestCodeBuddyDynamic`，覆盖真实动态库注册、目录、流式/非流式、截断流失败及正式 usage 归属（Unix + CGO，非 race）。
 3. 仓库根执行 `python3 -m unittest discover -s scripts -p 'test_*pat_providers.py'`、`scripts/check-lts-contract.sh` 和 Core 测试。

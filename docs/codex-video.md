@@ -35,7 +35,14 @@ finally:
     client.files.delete(video.id)
 ```
 
-Expect blue, yellow and magenta, changing at 2 and 4 seconds. An HTTP 200 by itself does not establish that the model inspected the video.
+Expect blue, yellow and magenta, changing at 2 and 4 seconds. The example prints the response; it does not validate the result.
+
+## Check the result before accepting it
+
+- Send a clear, non-empty `input_text` instruction with the video. The current request parser can accept a reference without a question; acceptance does not supply a task.
+- Check for an error body and inspect the response status and output. For this example, require a completed `video_read_call` and a non-empty assistant answer, then compare the colors and times with the clip. A read can succeed while the final output contains only read metadata, reasoning or empty text. Handle refusals and incomplete responses separately.
+- If `requests.nonstream-keepalive-interval` is positive, a keepalive can send HTTP 200 before a later error is known. Keep the [default of zero](../config.example.yaml) if clients depend on HTTP error status, and allow for the processing time in gateway timeouts. Do not retry an inconclusive upload or read automatically: a new request can send the clip again.
+- Inference turns may consume tokens even if a later tool read fails. Track the outcome of the whole request separately from per-turn usage; a successful inference record does not prove that an answer reached the client.
 
 ## Request lifecycle and limits
 

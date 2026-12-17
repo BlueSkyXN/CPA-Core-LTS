@@ -16,7 +16,7 @@ observability:
 上限按整个实例计算，而非按 API Key 或模型计算。设为正整数后，超出上限就淘汰最早**写入**的明细，与请求时间及采集器是否已消费无关。降低上限会在热重载时立即裁剪；改回 0 只停止后续淘汰，不会找回已删明细。它不改变队列保留时间，也不是整个进程的内存上限。
 
 - `/usage` 中全局、API、模型和日/小时累计值保留；`details` 和按量查询只能看到仍在内存中的行。发生淘汰后，旧查询边界失效，客户端需重新获取边界。
-- `/usage/export` 输出可还原的 canonical v3：明细和汇总均以保留行计算。如果发生过淘汰，外层 `evicted_details` 指明未包含的明细数。需要完整备份时，应在首次启用或降低上限前导出，或另行持续归档。
+- `/usage/export` 输出 canonical v3 快照：明细和汇总均以保留行计算。如果发生过淘汰，外层 `evicted_details` 指明未包含的明细数。需要完整备份时，应在首次启用或降低上限前导出，或另行持续归档。
 - `/usage/import` 仍按原身份去重。启用上限时，按请求时间顺序录入同一批新行。已淘汰历史的身份不再驻留内存；若未匹配的导入行时间不晚于最晚淘汰的请求，无法证明它不是重复行，整批返回 HTTP 409（`usage_detail_history_overlap`），不会重复累计。完整历史请恢复到新的不限量实例。
 
 ## 接口
@@ -90,6 +90,21 @@ Panel 对每类使用原价格算法选取 status、单价和警告，再计算�
 客户端允许 identity 时，小于 1024 bytes 的响应不压缩；禁止 identity 时，小 JSON 也使用允许的编码。压缩层只保留不足 1024 bytes 的前置缓冲，超过阈值直接写入压缩器，不再复制完整快照。响应携带 `Vary: Accept-Encoding`，压缩后删除旧 `Content-Length`，已编码响应不重复压缩。JSON、状态码、POST 请求体和统计 schema 不变。
 
 不覆盖 `usage-queue`、普通日志、SSE 或 WebSocket。Panel 使用浏览器原生解压，无需选择算法。Nginx wrapper 必须透传 `Accept-Encoding` 和 `Content-Encoding`；旧 Core 可以由 wrapper gzip 兜底。
+
+## 备份与恢复核验
+
+以下路径相对于 `/v0/management`。用 `GET /usage/export` 保存快照，不要把带筛选和分页的 `POST /usage/query/export` 当作全量备份。`POST /usage/import` **按明细合并，不是覆盖恢复**。HTTP 200 表示合并请求已处理：
+
+- `added` 和 `skipped` 是本次新增和去重跳过的明细数；`total_requests`、`failed_requests` 是目标实例合并后的累计值，不是本次导入的行数。只有汇总、明细为空时，可能返回 `added=0`、`skipped=0`；不会按汇总补造明细。
+- [去重身份](../../internal/usage/logger_plugin.go)按 API、模型、时间戳（含纳秒）、来源、账号索引、失败标记及原因和状态、Token 各分项与总量判断，不含 `request_id` 和 `execution`。与已有行或同一批较早行身份相同的记录会跳过；即使请求 ID 不同也可能合并。先导入旧记录再补导同身份的新记录，不会补齐缺失的执行字段。
+
+需要验证无损恢复时：
+
+1. 将原始文件、校验和、源版本及时间范围保存在实例之外，按敏感数据保护。检查归档内各 API、模型的汇总与明细是否相符。`evicted_details` 大于零表示有未导出的历史；仅靠这份快照无法还原全部记录。即使未报告淘汰，也要核对源端范围。
+2. 在没有其他流量的空实例上将 `observability.usage.usage-detail-max-records` 设为 0，导入后重新导出。按版本迁移规则核对成功/失败数和 Token 分项，逐行比较字段及相同记录的出现次数，特别检查 `request_id`、`execution` 和计时信息。保留原件，不能用旧 Core 重新导出的文件替代新版本原档。
+3. 如有未解释的空明细、跳过、字段缺失或数量差异，先查归档与去重冲突，不把本次合并标成完整恢复。遇到 `usage_detail_history_overlap` 时停止向原实例重试，按上文在新实例核验。
+
+大快照请保留原始导出顺序。[导入解析器](../../internal/api/handlers/management/usage_stream.go)在 `usage` 先于 `version` 时会暂存该对象；去重表与待合并记录也占内存。流式解析不等于固定内存开销。
 
 ## 发布与回滚门槛
 
