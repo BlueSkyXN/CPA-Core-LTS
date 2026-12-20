@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
 )
@@ -1079,7 +1080,7 @@ func TestListPluginsV8SchemaAndBindingAdvisor(t *testing.T) {
 			t.Fatalf("unexpected %s plugin list: %d", version, w.Code)
 		}
 		if version == "v8" {
-			if body.Get("plugin_abi_version").Int() != 1 || body.Get("plugin_schema_version").Int() != 14 {
+			if body.Get("plugin_abi_version").Int() != 1 || body.Get("plugin_schema_version").Int() != int64(pluginabi.SchemaVersion) {
 				t.Fatal("missing host contract")
 			}
 		} else if body.Get("plugin_abi_version").Exists() || body.Get("plugin_schema_version").Exists() {

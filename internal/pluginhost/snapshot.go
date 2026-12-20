@@ -46,6 +46,10 @@ type RegisteredPluginInfo struct {
 	SupportsQuota                 bool
 	QuotaProvider                 string
 	Menus                         []RegisteredPluginMenu
+	Fused                         bool
+	ArtifactSHA256                string
+	RuntimeGeneration             uint64
+	ManagementRoutes              []RegisteredPluginManagementRoute
 }
 
 // RegisteredPluginMenu describes a plugin-owned resource menu entry.
@@ -53,6 +57,12 @@ type RegisteredPluginMenu struct {
 	Path        string
 	Menu        string
 	Description string
+}
+
+// RegisteredPluginManagementRoute describes an active plugin-owned Management API route.
+type RegisteredPluginManagementRoute struct {
+	Method string
+	Path   string
 }
 
 func emptySnapshot() *Snapshot {
@@ -92,20 +102,89 @@ func (h *Host) activeRecordsFromSnapshotLocked(snap *Snapshot) []capabilityRecor
 	return out
 }
 
+type registeredPluginRuntimeMeta struct {
+	fused             bool
+	artifactSHA256    string
+	runtimeGeneration uint64
+	managementRoutes  []RegisteredPluginManagementRoute
+}
+
+func (h *Host) registeredPluginSnapshotState() ([]capabilityRecord, map[string][]RegisteredPluginMenu, map[string]registeredPluginRuntimeMeta) {
+	if h == nil {
+		return nil, nil, nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	records := h.activeRecordsFromSnapshotLocked(h.Snapshot())
+	if len(records) == 0 {
+		return nil, nil, nil
+	}
+	return records, h.registeredPluginMenusLocked(), h.registeredPluginRuntimeMetadataLocked(records)
+}
+
+func (h *Host) registeredPluginRuntimeMetadataLocked(records []capabilityRecord) map[string]registeredPluginRuntimeMeta {
+	out := make(map[string]registeredPluginRuntimeMeta, len(records))
+	for _, record := range records {
+		fused := h.isPluginFusedLocked(record.id)
+		lp := record.loaded
+		if lp == nil {
+			lp = h.loaded[record.id]
+		}
+		meta := registeredPluginRuntimeMeta{
+			fused: fused,
+		}
+		if lp != nil {
+			meta.artifactSHA256 = lp.artifactSHA256
+			meta.runtimeGeneration = lp.runtimeGeneration
+		}
+		out[record.id] = meta
+	}
+	for _, routeRecord := range h.managementRoutes {
+		meta, exists := out[routeRecord.pluginID]
+		if !exists || meta.fused || routeRecord.route.Handler == nil ||
+			!isScopedManagementMethodAllowed(routeRecord.route.Method) ||
+			isPluginAuthURLManagementPath(routeRecord.route.Path) ||
+			isReservedManagementRoute(h.reservedManagementRoutes, routeRecord.route.Method, routeRecord.route.Path) {
+			continue
+		}
+		if meta.runtimeGeneration != 0 && routeRecord.runtimeGeneration != meta.runtimeGeneration {
+			continue
+		}
+		meta.managementRoutes = append(meta.managementRoutes, RegisteredPluginManagementRoute{
+			Method: routeRecord.route.Method,
+			Path:   routeRecord.route.Path,
+		})
+		out[routeRecord.pluginID] = meta
+	}
+	for pluginID, meta := range out {
+		if len(meta.managementRoutes) <= 1 {
+			continue
+		}
+		sort.SliceStable(meta.managementRoutes, func(i, j int) bool {
+			if meta.managementRoutes[i].Path == meta.managementRoutes[j].Path {
+				return meta.managementRoutes[i].Method < meta.managementRoutes[j].Method
+			}
+			return meta.managementRoutes[i].Path < meta.managementRoutes[j].Path
+		})
+		out[pluginID] = meta
+	}
+	return out
+}
+
 // RegisteredPlugins returns a stable copy of plugin metadata in the current runtime snapshot.
 func (h *Host) RegisteredPlugins() []RegisteredPluginInfo {
-	records := h.activeRecords()
+	records, menusByPlugin, runtimeMetaByPlugin := h.registeredPluginSnapshotState()
 	if len(records) == 0 {
 		return nil
 	}
-	menusByPlugin := h.registeredPluginMenus()
 	out := make([]RegisteredPluginInfo, 0, len(records))
 	for _, record := range records {
+		runtimeMeta := runtimeMetaByPlugin[record.id]
 		hasOAuth := hasRecordAuthProvider(record)
 		oauthProvider := ""
 		var oauthProviders []string
 		var oauthProviderEntries []pluginapi.AuthProviderEntry
-		if hasOAuth && !h.isPluginFused(record.id) {
+		if hasOAuth && !runtimeMeta.fused && !h.isPluginFused(record.id) {
 			if identifiers, entries, okIdentifiers := h.callRecordAuthProviderMetadata(record); okIdentifiers && len(identifiers) > 0 {
 				oauthProvider = identifiers[0]
 				oauthProviders = identifiers
@@ -114,14 +193,20 @@ func (h *Host) RegisteredPlugins() []RegisteredPluginInfo {
 		}
 		quotaProvider := record.plugin.Capabilities.QuotaProvider
 		quotaIdentifier := ""
-		if quotaProvider != nil && !h.isPluginFused(record.id) {
+		if quotaProvider != nil && !runtimeMeta.fused && !h.isPluginFused(record.id) {
 			if identifier, okIdentifier := h.callQuotaIdentifier(record.id, quotaProvider); okIdentifier {
 				quotaIdentifier = identifier
 			}
 		}
 		executorProvider := ""
-		if executor := record.plugin.Capabilities.Executor; executor != nil && !h.isPluginFused(record.id) {
+		if executor := record.plugin.Capabilities.Executor; executor != nil && !runtimeMeta.fused && !h.isPluginFused(record.id) {
 			executorProvider, _ = h.executorProvider(record, executor)
+		}
+		// Refresh fused status in case an OAuth or quota metadata call panicked and fused the plugin.
+		fused := runtimeMeta.fused || h.isPluginFused(record.id)
+		managementRoutes := runtimeMeta.managementRoutes
+		if fused {
+			managementRoutes = nil
 		}
 		out = append(out, RegisteredPluginInfo{
 			SchemaVersion:                 record.plugin.SchemaVersion,
@@ -140,6 +225,10 @@ func (h *Host) RegisteredPlugins() []RegisteredPluginInfo {
 			SupportsQuota:                 quotaProvider != nil,
 			QuotaProvider:                 quotaIdentifier,
 			Menus:                         menusByPlugin[record.id],
+			Fused:                         fused,
+			ArtifactSHA256:                runtimeMeta.artifactSHA256,
+			RuntimeGeneration:             runtimeMeta.runtimeGeneration,
+			ManagementRoutes:              managementRoutes,
 		})
 	}
 	return out
@@ -162,13 +251,8 @@ func (h *Host) PluginRegistered(id string) bool {
 	return false
 }
 
-func (h *Host) registeredPluginMenus() map[string][]RegisteredPluginMenu {
+func (h *Host) registeredPluginMenusLocked() map[string][]RegisteredPluginMenu {
 	out := make(map[string][]RegisteredPluginMenu)
-	if h == nil {
-		return out
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	for _, record := range h.resourceRoutes {
 		menu := strings.TrimSpace(record.route.Menu)
 		if menu == "" {

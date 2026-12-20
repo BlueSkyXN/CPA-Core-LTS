@@ -278,6 +278,11 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			len(newCfg.Codex.DesktopToolOverlay.Tools),
 		))
 	}
+	oldCodexExtraUAs := config.NormalizeCodexExtraUserAgents(oldCfg.Client.Codex.ExtraUserAgents)
+	newCodexExtraUAs := config.NormalizeCodexExtraUserAgents(newCfg.Client.Codex.ExtraUserAgents)
+	if !slices.Equal(oldCodexExtraUAs, newCodexExtraUAs) {
+		changes = append(changes, fmt.Sprintf("client.codex.extra-user-agents: %v -> %v", oldCodexExtraUAs, newCodexExtraUAs))
+	}
 	if oldCfg.Client.Codex.WebSearchResultCache.Enabled != newCfg.Client.Codex.WebSearchResultCache.Enabled {
 		changes = append(changes, fmt.Sprintf("client.codex.web-search-result-cache.enabled: %t -> %t", oldCfg.Client.Codex.WebSearchResultCache.Enabled, newCfg.Client.Codex.WebSearchResultCache.Enabled))
 	}

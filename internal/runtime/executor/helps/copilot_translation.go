@@ -66,7 +66,7 @@ func TranslateCopilotRequestPair(ctx context.Context, r *translator.Registry, he
 		}
 		// The Copilot-specific converters take client protocol input.
 		if !deferCodexIntNorm {
-			req := TranslateCopilotResponsesEnvelope(ctx, r, headers, from, translator.RequestEnvelope{Format: from, Model: model, Body: body, Stream: stream})
+			req := TranslateCopilotResponsesEnvelope(ctx, r, headers, cfg, from, translator.RequestEnvelope{Format: from, Model: model, Body: body, Stream: stream})
 			return req.Body, req.ConfigurationUpdatesChanged, req.Err
 		}
 		req := r.TranslateRequestEnvelope(ctx, from, to, translator.RequestEnvelope{Format: from, Model: model, Body: body, Stream: stream})
@@ -76,9 +76,10 @@ func TranslateCopilotRequestPair(ctx context.Context, r *translator.Registry, he
 
 // TranslateCopilotResponsesEnvelope preserves the selected model and configured plugin hooks
 // when a Copilot account requires standard Responses wire for a Chat or Messages request.
-func TranslateCopilotResponsesEnvelope(ctx context.Context, r *translator.Registry, headers http.Header, from translator.Format, req translator.RequestEnvelope) translator.RequestEnvelope {
-	if IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(copilot.Provider, translator.FormatOpenAIResponse.String(), req.Model) {
-		req.Body = NormalizeCodexToolIntegerTypes(req.Body, headers)
+func TranslateCopilotResponsesEnvelope(ctx context.Context, r *translator.Registry, headers http.Header, cfg *config.Config, from translator.Format, req translator.RequestEnvelope) translator.RequestEnvelope {
+	extraUAs := codexExtraUserAgents(cfg)
+	if IsCodexUserAgent(headers, extraUAs...) && !shouldSkipCodexToolIntegerNormalization(copilot.Provider, translator.FormatOpenAIResponse.String(), req.Model) {
+		req.Body = NormalizeCodexToolIntegerTypes(req.Body, headers, extraUAs...)
 	}
 	return r.TranslateRequestEnvelope(ctx, from, translator.FormatOpenAIResponse, req)
 }

@@ -175,6 +175,9 @@ client:
         # and converts only fully plaintext agent_message input. Native Codex preserves
         # encrypted/mixed history; incompatible routes reject unconverted delegation.
         optimize-multi-agent-v2: false
+        # 额外识别为 Codex 客户端的 User-Agent 产品前缀，忽略大小写，保留内置列表。
+        # extra-user-agents:
+        #   - "orca_desktop"
     claude:
         # Show public Codex commentary as visible Claude text, retaining phase markers
         # for replay. Genuine reasoning summaries remain thinking blocks.

@@ -750,7 +750,7 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 		}
 		var translated sdktranslator.RequestEnvelope
 		if translators := executorTranslationRegistry(opts, inputRequested, inputFormat); translators != sdktranslator.Default() {
-			translated = helps.TranslateCopilotResponsesEnvelope(ctx, translators, opts.Headers, inputRequested, envelope)
+			translated = helps.TranslateCopilotResponsesEnvelope(ctx, translators, opts.Headers, runtimeCfg, inputRequested, envelope)
 		} else {
 			translated = helps.TranslateRequestEnvelopeWithCodexMultiAgentV2(ctx, opts.Headers, runtimeCfg, inputRequested, inputFormat, envelope)
 		}
