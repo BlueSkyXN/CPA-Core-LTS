@@ -48,7 +48,7 @@ Panel 的“开始／停止实时”只控制当前页面。关闭页面、关�
 - 已保存／请求应用的配置：管理端读取到的文件或配置快照。
 - 已成功应用的策略：Engine 正在执行的限制，是实际放行的依据。
 
-通过现有 `PUT /v0/management/config.yaml` 保存时，先作格式与 Flow 运行条件检查；明显无法应用的变更返回409，不写文件。检查和 watcher 的实际提交之间仍可能有并发变化，Engine 在提交时会再次判断。
+Panel 先通过 `GET /v8/management/config.yaml` 读取配置及 ETag，保存时将同一版本作为 `If-Match` 提交到 `PUT /v8/management/config.yaml`。缺失版本返回 428，版本冲突返回 412。此时保留草稿，重新读取并审阅差异后再保存。Core 会先检查格式与 Flow 运行条件，无法应用的 Flow 变更返回 409，不写文件。检查和 watcher 提交之间仍可能有并发变化，Engine 在提交时会再次判断。
 
 当外部文件修改或提交间竞争导致新策略不能应用时，保留上一份有效 Flow 策略及相应 Manager 运行字段。管理状态返回 `configuration-error` 和 `configuration-failure`。新调用继续按旧策略执行，不因配置错误被全局拒绝，也不是绕开限流。其他独立合法设置仍可按原配置流程应用。
 
