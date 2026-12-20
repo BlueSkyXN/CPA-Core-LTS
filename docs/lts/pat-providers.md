@@ -1,6 +1,6 @@
 # Qoder / CodeBuddy / Copilot / Ollama Cloud / Coding Plan 原生插件
 
-三家保持原有 Provider 身份 `qoder`、`codebuddy`、`copilot`，通过 CPA 的账号选择、模型注册、协议转换和 usage 链路执行。CodeBuddy（`0.2.4`）已经是原生 Go HTTP Provider；Qoder（`0.3.3`）从插件 0.3.0 起只支持 PAT 认证和原生 Go HTTP，不再包含 runner、Node、Qoder CLI/SDK 或 `sdk_cli` 兼容路径。中国区默认使用 COSY 签名推理；显式配置的 OpenAI 兼容 `direct_endpoint` 保留原有 Bearer 请求格式。Copilot（`0.3.4`）支持 GitHub OAuth device 登录与自备 `github_token` 两种认证，同为纯 Go 原生动态库。
+三家保持原有 Provider 身份 `qoder`、`codebuddy`、`copilot`，通过 CPA 的账号选择、模型注册、协议转换和 usage 链路执行。CodeBuddy（`0.2.5`）已经是原生 Go HTTP Provider；Qoder（`0.3.4`）从插件 0.3.0 起只支持 PAT 认证和原生 Go HTTP，不再包含 runner、Node、Qoder CLI/SDK 或 `sdk_cli` 兼容路径。中国区默认使用 COSY 签名推理；显式配置的 OpenAI 兼容 `direct_endpoint` 保留原有 Bearer 请求格式。Copilot（`0.3.5`）支持 GitHub OAuth device 登录与自备 `github_token` 两种认证，同为纯 Go 原生动态库。
 
 [Ollama Cloud](../../examples/plugin/ollama-cloud/README.md) 使用独立账号凭据和 Core 的 OpenAI 兼容执行器。
 
@@ -63,28 +63,31 @@ Codex Remote Compaction V2 支持非流式和 SSE 的 `compaction_trigger`，以
 
 ### 插件版本、Schema 与升级/回滚兼容边界
 
-以下是 Core `v1-lts-0.2.16` 源码对应的插件组合，适用于支持动态库的构建。按 Core 注释标签的 `Companion-Panel` 字段选择面板，不能按两个仓库的同号版本或各自的 Latest 猜测：
+以下是 Core `v1-lts-0.2.17` 源码对应的插件组合，适用于支持动态库的构建。按 Core 注释标签的 `Companion-Panel` 字段选择面板，不能按两个仓库的同号版本或各自的 Latest 猜测：
 
 | Core | 配套 Panel | 宿主最高 RPC Schema | Copilot |
 | --- | --- | ---: | --- |
 | `v1-lts-0.2.15` | [v1-lts-0.2.13](https://github.com/BlueSkyXN/CPA-Panel-LTS/releases/tag/v1-lts-0.2.13) | 13 | `0.3.3`，有上文所述正式库名问题 |
 | `v1-lts-0.2.16` | [v1-lts-0.2.14](https://github.com/BlueSkyXN/CPA-Panel-LTS/releases/tag/v1-lts-0.2.14) | 14 | `0.3.4`，宿主已修复正式库名识别 |
+| `v1-lts-0.2.17` | [v1-lts-0.2.15](https://github.com/BlueSkyXN/CPA-Panel-LTS/releases/tag/v1-lts-0.2.15) | 16 | `0.3.5`，支持按插件实例读取登录信息 |
 
 这是版本对应关系，不是发布或安装回执。先按[独立产物与发布边界](../../examples/plugin/PAT_DOCKER.md#独立产物与发布边界)核对所需文件和镜像；启用自动更新的实例还要核对实际加载的面板。
 
 | 插件 | 当前版本 | 注册 Schema | 最低 Core 宿主要求 |
 | --- | --- | ---: | --- |
-| `cpa-provider-copilot` | `0.3.4` | 14 | 支持 Schema 14 的 Core |
-| `cpa-provider-qoder` | `0.3.3` | 14 | 支持 Schema 14 的 Core |
-| `cpa-provider-codebuddy` | `0.2.4` | 14 | 支持 Schema 14 的 Core |
-| `cpa-provider-ollama-cloud` | `0.1.1` | 14 | 支持 Schema 14 的 Core |
+| `cpa-provider-copilot` | `0.3.5` | 16 | 支持 Schema 16 的 Core |
+| `cpa-provider-qoder` | `0.3.4` | 16 | 支持 Schema 16 的 Core |
+| `cpa-provider-codebuddy` | `0.2.5` | 16 | 支持 Schema 16 的 Core |
+| `cpa-provider-ollama-cloud` | `0.1.2` | 16 | 支持 Schema 16 的 Core |
 | `zcode-coding-plan` | `0.6.4` | 6 | 支持 Schema 6 和该插件所需宿主能力的 Core |
 
-原生库 ABI 维持 1。四个随 SDK 构建的插件注册时声明 RPC Schema 14，因而分别更新补丁版本。ZCode 独立声明 Schema 6，沿用原版本。Schema 14 新增可选的 `session_binding_advisor`。仅在创建或更换原生会话绑定时咨询已声明此能力的插件，完整调度器优先。候选信息限于账号 ID、Provider 和优先级。计数、固定账号和已命中绑定跳过建议，建议不可用时仍按内置策略选取。
+支持动态库的 64 位宿主可加载 ABI 1 与 ABI 2，双入口插件优先使用 ABI 2。仅在入口不存在时选择 ABI 1。上述五个发行插件仍使用 ABI 1。四个随 SDK 构建的插件注册时声明 RPC Schema 16，分别更新补丁版本。ZCode 独立声明 Schema 6，沿用原版本。
+
+Schema 14 支持会话绑定建议，Schema 15 和 16 分别加入建议结果观察与绑定恢复。仅在创建或更换原生会话绑定时咨询已声明此能力的插件，完整调度器优先。候选信息限于账号 ID、Provider 和优先级。计数、固定账号和已命中绑定跳过建议，建议不可用时仍按内置策略选取。
 
 - 正常升级时保留原配置、账号文件及整套旧动态库，先切换宿主，再安装同一 Release 的完整插件包，也可整套切换。重启前请按 [Usage 备份与恢复核验](usage-query-v1.md#备份与恢复核验)保存原档、做恢复预演，重启后导入并对账。
-- 从 `v1-lts-0.2.15` 带来的 Copilot `0.3.3`、Qoder `0.3.2`、CodeBuddy `0.2.3`、Ollama Cloud `0.1.0` 使用 Schema 13，可在新宿主过渡使用。CI 用该版本的 Copilot 源码重新构建库，验证旧账号、登录、目录、工具续接和用量归属；这不替代用上一版发行 ZIP 中的原名库验证实际升级路径。Copilot `0.3.4` 还会核对合并媒体标签与原始调用、图片的对应关系。
-- Schema 13 宿主拒绝 Schema 14 插件。回滚时同时恢复原宿主与该版本配套插件。更早的插件仍按协商能力加载，这里的过渡兼容范围限于上述两个版本。启动后用 [GET `/v8/management/plugins`](../management-api-v8.md) 核对宿主的 `plugin_schema_version` 和各插件的 `schema_version`，再验证实际路由；v0 列表不提供这两个字段。
+- 上一版 `v1-lts-0.2.16` 的 Copilot `0.3.4`、Qoder `0.3.3`、CodeBuddy `0.2.4`、Ollama Cloud `0.1.1` 使用 Schema 14。CI 从上一版源码重建 Copilot 动态库，覆盖旧账号、登录、目录、工具续接和用量归属。验证范围不含上一版发行 ZIP 内的二进制文件。
+- Schema 14 宿主无法加载 Schema 16 插件。先升级宿主，回滚时同时恢复原宿主与配套插件。混合版本集群应在所有加载节点支持 ABI 2 后再启用纯 ABI 2 工件。启动后用 [GET `/v8/management/plugins`](../management-api-v8.md) 核对宿主的 `plugin_schema_version` 和各插件的 `schema_version`，再验证实际路由；v0 列表不提供这两个字段。
 
 Chat 路径上，上游结束或读尽但没有正文、推理或工具片段时，插件在同一账号内补试一次，两次尝试的 usage 合并到该请求。已有输出的截断流直接报错；`length` 和 `content_filter` 保留原终结语义。客户端的 `reasoning_effort` 与 `tool_choice` 沿用 Core 转换和配置规则。
 

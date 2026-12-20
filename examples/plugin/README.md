@@ -6,6 +6,8 @@ This directory contains standard dynamic library plugin examples for the CLIProx
 
 All 22 families (52 implementations) build with both entry points by default. The host selects `cliproxy_plugin_init_v2` when present, and never retries a failed call through v1. Use dual artifacts during rolling CLIProxyAPI and CLIProxyAPIHome upgrades. Publish v2-only artifacts only after every loading host has been upgraded. Artifact versions and the plugin distribution protocol do not select an ABI.
 
+The LTS `GROUP=all MODE=dual` target also builds the Go implementations of CodeBuddy, Qoder and ZCode Coding Plan. These three ABI 1 plugins are separate from the dual-entry examples above and are excluded from `MODE=v2`.
+
 V2 uses [Protobuf metadata](../../sdk/pluginabi/v2/contract.proto) and separate raw segments in both directions. Body bytes are not encoded in a JSON envelope. Inputs are immutable and expire at native return. Go handlers may borrow synchronously or decode owned data before starting a worker. Keep only the scoped host client, stream and callback IDs, and owned data. Reply once before returning; an async stream must explicitly select ASYNC and its independent producer can request activation on its first emit or close. Never wait on the initiating stack. Send structured failures with status, scope and retry information; the JSON envelope examples below apply only to ABI 1.
 
 Build with Go 1.26.10+, CGO, a C compiler, CMake, Rust/Cargo and a static protobuf-c 1.5.2 installation (set `CMAKE_PREFIX_PATH` for a private prefix). Generation also needs Python 3 and protoc. From the repository root:

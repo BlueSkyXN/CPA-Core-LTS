@@ -1,8 +1,8 @@
 name: copilot-plugin-compat
 
 # 已发布插件兼容检查：用候选 head 构建宿主，加载从已发布树
-# （8da1237ffd568dafe84ed87c440f19d492a2633d / v1-lts-0.2.15）源码构建的
-# cpa-provider-copilot 0.3.3 动态库，验证插件 ABI 未被宿主演进破坏。
+# （772781070f212213ed115fa842eb2981bd2aff8e / v1-lts-0.2.16）源码构建的
+# cpa-provider-copilot 0.3.4 动态库，验证插件 ABI 未被宿主演进破坏。
 # 只读 job：不发布任何制品。动态加载仅在 Linux/CGO、非 race 模式执行。
 on:
   pull_request:
@@ -45,10 +45,10 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: BlueSkyXN/CPA-Core-LTS
-          ref: 8da1237ffd568dafe84ed87c440f19d492a2633d
+          ref: 772781070f212213ed115fa842eb2981bd2aff8e
           path: compat-source
           persist-credentials: false
-      - name: Build Copilot 0.3.3 dynamic library from released source
+      - name: Build Copilot 0.3.4 dynamic library from released source
         # 插件是嵌套 Go module（go.mod 的 replace 指向旧树自身），必须在模块目录内构建。
         working-directory: compat-source/examples/plugin/copilot/go
         env:
@@ -57,12 +57,12 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/copilot-compat"
           go build -buildmode=c-shared \
-            -o "$RUNNER_TEMP/copilot-compat/copilot-v0.3.3.so" .
-          test -s "$RUNNER_TEMP/copilot-compat/copilot-v0.3.3.so"
+            -o "$RUNNER_TEMP/copilot-compat/copilot-v0.3.4.so" .
+          test -s "$RUNNER_TEMP/copilot-compat/copilot-v0.3.4.so"
       - name: Run released-plugin compatibility test
         env:
           CGO_ENABLED: '1'
-          CPA_COPILOT_COMPAT_LIBRARY: ${{ runner.temp }}/copilot-compat/copilot-v0.3.3.so
+          CPA_COPILOT_COMPAT_LIBRARY: ${{ runner.temp }}/copilot-compat/copilot-v0.3.4.so
         run: |
           set -euo pipefail
           test -s "$CPA_COPILOT_COMPAT_LIBRARY"

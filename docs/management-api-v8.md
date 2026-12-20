@@ -228,12 +228,21 @@ retain the corresponding business operation's fields.
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
 
-`GET /v8/management/plugins` includes the host's `plugin_abi_version` (native
-library ABI) and `plugin_schema_version` (maximum RPC schema). Registered
-entries include their negotiated `schema_version` and the boolean
-`supports_session_binding_advisor`. This describes a declared capability.
-Full schedulers take precedence over advisory selection. The deprecated v0
-route omits these fields.
+The v8 plugin list retains `plugin_abi_version` (1) for existing clients. On
+builds with dynamic plugin support, `plugin_abi_versions` lists the supported
+native entry points. `plugin_schema_version` is the host's maximum RPC schema.
+Registered entries report `schema_version`, `supports_session_binding_advisor`,
+`supports_session_binding_outcome_observer` and `supports_session_binding_restorer`.
+These flags describe declared capabilities. Full schedulers take precedence
+over advisory selection.
+
+For plugin-owned routes, select a registered, effective, non-fused entry whose
+`management_routes` includes the intended method and exact legacy path. Use its
+`id` in the dedicated prefix and strip only `/v0/management/` from the route.
+For example, a library named `cpa-provider-copilot` can own
+`/plugins/copilot/login-info`. Use the same entry's `runtime_generation` and
+`artifact_sha256` (when present). Refresh discovery on an instance mismatch.
+The deprecated v0 list omits these capability and instance fields.
 
 ## Credential model aliases
 

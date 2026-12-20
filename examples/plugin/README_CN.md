@@ -6,6 +6,8 @@
 
 22 组、52 个实现默认同时导出新旧入口。宿主优先使用 `cliproxy_plugin_init_v2`，只有该符号不存在时才选择旧入口，失败不会通过旧入口重放。CLIProxyAPI 和 CLIProxyAPIHome 混合升级时发布双入口工件，全部加载节点升级后再使用纯新版；分发协议和工件版本不负责选择 ABI。
 
+LTS 在 `GROUP=all MODE=dual` 下还构建 CodeBuddy、Qoder 和 ZCode Coding Plan 的 Go 实现。这三项沿用 ABI 1，不计入上面的双入口示例，也不参与 `MODE=v2` 构建。
+
 新版的请求、结果、错误和宿主回调均使用 [Protobuf 元数据](../../sdk/pluginabi/v2/contract.proto) 和独立原始段，不把正文写入 JSON 信封。同步只读借用在原生调用返回时失效。异步任务应事先复制所需数据，只保留实例客户端、流与回调标识及自有数据。返回前同步答复一次。异步流必须显式选择 ASYNC，仅独立生产者可以在第一次发送或关闭时等待激活，发起调用的同步栈不得等待。错误通过结构化字段传递状态、作用域及重试信息，后文的 JSON 信封仅适用于 ABI 1。
 
 构建需要 Go 1.26.10+、CGO、C 编译器、CMake、Rust/Cargo 和静态 protobuf-c 1.5.2，非标准安装路径可设置 `CMAKE_PREFIX_PATH`。生成还需 Python 3 与 protoc。在仓库根目录执行：

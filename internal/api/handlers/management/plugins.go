@@ -22,6 +22,7 @@ import (
 )
 
 type pluginListResponse struct {
+	PluginABIVersions   []uint32          `json:"plugin_abi_versions,omitempty"`
 	PluginABIVersion    uint32            `json:"plugin_abi_version,omitempty"`
 	PluginSchemaVersion uint32            `json:"plugin_schema_version,omitempty"`
 	PluginsEnabled      bool              `json:"plugins_enabled"`
@@ -30,33 +31,35 @@ type pluginListResponse struct {
 }
 
 type pluginListEntry struct {
-	SchemaVersion                 uint32                         `json:"schema_version,omitempty"`
-	SupportsSessionBindingAdvisor *bool                          `json:"supports_session_binding_advisor,omitempty"`
-	ID                            string                         `json:"id"`
-	Path                          string                         `json:"path"`
-	Configured                    bool                           `json:"configured"`
-	Registered                    bool                           `json:"registered"`
-	Priority                      *int                           `json:"priority,omitempty"`
-	Enabled                       bool                           `json:"enabled"`
-	EffectiveEnabled              bool                           `json:"effective_enabled"`
-	SupportsOAuth                 bool                           `json:"supports_oauth"`
-	SupportsAuth                  bool                           `json:"supports_auth"`
-	AuthProvider                  string                         `json:"auth_provider,omitempty"`
-	SupportsReadiness             bool                           `json:"supports_readiness"`
-	ExecutorProvider              string                         `json:"executor_provider,omitempty"`
-	OAuthProvider                 string                         `json:"oauth_provider"`
-	OAuthProviders                []string                       `json:"oauth_providers,omitempty"`
-	OAuthProviderEntries          []pluginOAuthProviderEntryInfo `json:"oauth_provider_entries,omitempty"`
-	SupportsQuota                 bool                           `json:"supports_quota"`
-	QuotaProvider                 string                         `json:"quota_provider,omitempty"`
-	Logo                          string                         `json:"logo"`
-	ConfigFields                  []pluginConfigFieldInfo        `json:"config_fields"`
-	Menus                         []pluginMenuInfo               `json:"menus"`
-	Metadata                      *pluginMetadataInfo            `json:"metadata"`
-	Fused                         *bool                          `json:"fused,omitempty"`
-	ArtifactSHA256                string                         `json:"artifact_sha256,omitempty"`
-	RuntimeGeneration             *uint64                        `json:"runtime_generation,omitempty"`
-	ManagementRoutes              *[]pluginManagementRouteInfo   `json:"management_routes,omitempty"`
+	SupportsSessionBindingOutcomeObserver *bool                          `json:"supports_session_binding_outcome_observer,omitempty"`
+	SupportsSessionBindingRestorer        *bool                          `json:"supports_session_binding_restorer,omitempty"`
+	SchemaVersion                         uint32                         `json:"schema_version,omitempty"`
+	SupportsSessionBindingAdvisor         *bool                          `json:"supports_session_binding_advisor,omitempty"`
+	ID                                    string                         `json:"id"`
+	Path                                  string                         `json:"path"`
+	Configured                            bool                           `json:"configured"`
+	Registered                            bool                           `json:"registered"`
+	Priority                              *int                           `json:"priority,omitempty"`
+	Enabled                               bool                           `json:"enabled"`
+	EffectiveEnabled                      bool                           `json:"effective_enabled"`
+	SupportsOAuth                         bool                           `json:"supports_oauth"`
+	SupportsAuth                          bool                           `json:"supports_auth"`
+	AuthProvider                          string                         `json:"auth_provider,omitempty"`
+	SupportsReadiness                     bool                           `json:"supports_readiness"`
+	ExecutorProvider                      string                         `json:"executor_provider,omitempty"`
+	OAuthProvider                         string                         `json:"oauth_provider"`
+	OAuthProviders                        []string                       `json:"oauth_providers,omitempty"`
+	OAuthProviderEntries                  []pluginOAuthProviderEntryInfo `json:"oauth_provider_entries,omitempty"`
+	SupportsQuota                         bool                           `json:"supports_quota"`
+	QuotaProvider                         string                         `json:"quota_provider,omitempty"`
+	Logo                                  string                         `json:"logo"`
+	ConfigFields                          []pluginConfigFieldInfo        `json:"config_fields"`
+	Menus                                 []pluginMenuInfo               `json:"menus"`
+	Metadata                              *pluginMetadataInfo            `json:"metadata"`
+	Fused                                 *bool                          `json:"fused,omitempty"`
+	ArtifactSHA256                        string                         `json:"artifact_sha256,omitempty"`
+	RuntimeGeneration                     *uint64                        `json:"runtime_generation,omitempty"`
+	ManagementRoutes                      *[]pluginManagementRouteInfo   `json:"management_routes,omitempty"`
 }
 
 type pluginMetadataInfo struct {
@@ -106,6 +109,13 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 	response := pluginListResponse{PluginsDir: "plugins", Plugins: []pluginListEntry{}}
 	if v8Request {
 		response.PluginABIVersion = pluginabi.ABIVersion
+		// 保留旧客户端读取的 ABI 1 标识，另列当前构建能加载的原生入口。
+		if pluginhost.SupportPluginHeaderValue() == "1" {
+			response.PluginABIVersions = []uint32{pluginabi.ABIVersion}
+			if strconv.IntSize == 64 {
+				response.PluginABIVersions = append(response.PluginABIVersions, 2)
+			}
+		}
 		response.PluginSchemaVersion = pluginabi.SchemaVersion
 	}
 	if cfg == nil {
@@ -163,6 +173,9 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 				entry.SchemaVersion = info.SchemaVersion
 				advisor := info.SupportsSessionBindingAdvisor
 				entry.SupportsSessionBindingAdvisor = &advisor
+				observer, restorer := info.SupportsSessionBindingOutcomeObserver, info.SupportsSessionBindingRestorer
+				entry.SupportsSessionBindingOutcomeObserver = &observer
+				entry.SupportsSessionBindingRestorer = &restorer
 				fused := info.Fused
 				entry.Fused = &fused
 				entry.ArtifactSHA256 = info.ArtifactSHA256

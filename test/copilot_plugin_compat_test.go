@@ -35,9 +35,9 @@ import (
 // 已发布 Copilot 插件兼容检查的固定坐标：动态库必须从该历史树构建，
 // 版本号由插件自身在注册时上报，不得随宿主演进而改变。
 const (
-	copilotCompatReleasedCommit = "8da1237ffd568dafe84ed87c440f19d492a2633d"
-	copilotCompatReleasedTag    = "v1-lts-0.2.15"
-	copilotCompatLibraryVersion = "0.3.3"
+	copilotCompatReleasedCommit = "772781070f212213ed115fa842eb2981bd2aff8e"
+	copilotCompatReleasedTag    = "v1-lts-0.2.16"
+	copilotCompatLibraryVersion = "0.3.4"
 )
 
 const (
@@ -60,7 +60,7 @@ var copilotCompatCheckpoints = []string{
 	"invalid-library-rejected",
 }
 
-// TestCopilotPluginCompat 加载已发布树（v1-lts-0.2.15）构建的 Copilot 0.3.3 动态库，
+// TestCopilotPluginCompat 加载已发布树（v1-lts-0.2.16）构建的 Copilot 0.3.4 动态库，
 // 用候选宿主验证插件 ABI 兼容：登录、旧账号文件读取、宿主重启后列模型、
 // Chat 工具续接和 usage 的模型、auth_index、成败与次数，并附无效库对照。
 // 日常根目录测试在未设置 CPA_COPILOT_COMPAT_LIBRARY 时直接跳过，无需取历史源码；
@@ -198,7 +198,7 @@ func TestCopilotPluginCompatHelper(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	// 阶段 A：候选宿主加载旧库，插件自报版本必须仍是已发布的 0.3.3。
+	// 阶段 A：候选宿主加载旧库，插件自报版本必须仍是已发布的 0.3.4。
 	pluginDir := filepath.Dir(library)
 	authDir := t.TempDir()
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
@@ -209,7 +209,7 @@ func TestCopilotPluginCompatHelper(t *testing.T) {
 		t.Fatalf("released copilot library did not register; loaded=%v", host.PluginLoaded("copilot"))
 	}
 	plugins := host.RegisteredPlugins()
-	if len(plugins) != 1 || plugins[0].SchemaVersion != 13 || plugins[0].Metadata.Version != copilotCompatLibraryVersion || plugins[0].Metadata.Name != "cpa-provider-copilot" {
+	if len(plugins) != 1 || plugins[0].SchemaVersion != 14 || plugins[0].Metadata.Version != copilotCompatLibraryVersion || plugins[0].Metadata.Name != "cpa-provider-copilot" {
 		t.Fatalf("released plugin metadata = %#v", plugins)
 	}
 	report("old-library-registered-" + copilotCompatLibraryVersion)

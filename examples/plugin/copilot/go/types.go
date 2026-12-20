@@ -11,7 +11,7 @@ import (
 const (
 	pluginIdentifier     = "copilot"
 	pluginName           = "cpa-provider-copilot"
-	pluginVersion        = "0.3.4"
+	pluginVersion        = "0.3.5"
 	maxSSEFrameBytes     = 1024 * 1024
 	maxExecutorBodyBytes = 4 * 1024 * 1024
 )

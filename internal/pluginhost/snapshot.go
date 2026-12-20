@@ -31,26 +31,28 @@ type Snapshot struct {
 
 // RegisteredPluginInfo describes a plugin that is active in the current runtime snapshot.
 type RegisteredPluginInfo struct {
-	SchemaVersion                 uint32
-	SupportsSessionBindingAdvisor bool
-	ID                            string
-	Priority                      int
-	Metadata                      pluginapi.Metadata
-	SupportsOAuth                 bool
-	SupportsAuth                  bool
-	AuthProvider                  string
-	SupportsReadiness             bool
-	ExecutorProvider              string
-	OAuthProvider                 string
-	OAuthProviders                []string
-	OAuthProviderEntries          []pluginapi.AuthProviderEntry
-	SupportsQuota                 bool
-	QuotaProvider                 string
-	Menus                         []RegisteredPluginMenu
-	Fused                         bool
-	ArtifactSHA256                string
-	RuntimeGeneration             uint64
-	ManagementRoutes              []RegisteredPluginManagementRoute
+	SchemaVersion                         uint32
+	SupportsSessionBindingAdvisor         bool
+	SupportsSessionBindingOutcomeObserver bool
+	SupportsSessionBindingRestorer        bool
+	ID                                    string
+	Priority                              int
+	Metadata                              pluginapi.Metadata
+	SupportsOAuth                         bool
+	SupportsAuth                          bool
+	AuthProvider                          string
+	SupportsReadiness                     bool
+	ExecutorProvider                      string
+	OAuthProvider                         string
+	OAuthProviders                        []string
+	OAuthProviderEntries                  []pluginapi.AuthProviderEntry
+	SupportsQuota                         bool
+	QuotaProvider                         string
+	Menus                                 []RegisteredPluginMenu
+	Fused                                 bool
+	ArtifactSHA256                        string
+	RuntimeGeneration                     uint64
+	ManagementRoutes                      []RegisteredPluginManagementRoute
 }
 
 // RegisteredPluginMenu describes a plugin-owned resource menu entry.
@@ -210,26 +212,28 @@ func (h *Host) RegisteredPlugins() []RegisteredPluginInfo {
 			managementRoutes = nil
 		}
 		out = append(out, RegisteredPluginInfo{
-			SchemaVersion:                 record.plugin.SchemaVersion,
-			SupportsSessionBindingAdvisor: record.plugin.Capabilities.SessionBindingAdvisor != nil,
-			SupportsAuth:                  hasOAuth,
-			AuthProvider:                  oauthProvider,
-			SupportsReadiness:             record.plugin.Capabilities.ProviderReadiness != nil && executorProvider != "",
-			ExecutorProvider:              executorProvider,
-			ID:                            record.id,
-			Priority:                      record.priority,
-			Metadata:                      clonePluginMetadata(record.meta),
-			SupportsOAuth:                 hasOAuth && !record.plugin.Capabilities.AuthImportOnly,
-			OAuthProvider:                 oauthProvider,
-			OAuthProviders:                oauthProviders,
-			OAuthProviderEntries:          oauthProviderEntries,
-			SupportsQuota:                 quotaProvider != nil,
-			QuotaProvider:                 quotaIdentifier,
-			Menus:                         menusByPlugin[record.id],
-			Fused:                         fused,
-			ArtifactSHA256:                runtimeMeta.artifactSHA256,
-			RuntimeGeneration:             runtimeMeta.runtimeGeneration,
-			ManagementRoutes:              managementRoutes,
+			SchemaVersion:                         record.plugin.SchemaVersion,
+			SupportsSessionBindingAdvisor:         record.plugin.Capabilities.SessionBindingAdvisor != nil,
+			SupportsSessionBindingOutcomeObserver: record.plugin.Capabilities.SessionBindingOutcomeObserver != nil,
+			SupportsSessionBindingRestorer:        record.plugin.Capabilities.SessionBindingRestorer != nil,
+			SupportsAuth:                          hasOAuth,
+			AuthProvider:                          oauthProvider,
+			SupportsReadiness:                     record.plugin.Capabilities.ProviderReadiness != nil && executorProvider != "",
+			ExecutorProvider:                      executorProvider,
+			ID:                                    record.id,
+			Priority:                              record.priority,
+			Metadata:                              clonePluginMetadata(record.meta),
+			SupportsOAuth:                         hasOAuth && !record.plugin.Capabilities.AuthImportOnly,
+			OAuthProvider:                         oauthProvider,
+			OAuthProviders:                        oauthProviders,
+			OAuthProviderEntries:                  oauthProviderEntries,
+			SupportsQuota:                         quotaProvider != nil,
+			QuotaProvider:                         quotaIdentifier,
+			Menus:                                 menusByPlugin[record.id],
+			Fused:                                 fused,
+			ArtifactSHA256:                        runtimeMeta.artifactSHA256,
+			RuntimeGeneration:                     runtimeMeta.runtimeGeneration,
+			ManagementRoutes:                      managementRoutes,
 		})
 	}
 	return out
