@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -479,7 +480,7 @@ var (
 		"response_service_tier", "effective_service_tier", "response_cyber_program",
 		"tokens", "failed", "generate", "failure_reason", "failure_status",
 		"timing_version", "ttft_ms", "ttfa_ms", "trace_id", "size_version",
-		"execution", "client_request_bytes", "client_request_encoding", "upstream_transport",
+		"cache_observation", "execution", "client_request_bytes", "client_request_encoding", "upstream_transport",
 		"upstream_request_bytes", "upstream_request_wire_bytes",
 		"upstream_request_encoding", "upstream_response_bytes",
 	}
@@ -1115,7 +1116,7 @@ func (s *usageImportScratch) decodeSingleModel(dec *json.Decoder, version int) (
 				}
 				continue
 			}
-			details, errDetails := s.decodeDetailsArray(dec, version, int(modelSnap.TotalRequests))
+			details, errDetails := s.decodeDetailsArray(dec, version)
 			if errDetails != nil {
 				var se *usageImportStreamError
 				if errors.As(errDetails, &se) {
@@ -1165,7 +1166,7 @@ func (s *usageImportScratch) decodeSingleModel(dec *json.Decoder, version int) (
 	return modelSnap, nil
 }
 
-func (s *usageImportScratch) decodeDetailsArray(dec *json.Decoder, version int, capacityHint int) ([]usage.RequestDetail, error) {
+func (s *usageImportScratch) decodeDetailsArray(dec *json.Decoder, version int) ([]usage.RequestDetail, error) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
@@ -1177,10 +1178,11 @@ func (s *usageImportScratch) decodeDetailsArray(dec *json.Decoder, version int, 
 		return nil, &usageImportStreamError{code: usageCodeShapeInvalid, message: "invalid usage shape"}
 	}
 
-	if capacityHint < 0 || capacityHint > 250000 {
-		capacityHint = 0
-	}
-	details := make([]usage.RequestDetail, 0, capacityHint)
+	// 汇总可能含已淘汰的历史记录。小数组自然增长，达到分块大小后只为实际
+	// 到达的下一条记录开新块，避免重复复制整个模型的明细。
+	const detailBlockSize = 256
+	var blocks [][]usage.RequestDetail
+	details := make([]usage.RequestDetail, 0)
 	var rawDetail json.RawMessage
 	var firstSemErr *usageImportStreamError
 	recordSem := func(err error) {
@@ -1218,6 +1220,15 @@ func (s *usageImportScratch) decodeDetailsArray(dec *json.Decoder, version int, 
 			recordSem(&usageImportStreamError{code: usageCodeShapeInvalid, message: "invalid json"})
 			continue
 		}
+		// 旧版归档也可能携带扩展观测。仅合并能按 v3 再次恢复的记录。
+		if !detail.CacheObservation.Valid() {
+			recordSem(usage.ErrInvalidCanonicalTokenStats)
+			continue
+		}
+		if len(details) == detailBlockSize {
+			blocks = append(blocks, details)
+			details = make([]usage.RequestDetail, 0, detailBlockSize)
+		}
 		details = append(details, detail)
 	}
 	closing, errClose := dec.Token()
@@ -1229,6 +1240,9 @@ func (s *usageImportScratch) decodeDetailsArray(dec *json.Decoder, version int, 
 	}
 	if firstSemErr != nil {
 		return nil, firstSemErr
+	}
+	if len(blocks) > 0 {
+		return slices.Concat(append(blocks, details)...), nil
 	}
 	return details, nil
 }
@@ -1245,6 +1259,9 @@ func (s *usageImportScratch) validateDetailRawShape(rawDetail []byte, version in
 		return errors.New("usage value must be an object")
 	}
 	if err := rejectUsageFieldAliases(s.detailObj, usageDetailFields...); err != nil {
+		return err
+	}
+	if err := rejectUsageCacheObservationAliases(s.detailObj["cache_observation"]); err != nil {
 		return err
 	}
 	if err := s.validateTokenBreakdownRawShape(s.detailObj, version); err != nil {

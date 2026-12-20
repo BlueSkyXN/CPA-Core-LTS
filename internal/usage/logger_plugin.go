@@ -948,7 +948,7 @@ func (s *RequestStatistics) MergeSnapshot(snapshot StatisticsSnapshot) (MergeRes
 				if !validCanonicalTimingDetail(detail) {
 					return MergeResult{}, ErrInvalidCanonicalTimingStats
 				}
-				if !validTokenBreakdownDetail(detail) {
+				if !validTokenBreakdownDetail(detail) || !detail.CacheObservation.Valid() {
 					return MergeResult{}, ErrInvalidCanonicalTokenStats
 				}
 				key := makeUsageDedupKey(apiName, modelName, detail)
