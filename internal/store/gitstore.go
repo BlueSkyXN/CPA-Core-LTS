@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -200,17 +201,28 @@ func (s *GitTokenStore) syncRepositoryLocked(ctx context.Context, seed *runtimec
 	}
 	// Select the branch and pin its advertised OID together. An independent
 	// fetch can change tracking refs without changing this synchronization base.
-	selected, errSelect := s.selectGitRemoteBranch(ctx, repo, current, authMethod)
-	if errSelect != nil {
-		if s.branch == "" && !localOID.IsZero() && errors.Is(errSelect, transport.ErrAuthenticationRequired) {
+	var selected resolvedRemoteBranch
+	errSync := s.withGitRemoteRead(func() error {
+		branch, errSelect := s.selectGitRemoteBranch(ctx, repo, current, authMethod)
+		if errSelect != nil {
+			return errSelect
+		}
+		if errValidate := branch.name.Validate(); errValidate != nil {
+			return errValidate
+		}
+		selected = branch
+		if branch.hash.IsZero() {
 			return nil
 		}
-		return errSelect
+		return syncRemoteReferences(ctx, repo, authMethod)
+	})
+	if errSync != nil {
+		if selected.name == "" && s.branch == "" && !localOID.IsZero() && errors.Is(errSync, transport.ErrAuthenticationRequired) {
+			return nil
+		}
+		return errSync
 	}
 	target, remoteOID := selected.name, selected.hash
-	if errValidate := target.Validate(); errValidate != nil {
-		return errValidate
-	}
 	if remoteOID.IsZero() {
 		if !localOID.IsZero() {
 			return fmt.Errorf("git token store: remote branch %s not found", target)
@@ -230,9 +242,6 @@ func (s *GitTokenStore) syncRepositoryLocked(ctx context.Context, seed *runtimec
 		}
 		s.syncBase = resolvedRemoteBranch{name: target}
 		return s.commitAndPushWithOptionsLocked(ctx, "Initialize git token store", true, "auths/.gitkeep", "config/.gitkeep")
-	}
-	if errFetch := syncRemoteReferences(ctx, repo, authMethod); errFetch != nil {
-		return errFetch
 	}
 	targetOID, errTarget := gitRefHash(repo, target)
 	if errTarget != nil {
@@ -801,6 +810,32 @@ func (s *GitTokenStore) relativeToRepo(path string) (string, error) {
 	return rel, nil
 }
 
+// The file transport can advertise a loose ref while a journal or branch
+// writer is still filling it in. Only hold the remote lock during Git I/O:
+// taking a credential lock or pushing while holding it can deadlock refresh.
+func (s *GitTokenStore) withGitRemoteRead(read func() error) error {
+	started := false
+	err := s.withGitRemoteFileLock(func() error {
+		started = true
+		return read()
+	})
+	// A read-only local remote may not allow opening the shared lockfile for
+	// writing. Preserve read access without retrying a failed Git operation.
+	if !started && (errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS)) {
+		return read()
+	}
+	return err
+}
+
+func (s *GitTokenStore) readRemoteBranchHash(ctx context.Context, repo *git.Repository, branch plumbing.ReferenceName) (hash plumbing.Hash, errResult error) {
+	errResult = s.withGitRemoteRead(func() error {
+		var err error
+		hash, err = s.refreshRemoteRef(ctx, repo, branch)
+		return err
+	})
+	return hash, errResult
+}
+
 func syncRemoteReferences(ctx context.Context, repo *git.Repository, authMethod []client.Option) error {
 	if err := repo.FetchContext(ctx, &git.FetchOptions{ClientOptions: authMethod, RemoteName: "origin"}); err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
 		return err
@@ -997,8 +1032,16 @@ func (s *GitTokenStore) recoverRepositoryContextLocked(ctx context.Context, repo
 	if s.branch != "" {
 		cloneOpts.ReferenceName = plumbing.NewBranchReferenceName(s.branch)
 	}
-	clonedRepo, errClone := git.PlainCloneContext(ctx, cloneDir, cloneOpts)
+	var clonedRepo *git.Repository
+	errClone := s.withGitRemoteRead(func() error {
+		var err error
+		clonedRepo, err = git.PlainCloneContext(ctx, cloneDir, cloneOpts)
+		return err
+	})
 	if errClone != nil {
+		if clonedRepo != nil {
+			errClone = errors.Join(errClone, clonedRepo.Close())
+		}
 		if baselineRepo != nil {
 			if errClose := closeRepository(baselineRepo); errClose != nil {
 				return errors.Join(
@@ -1506,7 +1549,7 @@ func (s *GitTokenStore) commitAndPushSnapshotLocked(ctx context.Context, message
 		if upload == nil {
 			return nil
 		}
-		actual, errRemote := s.refreshRemoteRef(ctx, repo, branch)
+		actual, errRemote := s.readRemoteBranchHash(ctx, repo, branch)
 		if errRemote != nil {
 			return errRemote
 		}
@@ -1648,7 +1691,7 @@ func (s *GitTokenStore) pushRepositoryLocked(ctx context.Context, repo *git.Repo
 	}
 	if errPush != nil {
 		if !errors.Is(errPush, git.NoErrAlreadyUpToDate) {
-			if actual, errList := s.refreshRemoteRef(ctx, repo, branchName); errList == nil && actual != expected {
+			if actual, errList := s.readRemoteBranchHash(ctx, repo, branchName); errList == nil && actual != expected {
 				return "", errors.Join(errGitRemoteAdvanced, fmt.Errorf("git token store: push: %w", errPush))
 			}
 			return "", fmt.Errorf("git token store: push: %w", errPush)
