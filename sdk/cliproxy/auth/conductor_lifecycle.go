@@ -1340,6 +1340,7 @@ func (m *Manager) invalidateSessionAffinity(authID string) {
 	m.mu.Unlock()
 	if invalidator, ok := selector.(interface{ InvalidateAuth(string) }); ok && invalidator != nil {
 		invalidator.InvalidateAuth(authID)
+		m.releasePluginSessionBindingsForAuth(authID)
 	}
 }
 

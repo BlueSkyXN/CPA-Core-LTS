@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"bytes"
 	"context"
+
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -1008,7 +1009,7 @@ func executorNativeStreamResponseTranslatorExists(from, to sdktranslator.Format)
 
 func (a *executorAdapter) translateExecutorResponse(ctx context.Context, prepared preparedExecutorCall, payload []byte, stream bool, param *any) []byte {
 	if prepared.requestedFormat == "" || prepared.outputFormat == prepared.requestedFormat {
-		out := bytes.Clone(payload)
+		out := adapterBody(payload, a.executor)
 		if prepared.requestedFormat == sdktranslator.FormatOpenAIResponse {
 			out = helps.EnsureResponsesUsageDetails(out)
 		}
@@ -1178,7 +1179,7 @@ func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, au
 	if errPrepare != nil {
 		return coreexecutor.Response{}, nil, errPrepare
 	}
-	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	pluginReq := buildExecutorRequestForCall(a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
 	ctx = a.bindCopilotExecution(ctx, auth, prepared, &pluginReq)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
@@ -1313,7 +1314,7 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 	if errPrepare != nil {
 		return nil, nil, errPrepare
 	}
-	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	pluginReq := buildExecutorRequestForCall(a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
 	ctx = a.bindCopilotExecution(ctx, auth, prepared, &pluginReq)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
@@ -1518,7 +1519,7 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 	if errPrepare != nil {
 		return coreexecutor.Response{}, errPrepare
 	}
-	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	pluginReq := buildExecutorRequestForCall(a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
 	ctx = a.bindCopilotExecution(ctx, auth, prepared, &pluginReq)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
@@ -1627,7 +1628,7 @@ func (a *executorAdapter) HttpRequest(ctx context.Context, auth *coreauth.Auth, 
 		Method:       req.Method,
 		URL:          req.URL.String(),
 		Headers:      cloneHeader(req.Header),
-		Body:         bytes.Clone(body),
+		Body:         adapterBody(body, a.executor),
 		StorageJSON:  storageJSONFromAuth(auth),
 		Metadata:     cloneAnyMap(authMetadata(auth)),
 		Attributes:   authAttributes(auth),
@@ -1644,13 +1645,16 @@ func (a *executorAdapter) HttpRequest(ctx context.Context, auth *coreauth.Auth, 
 		StatusCode: status,
 		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
 		Header:     cloneHeader(pluginResp.Headers),
-		Body:       io.NopCloser(bytes.NewReader(bytes.Clone(pluginResp.Body))),
+		Body:       io.NopCloser(bytes.NewReader(adapterBody(pluginResp.Body, a.executor))),
 		Request:    req,
 	}
 	return resp, nil
 }
 
 func buildExecutorRequest(host *Host, provider string, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) pluginapi.ExecutorRequest {
+	return buildExecutorRequestForCall(host, provider, auth, req, opts, false)
+}
+func buildExecutorRequestForCall(host *Host, provider string, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options, binary bool) pluginapi.ExecutorRequest {
 	metadata := copilotPluginRouteMetadata(mergeExecutorMetadata(req.Metadata, opts.Metadata))
 	return pluginapi.ExecutorRequest{
 		RequestID:          executorMetadataID(metadata, coreexecutor.RequestIDMetadataKey),
@@ -1666,9 +1670,9 @@ func buildExecutorRequest(host *Host, provider string, auth *coreauth.Auth, req 
 		Alt:                opts.Alt,
 		Headers:            cloneHeader(opts.Headers),
 		Query:              cloneValues(opts.Query),
-		OriginalRequest:    bytes.Clone(opts.OriginalRequest),
+		OriginalRequest:    bodyForCall(opts.OriginalRequest, binary, true),
 		SourceFormat:       opts.SourceFormat.String(),
-		Payload:            bytes.Clone(req.Payload),
+		Payload:            bodyForCall(req.Payload, binary, true),
 		Metadata:           metadata,
 		StorageJSON:        storageJSONFromAuth(auth),
 		AuthMetadata:       cloneAnyMap(authMetadata(auth)),
@@ -1793,7 +1797,7 @@ func (a *executorAdapter) mapExecutorStreamChunks(ctx context.Context, in <-chan
 					return
 				}
 				mapped = coreexecutor.StreamChunk{
-					Payload: bytes.Clone(chunk.Payload),
+					Payload: adapterBody(chunk.Payload, a.executor),
 					Err:     a.homeLocalExecutorError(ctx, chunk.Err),
 				}
 			}
