@@ -28,8 +28,8 @@ const (
 )
 
 type browserCompletionCase struct {
-	name, input, ua, content, finish, reasoning, wantPhase, wantStatus string
-	stream, noDone, midFail                                            bool
+	name, input, ua, content, wantText, finish, reasoning, wantPhase, wantStatus string
+	stream, noDone, midFail, singleChunk                                         bool
 }
 
 type browserCompletionRun struct {
@@ -37,6 +37,9 @@ type browserCompletionRun struct {
 	terminal ojson.Result
 	status   string
 	text     string
+	textDone *string
+	partDone *string
+	itemDone *string
 	err      error
 }
 
@@ -46,6 +49,15 @@ func TestResponsesControlBrowserCompletion(t *testing.T) {
 	unmatched := browserCompletionInput(bcUser, bcCUA, `{"type":"function_call_output","call_id":"other","output":"ok"}`, bcExec, bcExecOut)
 	existing := browserCompletionInput(bcUser, bcCUA, bcCUAOut, fmt.Sprintf(
 		`{"type":"message","role":"assistant","phase":"commentary","status":"completed","content":[{"type":"output_text","text":%q}]}`, bcMarker))
+	leading := bcMarker + "\nFound the problem and fixed it.\n\nThe request is now recorded."
+	middle := "Checked the request.\n" + bcMarker + "\nThe request is now recorded."
+	trailing := "Checked the request and updated the records.\n" + bcMarker
+	longBody := "Checked the request.\n\n" + strings.Repeat("Detailed verification result. ", 40)
+	long := bcMarker + "\n" + longBody
+	fenced := "Example:\n```text\n" + bcMarker + "\n```\nDone."
+	tildeFenced := "Example:\n~~~~\n" + bcMarker + "\n~~~~\nDone."
+	blockquote := "> " + bcMarker + "\nDone."
+	backticked := "`" + bcMarker + "` is an example.\nDone."
 
 	for _, tc := range []browserCompletionCase{
 		{name: "execute", wantPhase: "commentary"},
@@ -58,6 +70,26 @@ func TestResponsesControlBrowserCompletion(t *testing.T) {
 		{name: "existing-browser-complete", stream: true, input: existing},
 		{name: "quoted-example", stream: true, content: "Use `::browser-complete{title=\"Checked example page\"}` when done."},
 		{name: "stream-suffix", stream: true, content: bcMarker + " followed by text"},
+		{name: "exclusive-marker-newline", stream: true, content: bcMarker + "\n", wantPhase: "commentary"},
+		{name: "mixed-leading-lf", stream: true, content: leading, wantText: strings.TrimPrefix(leading, bcMarker+"\n")},
+		{name: "mixed-leading-crlf", stream: true, content: strings.ReplaceAll(leading, "\n", "\r\n"), wantText: strings.ReplaceAll(strings.TrimPrefix(leading, bcMarker+"\n"), "\n", "\r\n")},
+		{name: "mixed-leading-nonstream", content: leading, wantText: strings.TrimPrefix(leading, bcMarker+"\n")},
+		{name: "mixed-middle", stream: true, content: middle, wantText: strings.Replace(middle, bcMarker+"\n", "", 1)},
+		{name: "mixed-trailing", stream: true, content: trailing, wantText: strings.TrimSuffix(trailing, bcMarker)},
+		{name: "mixed-long-body", stream: true, content: long, wantText: longBody},
+		{name: "mixed-single-chunk", stream: true, singleChunk: true, content: longBody + "\n::browser-complete{title=\"修复同步并核实入库\"}\n已修复。", wantText: longBody + "\n已修复。", reasoning: "Checked sync."},
+		{name: "mixed-late-split", stream: true, content: longBody + "\n" + bcMarker + "\nDone.", wantText: longBody + "\nDone."},
+		{name: "mixed-interrupted-candidate", stream: true, content: trailing, midFail: true},
+		{name: "oversized-whitespace", stream: true, content: bcMarker + "\n" + strings.Repeat(" ", 515)},
+		{name: "mixed-plain-client", stream: true, content: middle, ua: "other-client/1"},
+		{name: "mixed-indented-code", stream: true, content: "Example:\n\n    " + bcMarker + "\nDone."},
+		{name: "mixed-fenced-then-real", stream: true, content: fenced + "\n" + bcMarker + "\nOK.", wantText: fenced + "\nOK."},
+		{name: "mixed-no-current-turn-cua", stream: true, input: previous, content: leading},
+		{name: "mixed-unmatched-cua", stream: true, input: unmatched, content: leading},
+		{name: "fenced-code", stream: true, content: fenced},
+		{name: "tilde-fenced-code", stream: true, content: tildeFenced},
+		{name: "blockquote", stream: true, content: blockquote},
+		{name: "inline-code", stream: true, content: backticked},
 		{name: "over-limit", stream: true, content: `::browser-complete{title="` + strings.Repeat("a", 513) + `"}`},
 		{name: "empty-title", stream: true, content: `::browser-complete{title=" "}`},
 		{name: "escaped-title", stream: true, content: `::browser-complete{title="Checked \"example\" page"}`, wantPhase: "commentary"},
@@ -79,6 +111,10 @@ func TestResponsesControlBrowserCompletion(t *testing.T) {
 
 func assertBrowserCompletionResult(t *testing.T, tc browserCompletionCase, run browserCompletionRun) {
 	t.Helper()
+	wantText := tc.wantText
+	if wantText == "" {
+		wantText = tc.content
+	}
 	if tc.midFail {
 		if run.err == nil || run.text != tc.content {
 			t.Fatalf("terminal error=%v, text=%q; want error with %q", run.err, run.text, tc.content)
@@ -98,8 +134,8 @@ func assertBrowserCompletionResult(t *testing.T, tc browserCompletionCase, run b
 	if got := run.terminal.Get("output.#.type").String(); got != wantTypes {
 		t.Errorf("output order types = %s, want %s", got, wantTypes)
 	}
-	if got := run.terminal.Get(msgPath + ".content.0.text").String(); got != tc.content {
-		t.Errorf("terminal text = %q, want %q", got, tc.content)
+	if got := run.terminal.Get(msgPath + ".content.0.text").String(); got != wantText {
+		t.Errorf("terminal text = %q, want %q", got, wantText)
 	}
 	phases := []string{run.terminal.Get(msgPath + ".phase").String()}
 	if tc.stream {
@@ -119,8 +155,19 @@ func assertBrowserCompletionResult(t *testing.T, tc browserCompletionCase, run b
 		if !slices.Equal(lifecycle, []string{"response.output_item.added", "response.output_item.done"}) {
 			t.Errorf("message events: %v", lifecycle)
 		}
-		if run.text != tc.content {
-			t.Errorf("stream text = %q, want %q", run.text, tc.content)
+		if run.text != wantText {
+			t.Errorf("stream text = %q, want %q", run.text, wantText)
+		}
+		for name, done := range map[string]*string{
+			"output_text.done":  run.textDone,
+			"content_part.done": run.partDone,
+			"output_item.done":  run.itemDone,
+		} {
+			if done == nil {
+				t.Errorf("missing %s message", name)
+			} else if *done != wantText {
+				t.Errorf("%s text = %q, want %q", name, *done, wantText)
+			}
 		}
 	}
 	wantPhases := 1
@@ -172,8 +219,22 @@ func runBrowserCompletion(t *testing.T, baseURL string, tc browserCompletionCase
 		}
 		event := ojson.Parse(raw)
 		run.events = append(run.events, event)
-		if event.Get("type").String() == "response.output_text.delta" {
+		switch event.Get("type").String() {
+		case "response.output_text.delta":
 			run.text += event.Get("delta").String()
+		case "response.output_text.done":
+			text := event.Get("text").String()
+			run.textDone = &text
+		case "response.content_part.done":
+			if event.Get("part.type").String() == "output_text" {
+				text := event.Get("part.text").String()
+				run.partDone = &text
+			}
+		case "response.output_item.done":
+			if event.Get("item.type").String() == "message" {
+				text := event.Get("item.content.0.text").String()
+				run.itemDone = &text
+			}
 		}
 		if slices.Contains([]string{"response.completed", "response.incomplete", "response.failed"}, event.Get("type").String()) {
 			run.terminal = event.Get("response")
@@ -196,8 +257,12 @@ func newBrowserCompletionServer(t *testing.T, tc browserCompletionCase) *httptes
 			w.(http.Flusher).Flush()
 		}
 		for _, delta := range []struct{ field, text string }{{"reasoning_content", tc.reasoning}, {"content", tc.content}} {
-			for _, r := range delta.text {
-				send(`data: {"id":"chatcmpl-test","object":"chat.completion.chunk","model":"test-model","choices":[{"index":0,"delta":{%q:%q},"finish_reason":null}]}`, delta.field, string(r))
+			chunks := []string{delta.text}
+			if !tc.singleChunk {
+				chunks = strings.Split(delta.text, "")
+			}
+			for _, chunk := range chunks {
+				send(`data: {"id":"chatcmpl-test","object":"chat.completion.chunk","model":"test-model","choices":[{"index":0,"delta":{%q:%q},"finish_reason":null}]}`, delta.field, chunk)
 			}
 		}
 		if tc.midFail {
