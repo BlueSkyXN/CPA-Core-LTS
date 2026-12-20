@@ -14,17 +14,28 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	auth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/diagnostics"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	translator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func TestCodexDuplexLaterCredentialFailure(t *testing.T) {
 	for _, kind := range []string{"error", "response.failed"} {
 		for _, status := range []int{401, 403, 429} {
-			for _, queued := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/%d/queued=%t", kind, status, queued), func(t *testing.T) {
+			for _, scenario := range []string{"idle", "queued", "multiple", "inference", "compaction"} {
+				t.Run(fmt.Sprintf("%s/%d/%s", kind, status, scenario), func(t *testing.T) {
+					queued := scenario == "queued"
+					followup := scenario == "inference" || scenario == "compaction"
+					pendingCount := 1
+					switch scenario {
+					case "idle":
+						pendingCount = 0
+					case "multiple":
+						pendingCount = 2
+					}
 					var attempts atomic.Int32
 					done := make(chan struct{})
 					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -47,13 +58,14 @@ func TestCodexDuplexLaterCredentialFailure(t *testing.T) {
 							}
 						}
 						write(`{"type":"response.created","response":{"id":"started","output":[]}}`)
-						if queued {
+						if !queued {
+							write(`{"type":"response.completed","response":{"id":"started","output":[]}}`)
+						}
+						for range pendingCount {
 							if _, _, err = c.ReadMessage(); err != nil {
 								t.Error(err)
 								return
 							}
-						} else {
-							write(`{"type":"response.completed","response":{"id":"started","output":[]}}`)
 						}
 						errorType := "authentication_error"
 						if status == 403 {
@@ -65,6 +77,8 @@ func TestCodexDuplexLaterCredentialFailure(t *testing.T) {
 						errorBody := fmt.Sprintf(`{"type":%q,"status":%d,"message":"credential rejected","resets_in_seconds":3600}`, errorType, status)
 						if kind == "error" {
 							write(fmt.Sprintf(`{"type":"error","status":%d,"headers":{"X-Request-Id":"later-rejection"},"error":%s}`, status, errorBody))
+						} else if followup {
+							write(fmt.Sprintf(`{"type":"response.failed","response":{"id":"rejected","error":%s,"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}`, errorBody))
 						} else {
 							write(fmt.Sprintf(`{"type":"response.failed","response":{"id":"started","error":%s}}`, errorBody))
 						}
@@ -74,8 +88,11 @@ func TestCodexDuplexLaterCredentialFailure(t *testing.T) {
 					defer upstream.Close()
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
-					input := make(chan core.WebsocketInput, 1)
+					input := make(chan core.WebsocketInput, 2)
 					ctx = core.WithWebsocketInput(core.WithDownstreamWebsocket(ctx), input)
+					ctx = helps.WithInboundExecution(ctx, true, true, "", nil, nil)
+					records := make(chan usage.Record, 8)
+					ctx = helps.WithExecutionUsageSink(ctx, func(record usage.Record) { records <- record })
 					diagnosticStore := diagnostics.NewStore()
 					ctx = diagnosticStore.Begin(ctx, "request", "caller", "session", "later-credential-model", "codex", []byte(`{}`))
 					cfg := &config.Config{}
@@ -122,8 +139,14 @@ func TestCodexDuplexLaterCredentialFailure(t *testing.T) {
 							continue
 						}
 						event := ojson.GetBytes(chunk.Payload, "type").String()
-						if event == "response.created" && queued {
-							input <- core.WebsocketInput{Payload: []byte(`{"type":"response.create","input":[]}`)}
+						if (queued && event == "response.created") || (!queued && event == "response.completed") {
+							next := `{"type":"response.create","input":[]}`
+							if scenario == "compaction" {
+								next = `{"type":"response.create","input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}]}`
+							}
+							for range pendingCount {
+								input <- core.WebsocketInput{Payload: []byte(next)}
+							}
 						}
 						if event == kind {
 							payloadSeen = true
@@ -133,22 +156,52 @@ func TestCodexDuplexLaterCredentialFailure(t *testing.T) {
 						t.Errorf("failure payload=%t terminal=%t", payloadSeen, terminalSeen)
 					}
 					trace, _ := diagnosticStore.Get(diagnostics.FromContext(ctx).ID())
-					wantAttempts := 1
+					wantAttempts := 1 + pendingCount
 					wantOutcome := "completed"
 					if queued {
-						wantAttempts = 2
 						wantOutcome = "started"
 						if kind == "response.failed" {
 							wantOutcome = "upstream_error"
 						}
 					}
+					if followup {
+						if len(records) != 2 {
+							t.Fatalf("published %d usage records for two dispatched requests", len(records))
+						}
+						first, rejected := <-records, <-records
+						if first.Failed || first.RequestID == rejected.RequestID || !rejected.Failed ||
+							rejected.Fail.StatusCode != status || rejected.AuthID != bad.ID || rejected.Size.UpstreamResponseBytes == 0 {
+							t.Errorf("incorrect follow-up attribution: first failed=%t, rejection failed=%t status=%d bytes=%d", first.Failed, rejected.Failed, rejected.Fail.StatusCode, rejected.Size.UpstreamResponseBytes)
+						}
+						execution := rejected.Execution
+						if execution == nil || execution.RequestKind != scenario || execution.InferenceRequests == nil ||
+							*execution.InferenceRequests != 1 || (scenario == "compaction" && execution.CompactionMode != "native") {
+							t.Error("missing or incorrect follow-up execution")
+						}
+						wantTokens := int64(0)
+						if kind == "response.failed" {
+							wantTokens = 4
+						}
+						if rejected.Detail.TotalTokens != wantTokens {
+							t.Errorf("rejected request reported %d tokens, want %d", rejected.Detail.TotalTokens, wantTokens)
+						}
+					} else if len(records) != 1 {
+						t.Errorf("unexpected usage count for %s: %d", scenario, len(records))
+					}
 					if len(trace.Attempts) != wantAttempts || trace.Attempts[0].Outcome != wantOutcome || trace.Attempts[0].ResponseID != "started" {
 						t.Fatalf("credential failure changed the wrong attempt: %+v", trace.Attempts)
 					}
-					if queued && trace.Attempts[1].Outcome != "started" {
-						t.Error("credential failure was assigned to the queued create without evidence")
+					if queued || scenario == "multiple" {
+						for _, attempt := range trace.Attempts[1:] {
+							if attempt.Outcome != "started" {
+								t.Error("credential failure was assigned to a queued create without evidence")
+							}
+						}
 					}
-					if wantOutcome != "upstream_error" {
+					if followup && trace.Attempts[1].Outcome != "upstream_error" {
+						t.Error("follow-up diagnostic did not receive rejection")
+					}
+					if !followup && wantOutcome != "upstream_error" {
 						connectionError := false
 						for _, event := range trace.Events {
 							if event.Method == "websocket_connection" && event.Reason == "credential_rejected" && event.ExecutionID == "" {
