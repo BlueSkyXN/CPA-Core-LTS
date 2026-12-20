@@ -142,6 +142,8 @@ routing:
         # Cooldown duration in seconds for transient upstream errors (408/500/502/503/504/520-526).
         # Default is 30 to align with max-retry-interval; set to 0 for the legacy 60-second cooldown; set to -1 to disable.
         transient-error-cooldown-seconds: 30
+        # 全部可用凭据都在冷却时返回的 HTTP 状态码。0 沿用 429，可设置为 400 到 599。
+        status-code: 0
     retry:
         # Number of times to retry a request. Retries will occur if the HTTP response code is 403, 408, 500, 502, 503, or 504.
         # Individual API-key entries can override this via request-retry. OAuth/token JSON files can override via request_retry.
@@ -175,6 +177,9 @@ client:
         # and converts only fully plaintext agent_message input. Native Codex preserves
         # encrypted/mixed history; incompatible routes reject unconverted delegation.
         optimize-multi-agent-v2: false
+        # 额外识别为 Codex 客户端的 User-Agent 产品前缀，忽略大小写，保留内置列表。
+        # extra-user-agents:
+        #   - "orca_desktop"
     claude:
         # Show public Codex commentary as visible Claude text, retaining phase markers
         # for replay. Genuine reasoning summaries remain thinking blocks.
@@ -229,9 +234,9 @@ upstream:
         # header-defaults 共享 Claude CLI 指纹基线与操作员覆盖。未测量的客户端版本使用该基线；
         # 验证过的原生 Claude Code 请求仅在版本线匹配时保留其实测 entrypoint。
         # header-defaults:
-        #     user-agent: "claude-cli/2.1.280 (external, cli)"
-        #     package-version: "0.112.1"
-        #     runtime-version: "v26.3.0"
+        #     user-agent: "claude-cli/2.1.351 (external, cli)"
+        #     package-version: "0.128.0"
+        #     runtime-version: "v26.12.1"
         #     os: "MacOS"
         #     arch: "arm64"
         #     timeout: "600"
@@ -752,6 +757,10 @@ oauth:
         codex:
             # SIWC OAuth 和 API 请求使用的客户端标识。
             signin-with-chatgpt-identifier: "CLIProxyAPI"
+            # 仅用于 Codex OAuth。HTTP/SSE 与 WebSocket 优先使用配置的 User-Agent，
+            # 即使启用 cloaking 也会覆盖内置值，其他请求头仍按原策略处理。
+            # header-defaults:
+            #     user-agent: "codex_cli_rs/0.114.0"
             live-media-relay:
                 enabled: false
                 # Maximum concurrent media sessions. Zero uses the default of 32.

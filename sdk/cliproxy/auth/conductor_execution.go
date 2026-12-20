@@ -505,6 +505,28 @@ func isOpenAIImageExecutionOptions(opts cliproxyexecutor.Options) bool {
 	return strings.EqualFold(strings.TrimSpace(opts.SourceFormat.String()), "openai-image")
 }
 
+func (m *Manager) withCodexClientRequest(ctx context.Context, isImage bool, checkGinOnAttach bool, clientHeaders ...http.Header) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	extra, hasExtraSnapshot := codexExtraUserAgentsSnapshotFromContext(ctx)
+	attachedFromManager := false
+	if !hasExtraSnapshot {
+		if m != nil {
+			if cfg := m.runtimeConfigSnapshot(); cfg != nil {
+				extra = cfg.Client.Codex.ExtraUserAgents
+			}
+		}
+		ctx = WithCodexExtraUserAgents(ctx, extra)
+		extra, _ = codexExtraUserAgentsSnapshotFromContext(ctx)
+		attachedFromManager = true
+	}
+	if isImage {
+		return WithCodexClientRequest(ctx, true)
+	}
+	return WithCodexClientRequest(ctx, isCodexClientRequestWithExtra(ctx, extra, attachedFromManager && checkGinOnAttach, clientHeaders...))
+}
+
 // executeRequestUncontrolled is the LTS execution core driven by the Flow V3
 // Manager.Execute wrapper in flow_control.go; upstream's plain Execute entry
 // is replaced by that flow-aware wrapper.
@@ -521,7 +543,7 @@ func (m *Manager) executeRequestUncontrolled(ctx context.Context, providers []st
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
 	req, opts = cliproxysession.Enrich(req, opts)
 	ctx = m.withCacheDiagnostics(ctx, req, opts)
-	ctx = WithCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts) || IsCodexClientRequest(ctx, opts.Headers))
+	ctx = m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers)
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = withPreDispatchSelection(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
@@ -563,7 +585,7 @@ func (m *Manager) executeCountRequestUncontrolled(ctx context.Context, providers
 	ctx = context.WithValue(ctx, countRequestContextKey{}, true)
 	req, opts = cliproxysession.Enrich(req, opts)
 	ctx = m.withCacheDiagnostics(ctx, req, opts)
-	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
+	ctx = m.withCodexClientRequest(ctx, false, true, opts.Headers)
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = withPreDispatchSelection(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
@@ -689,7 +711,7 @@ func (m *Manager) executeStreamRequestUncontrolled(ctx context.Context, provider
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
 	req, opts = cliproxysession.Enrich(req, opts)
 	ctx = m.withCacheDiagnostics(ctx, req, opts)
-	ctx = WithCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts) || IsCodexClientRequest(ctx, opts.Headers))
+	ctx = m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers)
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = withPreDispatchSelection(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
@@ -2636,7 +2658,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				if isCredentialTerminatedError(preferredErr) {
 					return nil, preferredErr
 				}
-				return nil, markHomeRetryRoundExhausted(preferredErr, homeCooldown.RetryAfter(), false)
+				return nil, markHomeRetryRoundExhaustedWithCooldown(preferredErr, homeCooldown.RetryAfter(), false, true)
 			}
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
 				if homeMode {
@@ -4669,6 +4691,7 @@ func (m *Manager) HttpRequest(ctx context.Context, auth *Auth, req *http.Request
 	if ctx == nil {
 		ctx = req.Context()
 	}
+	ctx = m.withCodexClientRequest(ctx, false, true, req.Header)
 	return exec.HttpRequest(m.withExecutionAuthRefresh(ctx, executionAuthRefreshOptions{}), auth, req)
 }
 
@@ -4693,6 +4716,10 @@ func ensureCanonicalSessionMetadata(metadata map[string]any, headers http.Header
 func syncMetadataSessionToContext(ctx context.Context, metadata map[string]any) context.Context {
 	if ctx == nil {
 		return nil
+	}
+	// Flow 准入后才提交会话绑定，插件的 selection_id 可能晚于初次创建执行上下文。
+	if id, ok := metadata[cliproxyexecutor.SelectionIDMetadataKey].(string); ok && id != coreusage.SelectionIDFromContext(ctx) {
+		ctx = coreusage.WithSelectionID(ctx, id)
 	}
 	canonicalID := ""
 	if len(metadata) > 0 {

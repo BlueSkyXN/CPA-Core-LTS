@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
@@ -20,6 +22,7 @@ import (
 )
 
 type pluginListResponse struct {
+	PluginABIVersions   []uint32          `json:"plugin_abi_versions,omitempty"`
 	PluginABIVersion    uint32            `json:"plugin_abi_version,omitempty"`
 	PluginSchemaVersion uint32            `json:"plugin_schema_version,omitempty"`
 	PluginsEnabled      bool              `json:"plugins_enabled"`
@@ -28,29 +31,35 @@ type pluginListResponse struct {
 }
 
 type pluginListEntry struct {
-	SchemaVersion                 uint32                         `json:"schema_version,omitempty"`
-	SupportsSessionBindingAdvisor *bool                          `json:"supports_session_binding_advisor,omitempty"`
-	ID                            string                         `json:"id"`
-	Path                          string                         `json:"path"`
-	Configured                    bool                           `json:"configured"`
-	Registered                    bool                           `json:"registered"`
-	Priority                      *int                           `json:"priority,omitempty"`
-	Enabled                       bool                           `json:"enabled"`
-	EffectiveEnabled              bool                           `json:"effective_enabled"`
-	SupportsOAuth                 bool                           `json:"supports_oauth"`
-	SupportsAuth                  bool                           `json:"supports_auth"`
-	AuthProvider                  string                         `json:"auth_provider,omitempty"`
-	SupportsReadiness             bool                           `json:"supports_readiness"`
-	ExecutorProvider              string                         `json:"executor_provider,omitempty"`
-	OAuthProvider                 string                         `json:"oauth_provider"`
-	OAuthProviders                []string                       `json:"oauth_providers,omitempty"`
-	OAuthProviderEntries          []pluginOAuthProviderEntryInfo `json:"oauth_provider_entries,omitempty"`
-	SupportsQuota                 bool                           `json:"supports_quota"`
-	QuotaProvider                 string                         `json:"quota_provider,omitempty"`
-	Logo                          string                         `json:"logo"`
-	ConfigFields                  []pluginConfigFieldInfo        `json:"config_fields"`
-	Menus                         []pluginMenuInfo               `json:"menus"`
-	Metadata                      *pluginMetadataInfo            `json:"metadata"`
+	SupportsSessionBindingOutcomeObserver *bool                          `json:"supports_session_binding_outcome_observer,omitempty"`
+	SupportsSessionBindingRestorer        *bool                          `json:"supports_session_binding_restorer,omitempty"`
+	SchemaVersion                         uint32                         `json:"schema_version,omitempty"`
+	SupportsSessionBindingAdvisor         *bool                          `json:"supports_session_binding_advisor,omitempty"`
+	ID                                    string                         `json:"id"`
+	Path                                  string                         `json:"path"`
+	Configured                            bool                           `json:"configured"`
+	Registered                            bool                           `json:"registered"`
+	Priority                              *int                           `json:"priority,omitempty"`
+	Enabled                               bool                           `json:"enabled"`
+	EffectiveEnabled                      bool                           `json:"effective_enabled"`
+	SupportsOAuth                         bool                           `json:"supports_oauth"`
+	SupportsAuth                          bool                           `json:"supports_auth"`
+	AuthProvider                          string                         `json:"auth_provider,omitempty"`
+	SupportsReadiness                     bool                           `json:"supports_readiness"`
+	ExecutorProvider                      string                         `json:"executor_provider,omitempty"`
+	OAuthProvider                         string                         `json:"oauth_provider"`
+	OAuthProviders                        []string                       `json:"oauth_providers,omitempty"`
+	OAuthProviderEntries                  []pluginOAuthProviderEntryInfo `json:"oauth_provider_entries,omitempty"`
+	SupportsQuota                         bool                           `json:"supports_quota"`
+	QuotaProvider                         string                         `json:"quota_provider,omitempty"`
+	Logo                                  string                         `json:"logo"`
+	ConfigFields                          []pluginConfigFieldInfo        `json:"config_fields"`
+	Menus                                 []pluginMenuInfo               `json:"menus"`
+	Metadata                              *pluginMetadataInfo            `json:"metadata"`
+	Fused                                 *bool                          `json:"fused,omitempty"`
+	ArtifactSHA256                        string                         `json:"artifact_sha256,omitempty"`
+	RuntimeGeneration                     *uint64                        `json:"runtime_generation,omitempty"`
+	ManagementRoutes                      *[]pluginManagementRouteInfo   `json:"management_routes,omitempty"`
 }
 
 type pluginMetadataInfo struct {
@@ -82,6 +91,11 @@ type pluginMenuInfo struct {
 	Description string `json:"description"`
 }
 
+type pluginManagementRouteInfo struct {
+	Method string `json:"method"`
+	Path   string `json:"path"`
+}
+
 // ListPlugins returns discovered, configured, and registered plugin entries.
 func (h *Handler) ListPlugins(c *gin.Context) {
 	var cfg *config.Config
@@ -95,6 +109,13 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 	response := pluginListResponse{PluginsDir: "plugins", Plugins: []pluginListEntry{}}
 	if v8Request {
 		response.PluginABIVersion = pluginabi.ABIVersion
+		// 保留旧客户端读取的 ABI 1 标识，另列当前构建能加载的原生入口。
+		if pluginhost.SupportPluginHeaderValue() == "1" {
+			response.PluginABIVersions = []uint32{pluginabi.ABIVersion}
+			if strconv.IntSize == 64 {
+				response.PluginABIVersions = append(response.PluginABIVersions, 2)
+			}
+		}
 		response.PluginSchemaVersion = pluginabi.SchemaVersion
 	}
 	if cfg == nil {
@@ -146,12 +167,24 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 			entry.ID = htmlsanitize.String(info.ID)
 			entry.Registered = true
 			if v8Request {
-				// Expose runtime snapshot priority on v8; the deprecated v0 route keeps its frozen response shape.
+				// Expose runtime snapshot identity and active routes on v8; the deprecated v0 route keeps its frozen response shape.
 				priority := info.Priority
 				entry.Priority = &priority
 				entry.SchemaVersion = info.SchemaVersion
 				advisor := info.SupportsSessionBindingAdvisor
 				entry.SupportsSessionBindingAdvisor = &advisor
+				observer, restorer := info.SupportsSessionBindingOutcomeObserver, info.SupportsSessionBindingRestorer
+				entry.SupportsSessionBindingOutcomeObserver = &observer
+				entry.SupportsSessionBindingRestorer = &restorer
+				fused := info.Fused
+				entry.Fused = &fused
+				entry.ArtifactSHA256 = info.ArtifactSHA256
+				if info.RuntimeGeneration > 0 {
+					generation := info.RuntimeGeneration
+					entry.RuntimeGeneration = &generation
+				}
+				routes := pluginManagementRoutes(info.ManagementRoutes)
+				entry.ManagementRoutes = &routes
 			}
 			entry.SupportsOAuth = info.SupportsOAuth
 			entry.SupportsAuth = info.SupportsAuth
@@ -180,6 +213,10 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 	for _, id := range ids {
 		entry := entries[id]
 		entry.EffectiveEnabled = pluginsEnabled && entry.Enabled && entry.Registered
+		if v8Request && entry.ManagementRoutes != nil && !entry.EffectiveEnabled {
+			emptyRoutes := []pluginManagementRouteInfo{}
+			entry.ManagementRoutes = &emptyRoutes
+		}
 		if entry.ConfigFields == nil {
 			entry.ConfigFields = []pluginConfigFieldInfo{}
 		}
@@ -204,6 +241,120 @@ func isManagementV8PluginsRequest(c *gin.Context) bool {
 	}
 	return c.Request != nil && c.Request.URL != nil &&
 		(c.Request.URL.Path == "/v8/management/plugins" || c.Request.URL.Path == "/v8/management/plugins/")
+}
+
+// InvokePluginManagementRoute atomically dispatches a v8 plugin-scoped management route
+// without falling back to core Management API handlers or plugin OAuth URL dispatch.
+func (h *Handler) InvokePluginManagementRoute(c *gin.Context) {
+	id, okID := pluginIDFromRequest(c)
+	if !okID {
+		return
+	}
+	if h == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": pluginhost.ScopedManagementErrRouteNotFound, "message": "plugin management route not found"})
+		return
+	}
+
+	genValues := c.Request.Header.Values(pluginhost.ScopedManagementHeaderGeneration)
+	if len(genValues) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "missing_plugin_generation", "message": "X-CPA-Plugin-Generation header is required"})
+		return
+	}
+	if len(genValues) > 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": pluginhost.ScopedManagementErrInvalidGeneration, "message": "duplicate X-CPA-Plugin-Generation header"})
+		return
+	}
+	expectedGeneration, errParseGen := strconv.ParseUint(strings.TrimSpace(genValues[0]), 10, 64)
+	if errParseGen != nil || expectedGeneration == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": pluginhost.ScopedManagementErrInvalidGeneration, "message": "invalid X-CPA-Plugin-Generation header"})
+		return
+	}
+
+	var expectedSHA256 string
+	shaValues := c.Request.Header.Values(pluginhost.ScopedManagementHeaderSHA256)
+	if len(shaValues) > 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_plugin_sha256", "message": "duplicate X-CPA-Plugin-SHA256 header"})
+		return
+	}
+	if len(shaValues) == 1 {
+		expectedSHA256 = strings.ToLower(strings.TrimSpace(shaValues[0]))
+		if !isValidSHA256Hex(expectedSHA256) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_plugin_sha256", "message": "X-CPA-Plugin-SHA256 header must be a 64-character hex SHA-256 digest"})
+			return
+		}
+	}
+
+	h.mu.Lock()
+	host := h.pluginHost
+	cfg := h.cfg
+	configEnabled := false
+	if cfg != nil && cfg.Plugins.Enabled {
+		if item, exists := cfg.Plugins.Configs[id]; exists {
+			configEnabled = pluginInstanceEnabled(item)
+		}
+	}
+	h.mu.Unlock()
+	if host == nil || !configEnabled {
+		c.JSON(http.StatusNotFound, gin.H{"error": pluginhost.ScopedManagementErrRouteNotFound, "message": "plugin management route not found"})
+		return
+	}
+
+	rawPath := c.Request.URL.RawPath
+	if rawPath == "" && strings.HasPrefix(c.Request.RequestURI, "/") {
+		rawPath, _, _ = strings.Cut(c.Request.RequestURI, "?")
+	}
+	rawSubpath, okRawSubpath := extractScopedManagementRawSubpath(id, rawPath)
+	if !okRawSubpath {
+		c.JSON(http.StatusBadRequest, gin.H{"error": pluginhost.ScopedManagementErrInvalidPath, "message": "invalid plugin management route path"})
+		return
+	}
+	errScoped := host.ServeScopedManagementHTTP(c.Writer, c.Request, pluginhost.ScopedManagementRequest{
+		PluginID:           id,
+		Subpath:            c.Param("subpath"),
+		RawSubpath:         rawSubpath,
+		ExpectedGeneration: expectedGeneration,
+		ExpectedSHA256:     expectedSHA256,
+	})
+	if errScoped != nil {
+		c.JSON(errScoped.StatusCode, gin.H{"error": errScoped.Code, "message": errScoped.Message})
+	}
+}
+
+func isValidSHA256Hex(digest string) bool {
+	if len(digest) != 64 {
+		return false
+	}
+	for i := 0; i < len(digest); i++ {
+		ch := digest[i]
+		if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func extractScopedManagementRawSubpath(pluginID, rawPath string) (string, bool) {
+	if rawPath == "" {
+		return "", true
+	}
+	if !utf8.ValidString(rawPath) {
+		return "", false
+	}
+	for _, r := range rawPath {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", false
+		}
+		switch r {
+		case '%', '\\', ';', '?', '#':
+			return "", false
+		}
+	}
+	prefix := "/v8/management/plugin-routes/" + pluginID
+	if !strings.HasPrefix(rawPath, prefix+"/") {
+		return "", false
+	}
+	return rawPath[len(prefix):], true
 }
 
 // GetPluginConfig returns the preserved plugins.configs.<id> object as JSON.
@@ -554,6 +705,17 @@ func pluginMenus(menus []pluginhost.RegisteredPluginMenu) []pluginMenuInfo {
 			Path:        htmlsanitize.String(menu.Path),
 			Menu:        htmlsanitize.String(menu.Menu),
 			Description: htmlsanitize.String(menu.Description),
+		})
+	}
+	return out
+}
+
+func pluginManagementRoutes(routes []pluginhost.RegisteredPluginManagementRoute) []pluginManagementRouteInfo {
+	out := make([]pluginManagementRouteInfo, 0, len(routes))
+	for _, route := range routes {
+		out = append(out, pluginManagementRouteInfo{
+			Method: route.Method,
+			Path:   route.Path,
 		})
 	}
 	return out

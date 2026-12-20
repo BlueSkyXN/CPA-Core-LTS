@@ -34,6 +34,8 @@ codex:
 4. 原始 XSID、明确的 session/thread/conversation 字段经过已有 `NormalizeExplicitID` 校验后，可生成确定性 header。输入为版本化命名空间、CallerScope、身份来源类型、规范化身份；不包含账号、模型、时间、正文或 request ID。
 5. request/trace/window、普通 user ID 和任意 `canonical_session_id` 不直接作为会话身份。缺少可靠 CallerScope 不建立共享推断组；无可用身份时，仅冻结本次逻辑请求的临时标识。
 
+OpenAI Chat 和 Claude 转 Codex 时，仍优先采用已有的 Claude Code 缓存身份、显式 pck 与提供方会话身份。在这些身份缺失时，可靠的请求头会话身份可按调用方隔离后只补 `Session-Id`。该路径不向正文写入 pck。OpenAI Chat 缺少可用会话身份时保留原有的 API key 回退。
+
 官方根 fork 的 `pck=P / session-id=P / metadata.session_id=F` 会保留 P/P/F。例外要求原始 pck 和原生 header 明确一致、载体无歧义且 canonical metadata 已通过原有校验。任意不一致 header 仍由 canonical metadata 处理；strict/repair/off 与重复载体检查保持原语义。
 
 Claude Code 协议转换使用的自动 PCK 按 upstream 相同的 UUIDv5 规则，由模型和 session＋agent scope 确定性派生。旧随机映射不再参与派生；升级后这类请求的自动 PCK 会切换一次，可能需要重新建立上游缓存。之后同一身份的 PCK 不随映射过期、进程重启或首次并发变化。已有显式缓存字段继续遵循各入口的既有优先级，模型和 agent 的隔离规则保持不变。

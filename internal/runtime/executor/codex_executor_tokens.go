@@ -16,6 +16,7 @@ import (
 )
 
 func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	ctx = e.withCodexExtraUserAgents(ctx)
 	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	if _, errExpand := e.expandCodexResponsesCompaction(ctx, auth, &req, &opts, baseModel); errExpand != nil {
@@ -29,9 +30,12 @@ func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
-	originalTranslatedForPayload := append([]byte(nil), body...)
-	if len(opts.OriginalRequest) > 0 {
-		originalTranslatedForPayload, _, _ = helps.TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx, opts.Headers, e.cfg, e.Identifier(), from, to, baseModel, opts.OriginalRequest, false, helps.APIKeyModelIsCompat(req))
+	var originalTranslatedForPayload []byte
+	if helps.HasConfiguredPayloadRules(e.cfg) {
+		originalTranslatedForPayload = append([]byte(nil), body...)
+		if len(opts.OriginalRequest) > 0 {
+			originalTranslatedForPayload, _, _ = helps.TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx, opts.Headers, e.cfg, e.Identifier(), from, to, baseModel, opts.OriginalRequest, false, helps.APIKeyModelIsCompat(req))
+		}
 	}
 
 	doc := ojson.NewDoc(body)

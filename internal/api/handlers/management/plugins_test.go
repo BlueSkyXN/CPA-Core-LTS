@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
 )
@@ -1063,8 +1065,26 @@ type managementBindingAdvisor struct{}
 func (managementBindingAdvisor) Pick(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, error) {
 	return pluginapi.SchedulerPickResponse{}, nil
 }
+
+func (managementBindingAdvisor) ObserveSessionBindingOutcome(context.Context, pluginapi.SessionBindingOutcomeEvent) error {
+	return nil
+}
+func (managementBindingAdvisor) LookupSessionBindingRestore(context.Context, pluginapi.SessionBindingRestoreLookupRequest) (pluginapi.SessionBindingRestoreLookupResponse, error) {
+	return pluginapi.SessionBindingRestoreLookupResponse{}, nil
+}
+func (managementBindingAdvisor) ObserveSessionBindingRestore(context.Context, pluginapi.SessionBindingRestoreEvent) error {
+	return nil
+}
+func (managementBindingAdvisor) ReleaseSessionBindingRestore(context.Context, pluginapi.SessionBindingRestoreReleaseEvent) error {
+	return nil
+}
+
 func TestListPluginsV8SchemaAndBindingAdvisor(t *testing.T) {
 	host := pluginhost.New()
+	t.Cleanup(host.ShutdownAll)
+	host.RegisterPluginForTest("restore", pluginapi.Plugin{SchemaVersion: 16, Capabilities: pluginapi.Capabilities{
+		SessionBindingAdvisor: managementBindingAdvisor{}, SessionBindingOutcomeObserver: managementBindingAdvisor{}, SessionBindingRestorer: managementBindingAdvisor{},
+	}})
 	host.RegisterPluginForTest("advisor", pluginapi.Plugin{SchemaVersion: 14, Capabilities: pluginapi.Capabilities{SessionBindingAdvisor: managementBindingAdvisor{}}})
 	host.RegisterPluginForTest("previous", pluginapi.Plugin{SchemaVersion: 13})
 	h := &Handler{cfg: &config.Config{Plugins: config.PluginsConfig{Dir: t.TempDir(), Configs: map[string]config.PluginInstanceConfig{"inactive": {}}}}, pluginHost: host}
@@ -1075,24 +1095,42 @@ func TestListPluginsV8SchemaAndBindingAdvisor(t *testing.T) {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
 		body := ojson.ParseBytes(w.Body.Bytes())
-		if w.Code != 200 || body.Get("plugins.#").Int() != 3 {
+		if w.Code != 200 || body.Get("plugins.#").Int() != 4 {
 			t.Fatalf("unexpected %s plugin list: %d", version, w.Code)
 		}
 		if version == "v8" {
-			if body.Get("plugin_abi_version").Int() != 1 || body.Get("plugin_schema_version").Int() != 14 {
+			if body.Get("plugin_abi_version").Int() != 1 || body.Get("plugin_schema_version").Int() != int64(pluginabi.SchemaVersion) {
 				t.Fatal("missing host contract")
 			}
-		} else if body.Get("plugin_abi_version").Exists() || body.Get("plugin_schema_version").Exists() {
+			versions := body.Get("plugin_abi_versions")
+			if pluginhost.SupportPluginHeaderValue() == "1" {
+				want := "[1]"
+				if strconv.IntSize == 64 {
+					want = "[1,2]"
+				}
+				if versions.Raw != want {
+					t.Fatalf("host ABI list = %q, want %q", versions.Raw, want)
+				}
+			} else if versions.Exists() {
+				t.Fatal("unsupported binary advertised native plugin support")
+			}
+		} else if body.Get("plugin_abi_version").Exists() || body.Get("plugin_schema_version").Exists() || body.Get("plugin_abi_versions").Exists() {
 			t.Fatal("v0 exposed new host fields")
 		}
 		for _, entry := range body.Get("plugins").Array() {
 			id := entry.Get("id").String()
 			schema, advisor := entry.Get("schema_version"), entry.Get("supports_session_binding_advisor")
+			for _, key := range []string{"supports_session_binding_outcome_observer", "supports_session_binding_restorer"} {
+				field := entry.Get(key)
+				if field.Exists() != (version == "v8" && id != "inactive") || field.Bool() != (version == "v8" && id == "restore") {
+					t.Fatalf("unexpected %s %s on %s", version, key, id)
+				}
+			}
 			if version == "v0" || id == "inactive" {
 				if schema.Exists() || advisor.Exists() {
 					t.Fatalf("unexpected %s metadata on %s", version, id)
 				}
-			} else if !advisor.Exists() || advisor.Bool() != (id == "advisor") || schema.Int() != map[string]int64{"advisor": 14, "previous": 13}[id] {
+			} else if !advisor.Exists() || advisor.Bool() != (id == "advisor" || id == "restore") || schema.Int() != map[string]int64{"advisor": 14, "previous": 13, "restore": 16}[id] {
 				t.Fatalf("unexpected metadata for %s", id)
 			}
 		}

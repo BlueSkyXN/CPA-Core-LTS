@@ -221,18 +221,28 @@ retain the corresponding business operation's fields.
 | `/oauth/status?state=<state>` | GET | Get login status. |
 | `/oauth/session?state=<state>` | DELETE | Cancel a login session. |
 | `/oauth/callback` | GET, POST | Submit an OAuth callback. |
-| `/plugins` | GET | List installed plugins. |
+| `/plugins` | GET | List installed plugins (registered entries include runtime `priority`, `fused`, `artifact_sha256`, `runtime_generation`, and active `management_routes`; disabled or fused plugins advertise empty `management_routes`). |
 | `/plugins/<id>` | DELETE | Delete a plugin. |
+| `/plugin-routes/<id>/<subpath>` | GET, POST, PUT, PATCH, DELETE, HEAD | Atomically invoke a plugin-owned management route (`/v0/management/<subpath>`) using a dedicated prefix isolated from core `/v8/management/*`, `/v0/management/*`, and `<provider>-auth-url`; requires `X-CPA-Plugin-Generation` (per-process monotonic positive integer with random startup offset) and accepts optional `X-CPA-Plugin-SHA256` (64-char hex digest, recommended to verify binary identity across restarts). (`OPTIONS` is handled by global CORS preflight.) |
 | `/plugins/store` | GET | List the plugin store (supports optional `?refresh=true` to bypass cached release checks). |
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
 
-`GET /v8/management/plugins` includes the host's `plugin_abi_version` (native
-library ABI) and `plugin_schema_version` (maximum RPC schema). Registered
-entries include their negotiated `schema_version` and the boolean
-`supports_session_binding_advisor`. This describes a declared capability.
-Full schedulers take precedence over advisory selection. The deprecated v0
-route omits these fields.
+The v8 plugin list retains `plugin_abi_version` (1) for existing clients. On
+builds with dynamic plugin support, `plugin_abi_versions` lists the supported
+native entry points. `plugin_schema_version` is the host's maximum RPC schema.
+Registered entries report `schema_version`, `supports_session_binding_advisor`,
+`supports_session_binding_outcome_observer` and `supports_session_binding_restorer`.
+These flags describe declared capabilities. Full schedulers take precedence
+over advisory selection.
+
+For plugin-owned routes, select a registered, effective, non-fused entry whose
+`management_routes` includes the intended method and exact legacy path. Use its
+`id` in the dedicated prefix and strip only `/v0/management/` from the route.
+For example, a library named `cpa-provider-copilot` can own
+`/plugins/copilot/login-info`. Use the same entry's `runtime_generation` and
+`artifact_sha256` (when present). Refresh discovery on an instance mismatch.
+The deprecated v0 list omits these capability and instance fields.
 
 ## Credential model aliases
 
@@ -319,19 +329,24 @@ Content-Type: application/json
 ```
 
 The v8 callback also accepts `state`, `code`, and `client_id` directly as POST JSON
-fields or GET query parameters. SIWC requires the **issued** `client_id` from the
-callback; the authorization URL's `dynamic_agent_client` is not a substitute.
-Error callbacks can supply `error` instead of `code` and `client_id`. Conflicting
-parameters are rejected. The target, PKCE verifier, device ID, and redirect URI
-are retained on the server and cannot be changed by a callback. Callback values
-are handed directly to the SIWC session rather than written to legacy callback
-files. Neither callbacks nor status responses return tokens.
+fields or GET query parameters. Initial SIWC binding requires the **issued**
+`client_id` from the callback; the authorization URL's `dynamic_agent_client` is
+not a substitute. When rebinding a credential that already stores an issued
+`siwc.client_id`, the server reuses that registration on the authorization URL
+(without `agent_name_hint`), accepts callbacks that omit `client_id` or return the
+same `client_id`, and rejects callbacks with a different `client_id` without
+exchanging tokens. Error callbacks can supply `error` instead of `code` and
+`client_id`. Conflicting parameters are rejected. The target, PKCE verifier, device
+ID, saved client ID, and redirect URI are retained on the server and cannot be
+changed by a callback. Callback values are handed directly to the SIWC session
+rather than written to legacy callback files. Neither callbacks nor status responses
+return tokens.
 
 Poll `GET /oauth/status?state=<state>` until `ok` or `error`. `wait` means binding
 has not completed, including while tokens are being exchanged. Success means the
 new `siwc` partition and `use_siwc=true` have been saved and published to the auth
 manager. Other credential fields are retained. Rebinding explicitly replaces the
-SIWC partition and reuses a valid existing device ID.
+SIWC partition while reusing a valid existing device ID and issued client ID.
 
 `DELETE /oauth/session?state=<state>` cancels a pending binding. Cancellation that
 wins the commit gate prevents saving a late token response; cancellation after

@@ -70,13 +70,15 @@ func applyCodexPromptCacheHeadersWithContextDoc(ctx context.Context, from sdktra
 	if len(headerSets) > 0 {
 		requestHeaders = headerSets[0]
 	}
-	cacheID, errCache := codexPromptCacheID(ctx, from, req, doc, requestHeaders)
+	cacheID, headerOnly, errCache := codexPromptCacheID(ctx, from, req, doc, requestHeaders)
 	if errCache != nil {
 		return nil, false, errCache
 	}
 	changed := false
 	if cacheID != "" {
-		changed = helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", cacheID)
+		if !headerOnly {
+			changed = helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", cacheID)
+		}
 		setHeaderCasePreserved(headers, "Session-Id", cacheID)
 		headers.Set("Conversation_id", cacheID)
 	}

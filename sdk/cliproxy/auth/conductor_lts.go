@@ -410,7 +410,7 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 		if isAntigravityCredentialReplayError(errExec) && (lastErr != nil || preferredUpstreamErr != nil) {
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
 		}
-		if isRequestTerminatedError(errExec) || isRequestStopError(errExec) {
+		if isTerminalRequestStopError(errExec) {
 			return cliproxyexecutor.Response{}, errExec
 		}
 		if isCredentialTerminatedError(errExec) {
@@ -445,7 +445,7 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 			terminalRoundRejectedByScheduler = true
 			break
 		}
-		if isRequestTerminatedError(errExec) || isRequestStopError(errExec) {
+		if isTerminalRequestStopError(errExec) {
 			return cliproxyexecutor.Response{}, errExec
 		}
 		if isCredentialTerminatedError(errExec) {
@@ -510,7 +510,7 @@ func (m *Manager) executeWithoutModelFallback(ctx context.Context, providers []s
 				if hasUpstreamExecutionAttempt(outcome.err) {
 					preferredUpstreamErr = outcome.err
 				}
-				if isRequestTerminatedError(outcome.err) || isRequestStopError(outcome.err) {
+				if isTerminalRequestStopError(outcome.err) {
 					return cliproxyexecutor.Response{}, outcome.err
 				}
 				lastErr = outcome.err
@@ -725,7 +725,7 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 			}
 			return nil, preferred
 		}
-		if isRequestTerminatedError(errStream) || isRequestStopError(errStream) {
+		if isTerminalRequestStopError(errStream) {
 			return nil, errStream
 		}
 		if isCredentialTerminatedError(errStream) {
@@ -790,7 +790,7 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 		}
 		retryRoundPending = false
 		retryRoundWaited = false
-		if isRequestTerminatedError(errStream) || isRequestStopError(errStream) {
+		if isTerminalRequestStopError(errStream) {
 			return nil, errStream
 		}
 		if isCredentialTerminatedError(errStream) {
@@ -845,7 +845,7 @@ func (m *Manager) executeStreamWithoutModelFallback(ctx context.Context, provide
 				if hasUpstreamExecutionAttempt(outcome.err) {
 					preferredUpstreamErr = outcome.err
 				}
-				if isRequestTerminatedError(outcome.err) || isRequestStopError(outcome.err) {
+				if isTerminalRequestStopError(outcome.err) {
 					return nil, outcome.err
 				}
 				lastErr = outcome.err

@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -817,8 +818,11 @@ func (a *executorAdapter) translateExecutorStreamChunksWithUsage(ctx context.Con
 	if sameFormat && sdktranslator.HasStreamResponseTransformer(prepared.outputFormat, prepared.requestedFormat) {
 		deframer = &executorSSEDeframer{}
 	}
+	attempt, cancelAttempt := context.WithCancel(ctx)
+	ctx = pluginwire.WithAttempt(attempt)
 	out := make(chan pluginapi.ExecutorStreamChunk)
 	go func() {
+		defer cancelAttempt()
 		defer close(out)
 		var param any
 		usage := formalPluginStreamUsage{reporter: reporter, pluginID: a.pluginID, collector: streamCollector, format: prepared.outputFormat}

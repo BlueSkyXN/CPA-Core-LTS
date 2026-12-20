@@ -18,7 +18,7 @@ type partialUsageContextKey struct{}
 type executorPartialUsage struct {
 	detail   coreusage.Detail
 	observed bool
-	late     <-chan guardedPluginCallResult
+	late     <-chan guardedPluginCallResult[[]byte]
 }
 
 // The stream bridge keeps failure counters off the client-facing payload path.

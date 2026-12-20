@@ -109,12 +109,18 @@ func oauthCacheBase(ctx context.Context, from translator.Format, req execpkg.Req
 			}
 		}
 	}
+	if b.key == "" && (sourceFormatEqual(from, translator.FormatOpenAI) || sourceFormatEqual(from, translator.FormatClaude)) {
+		if key := helps.CodexHeaderSessionUUID(ctx, req.Metadata); key != "" {
+			// 仅用作请求头。已有的会话亲和映射仍然优先，保留跨版本稳定性。
+			b.key, b.source = key, cacheIdentity
+		}
+	}
 	if b.key == "" && sourceFormatEqual(from, translator.FormatOpenAI) {
 		if key := strings.TrimSpace(helps.APIKeyFromContext(ctx)); key != "" {
 			b.key, b.source = uuid.NewSHA1(uuid.NameSpaceOID, []byte("cli-proxy-api:codex:prompt-cache:"+key)).String(), cacheCaller
 		}
 	}
-	if b.key != "" {
+	if b.key != "" && b.source != cacheIdentity {
 		body = helps.SetStringIfDifferent(body, "prompt_cache_key", b.key)
 	}
 	return b, body, nil
@@ -218,8 +224,11 @@ func (e *CodexExecutor) adaptOAuthCache(ctx context.Context, auth *authpkg.Auth,
 	if source == cacheProtocol || source == cacheExecution {
 		identity = affinityDigest(caller, string(source), key)
 	}
-	if key == "" && stable != "" {
+	if (key == "" || source == cacheIdentity) && stable != "" {
 		key, source = stable, cacheIdentity
+	} else if source == cacheIdentity && identity == "" && caller != "" {
+		identity = affinityDigest(caller, string(source), key)
+		reliable = true
 	}
 	// Keep pck for established mappings in stable-id. In client-aware, derived
 	// and caller-wide fallbacks are seeds only, never an explicit cache intent.
