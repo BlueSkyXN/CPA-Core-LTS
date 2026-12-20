@@ -156,6 +156,7 @@ func (m *Manager) BindCodexSIWC(ctx context.Context, id string, expectedEpoch ui
 		}
 		updated.Generation++
 		updated.CredentialVersion = max(current.CredentialVersion, 1) + 1
+		updated.resultVersionFloor = updated.CredentialVersion
 		updated.UpdatedAt = now
 		updated.ClearFileSnapshot()
 		m.auths[id] = updated

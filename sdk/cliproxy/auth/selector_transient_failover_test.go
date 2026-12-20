@@ -328,3 +328,48 @@ func TestSessionAffinityQuotaFailoverStillBlocksSecondAntigravityFailover(t *tes
 		t.Fatalf("second Antigravity failover after genuine quota rebind = (%v, %v), want error refusing failover", picked, errPick)
 	}
 }
+
+func TestSessionAffinityPreDispatchPreservesBoundAliases(t *testing.T) {
+	for _, policy := range []string{SessionAffinityRebindOnQuota, SessionAffinityRebindOnNever} {
+		t.Run(policy, func(t *testing.T) {
+			s := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &FillFirstSelector{}, RebindOn: policy})
+			defer s.Stop()
+			a := &Auth{ID: "a", Provider: "antigravity", Status: StatusActive}
+			b := &Auth{ID: "b", Provider: a.Provider, Status: StatusActive}
+			options := func(bucket string) cliproxyexecutor.Options {
+				return cliproxyexecutor.Options{OriginalRequest: []byte(fmt.Sprintf(`{"conversation":{"id":"conv-1"},"prompt_cache_key":%q}`, bucket)), Metadata: map[string]any{}}
+			}
+			first, err := s.Pick(t.Context(), a.Provider, "model", options("bucket-1"), []*Auth{a, b})
+			if err != nil || first != a {
+				t.Fatalf("initial selection failed: %v", err)
+			}
+			a.Unavailable, a.NextRetryAfter = true, time.Now().Add(time.Hour)
+			opts := options("bucket-2")
+			primary, _ := extractSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+			key := sessionAffinityCacheKey(a.Provider, primary, "model", "")
+			if _, exists := s.cache.Get(key); exists {
+				t.Fatal("new alias already exists")
+			}
+			picked, err := s.PickPreDispatch(t.Context(), a.Provider, "model", opts, []*Auth{a, b})
+			if policy == SessionAffinityRebindOnNever {
+				if picked != nil || err == nil {
+					t.Fatal("expected bound credential refusal")
+				}
+			} else {
+				if err != nil || picked != b {
+					t.Fatalf("failover selection failed: %v", err)
+				}
+				if _, exists := s.cache.Get(key); exists {
+					t.Fatal("alias published before admission")
+				}
+				s.CommitPreDispatchSelection(picked.ID, opts)
+			}
+			if got, ok := s.cache.Get(key); !ok || got != a.ID {
+				t.Fatalf("alias = %q, want original credential", got)
+			}
+			if _, staged := opts.Metadata[sessionAffinitySelectionMetadataKey]; staged {
+				t.Fatal("left selection staged")
+			}
+		})
+	}
+}

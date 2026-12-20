@@ -2133,7 +2133,10 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 		fallbackKey = sessionAffinityCacheKey(provider, fallbackID, modelKey, callerScope)
 	}
 	startEpoch := s.cache.InvalidationEpoch()
-	bind := func(authID string, recordSelection bool, crossAccount bool, providerHint ...string) {
+	// A temporary failover dispatches another credential while preserving the
+	// original binding. A refusal has no dispatch to commit the alias update.
+	bind := func(authID string, dispatch *Auth, crossAccount bool, providerHint ...string) {
+		recordSelection := dispatch != nil && dispatch.ID == authID
 		var aliasCandidates []sessionAliasCandidate
 		if !aliasAffinityOnly && len(aliasKeys) > 0 {
 			// Pass candidate aliases into SessionCache so ownership checks run
@@ -2200,11 +2203,11 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 			}
 			s.cache.setSessionAliasesPreserveForeignOwnersIfEpoch(authID, bindingProvider, canonicalID, canonicalCacheKey, crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates, startEpoch, guardedSessionIDs, callerScope)
 		}
-		if deferBinding {
+		if deferBinding && dispatch != nil {
 			opts.Metadata[sessionAffinitySelectionMetadataKey] = &sessionAffinitySelectionMarker{
 				diagnostics:         diagnostics.FromContext(ctx),
 				diagnosticAuthIndex: cacheDiagnosticAuthIndex(auths, authID),
-				commit:              commitBinding, selector: s, authID: authID,
+				commit:              commitBinding, selector: s, authID: dispatch.ID,
 				bindingProvider: bindingProvider, primaryID: primaryID,
 			}
 			return
@@ -2442,14 +2445,14 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 				if cachedCrossAccount && opts.Metadata != nil {
 					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 				}
-				bind(auth.ID, true, cachedCrossAccount)
+				bind(auth.ID, auth, cachedCrossAccount)
 				diagnostics.Record(ctx, diagnostics.Event{Layer: "account", Method: "session_binding", Result: "reused", AuthIndex: sessionAffinityAuthLogID(auth)})
 				entry.Infof("session-affinity: cache hit | session=%s auth_index=%s provider=%s model=%s", sessionLogIdentity(primaryID), sessionAffinityAuthLogID(auth), provider, model)
 				return s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
 			}
 		}
 		if s.rebindNeverForModel(model) || (isAG && cachedCrossAccount && !aliasAffinityOnly && isAntigravityBindingProvider(cachedProvider)) {
-			bind(cachedAuthID, false, cachedCrossAccount, cachedProvider)
+			bind(cachedAuthID, nil, cachedCrossAccount, cachedProvider)
 			errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
 			entry.Infof("session-affinity: cache hit but bound auth unavailable, refusing failover | session=%s bound_auth_index=%s code=%s provider=%s model=%s", sessionLogIdentity(primaryID), sessionAffinityAuthLogID(&Auth{ID: cachedAuthID}), errBound.Code, provider, model)
 			return nil, errBound
@@ -2482,7 +2485,7 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 				opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 			}
 			// The binding stays on its credential, so this request's switch is not recorded in it.
-			bind(cachedAuthID, false, cachedCrossAccount, cachedProvider)
+			bind(cachedAuthID, auth, cachedCrossAccount, cachedProvider)
 			entry.Infof("session-affinity: temporary failover, preserved binding | session=%s failover_auth_index=%s provider=%s model=%s", sessionLogIdentity(primaryID), sessionAffinityAuthLogID(auth), provider, model)
 			return auth, nil
 		}
@@ -2504,7 +2507,7 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 		if opts.Metadata != nil && crossAccount {
 			opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 		}
-		bind(auth.ID, true, crossAccount)
+		bind(auth.ID, auth, crossAccount)
 		entry.Infof("session-affinity: cache hit but auth unavailable, reselected | session=%s auth_index=%s provider=%s model=%s", sessionLogIdentity(primaryID), sessionAffinityAuthLogID(auth), provider, model)
 		return auth, nil
 	}
@@ -2564,7 +2567,7 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 					if crossAccount && opts.Metadata != nil {
 						opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 					}
-					bind(auth.ID, true, crossAccount)
+					bind(auth.ID, auth, crossAccount)
 					entry.Infof("session-affinity: guardian inherited parent binding | session=%s parent=%s auth_index=%s provider=%s model=%s", sessionLogIdentity(primaryID), sessionLogIdentity(fallbackID), sessionAffinityAuthLogID(auth), provider, model)
 					return s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
 				}
@@ -2608,7 +2611,7 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 						if crossAccount && opts.Metadata != nil {
 							opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 						}
-						bind(auth.ID, true, crossAccount)
+						bind(auth.ID, auth, crossAccount)
 						if isFork {
 							entry.Infof("session-affinity: fork cache hit | session=%s parent=%s auth_index=%s provider=%s model=%s", sessionLogIdentity(primaryID), sessionLogIdentity(fallbackID), sessionAffinityAuthLogID(auth), provider, model)
 						} else {
@@ -2619,7 +2622,7 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 				}
 			}
 			if !isSubagent && !isFork && (s.rebindNeverForModel(model) || (isAG && fallbackXA && !fallbackAffinityOnly && isAntigravityBindingProvider(fallbackProvider))) {
-				bind(cachedAuthID, false, fallbackXA, fallbackProvider)
+				bind(cachedAuthID, nil, fallbackXA, fallbackProvider)
 				errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
 				entry.Infof("session-affinity: fallback cache hit but bound auth unavailable, refusing failover | session=%s fallback=%s bound_auth_index=%s code=%s provider=%s model=%s", sessionLogIdentity(primaryID), sessionLogIdentity(fallbackID), sessionAffinityAuthLogID(&Auth{ID: cachedAuthID}), errBound.Code, provider, model)
 				return nil, errBound
@@ -2637,7 +2640,7 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 				}
 				// The binding stays on its credential, so this request's switch is not recorded in it.
-				bind(cachedAuthID, false, fallbackXA, fallbackProvider)
+				bind(cachedAuthID, auth, fallbackXA, fallbackProvider)
 				entry.Infof("session-affinity: fallback cache hit but auth transiently unavailable, failover without rebinding | session=%s fallback=%s bound_auth_index=%s failover_auth_index=%s provider=%s model=%s", sessionLogIdentity(primaryID), sessionLogIdentity(fallbackID), sessionAffinityAuthLogID(&Auth{ID: cachedAuthID}), sessionAffinityAuthLogID(auth), provider, model)
 				return auth, nil
 			}
@@ -2891,7 +2894,7 @@ func (s *SessionAffinitySelector) pick(ctx context.Context, provider, model stri
 	if opts.Metadata != nil && crossAccount {
 		opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 	}
-	bind(auth.ID, true, crossAccount)
+	bind(auth.ID, auth, crossAccount)
 	if isFork && fallbackID != "" {
 		entry.Infof("session-affinity: fork bound to new auth | session=%s parent=%s auth_index=%s provider=%s model=%s", sessionLogIdentity(primaryID), sessionLogIdentity(fallbackID), sessionAffinityAuthLogID(auth), provider, model)
 	} else {
@@ -2912,10 +2915,10 @@ func (s *SessionAffinitySelector) CommitPreDispatchSelection(authID string, opts
 		return
 	}
 	marker, ok := opts.Metadata[sessionAffinitySelectionMetadataKey].(*sessionAffinitySelectionMarker)
-	delete(opts.Metadata, sessionAffinitySelectionMetadataKey)
 	if !ok || marker == nil || marker.selector != s || marker.authID != authID {
 		return
 	}
+	delete(opts.Metadata, sessionAffinitySelectionMetadataKey)
 	if marker.commit != nil {
 		marker.commit(opts)
 		return
@@ -2971,10 +2974,10 @@ func (s *SessionAffinitySelector) ReleasePreDispatchSelection(authID string, opt
 		return
 	}
 	marker, ok := opts.Metadata[sessionAffinitySelectionMetadataKey].(*sessionAffinitySelectionMarker)
-	delete(opts.Metadata, sessionAffinitySelectionMetadataKey)
 	if !ok || marker == nil || marker.selector != s || marker.authID != authID {
 		return
 	}
+	delete(opts.Metadata, sessionAffinitySelectionMetadataKey)
 	emitSessionBindingOutcome(marker.reportOutcome, opts, pluginapi.SessionBindingOutcomeUnbound, false)
 }
 

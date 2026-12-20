@@ -2634,17 +2634,24 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		}
 		return nil, errUpdate
 	}
-	if !applied {
+	if !applied || saved == nil {
+		// Verification and manual refresh must report a discarded result.
+		// Background refresh still silently drops obsolete snapshots.
+		if credentialVersion != 0 {
+			if saved == nil {
+				if _, exists := m.GetByID(id); !exists {
+					return nil, errVerifyCredentialRemoved
+				}
+			}
+			return nil, errVerifyCredentialSuperseded
+		}
+		if forceRefresh {
+			return nil, authLifecycleChangedError()
+		}
 		return nil, nil
 	}
-	if saved == nil {
-		if credentialVersion != 0 {
-			return nil, errVerifyCredentialRemoved
-		}
-		return nil, fmt.Errorf("auth %s not found", id)
-	}
 	m.clearDeferredRefreshLog(id)
-	if credentialVersion != 0 && (!applied || baseSuperseded) {
+	if credentialVersion != 0 && baseSuperseded {
 		return nil, errVerifyCredentialSuperseded
 	}
 	lock.afterRefresh(auth, updated, saved, failedAccessToken, now)
@@ -2810,6 +2817,12 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			schedulerSnapshot = current.Clone()
 		}
 	} else {
+		if credentialVersion != 0 {
+			err = errVerifyCredentialSuperseded
+			if m.auths[id] == nil {
+				err = errVerifyCredentialRemoved
+			}
+		}
 		m.mu.Unlock()
 		return err
 	}

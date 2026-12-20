@@ -359,3 +359,51 @@ func (e *pluginRefreshHostExecutor) CountTokens(ctx context.Context, auth *corea
 func (e *pluginRefreshHostExecutor) HttpRequest(ctx context.Context, auth *coreauth.Auth, req *http.Request) (*http.Response, error) {
 	return nil, nil
 }
+
+type replacingRefreshExecutor struct {
+	*refreshRecordExecutor
+	manager *coreauth.Manager
+}
+
+func (e *replacingRefreshExecutor) Refresh(ctx context.Context, a *coreauth.Auth) (*coreauth.Auth, error) {
+	replacement := a.Clone()
+	replacement.Metadata["access_token"] = "replacement"
+	replacement.Metadata["refresh_token"] = "replacement-grant"
+	if _, err := e.manager.Update(ctx, replacement); err != nil {
+		return nil, err
+	}
+	return e.refreshRecordExecutor.Refresh(ctx, a)
+}
+
+func TestRefreshAuthFilesCredentialReplaced(t *testing.T) {
+	for _, mode := range []string{"v0", "v8", "all"} {
+		t.Run(mode, func(t *testing.T) {
+			m := coreauth.NewManager(nil, nil, nil)
+			exec := &replacingRefreshExecutor{refreshRecordExecutor: &refreshRecordExecutor{provider: "codex"}, manager: m}
+			m.RegisterExecutor(exec)
+			a, err := m.Register(t.Context(), &coreauth.Auth{ID: "test.json", FileName: "test.json", Provider: exec.provider, Status: coreauth.StatusActive, Metadata: map[string]any{"access_token": "old", "refresh_token": "old-grant"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, m)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Set(ConfigV8ContextKey, mode == "v8")
+			c.Request = httptest.NewRequest(http.MethodPost, "/refresh?name="+a.ID+"&all="+fmt.Sprint(mode == "all"), nil)
+			h.RefreshAuthFiles(c)
+			if mode == "all" {
+				var body struct {
+					Results []coreauth.ForceRefreshResult `json:"results"`
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK || len(body.Results) != 1 || body.Results[0].Success || body.Results[0].Error != "auth refresh failed" {
+					t.Fatalf("unexpected bulk refresh response: %d %s", w.Code, w.Body)
+				}
+			} else if w.Code != http.StatusInternalServerError || w.Body.String() != `{"error":"auth refresh failed"}` {
+				t.Fatalf("unexpected response: %d %s", w.Code, w.Body)
+			}
+			if got, ok := m.GetByID(a.ID); !ok || got.Metadata["access_token"] != "replacement" || exec.refreshCnt.Load() != 1 {
+				t.Fatal("stale refresh did not preserve replacement")
+			}
+		})
+	}
+}

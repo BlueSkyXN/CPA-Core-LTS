@@ -6,11 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/MoeForge/moego/ojson"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -449,8 +450,14 @@ func (m *Manager) FlowControlConfigurationError() bool {
 // full, queue against the original eligible selection instead of quota-cooling it.
 // Availability is a hint; admission above rechecks every limit atomically.
 func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	if m.flowControl == nil || !m.flowControl.Enabled() || m.HomeEnabled() || m.hasPluginScheduler() || pinnedAuthIDFromMetadata(opts.Metadata) != "" || cliproxyexecutor.RequiredUpstreamWebsocket(ctx) || executionSessionInFlow(opts) || (ctx != nil && ctx.Value(flowKeepAccountContextKey{}) != nil) {
+		return m.pickNextMixedUnthrottled(ctx, providers, model, opts, tried)
+	}
+	// Capture the input before the first pick stages any affinity or advisor state.
+	opts.EnsureMetadata()
+	baseMetadata := cloneRequestMetadata(opts.Metadata)
 	first, exec, provider, err := m.pickNextMixedUnthrottled(ctx, providers, model, opts, tried)
-	if err != nil || first == nil || m.flowControl == nil || !m.flowControl.Enabled() || m.HomeEnabled() || m.hasPluginScheduler() || pinnedAuthIDFromMetadata(opts.Metadata) != "" || cliproxyexecutor.RequiredUpstreamWebsocket(ctx) || executionSessionInFlow(opts) || (ctx != nil && ctx.Value(flowKeepAccountContextKey{}) != nil) {
+	if err != nil || first == nil {
 		return first, exec, provider, err
 	}
 	// Model-pool resolution advances routing offsets. Never do that for a hint.
@@ -464,19 +471,24 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	}
 	excluded[first.ID] = struct{}{}
 	for count := 0; count < 63; count++ {
-		next, nextExec, nextProvider, pickErr := m.pickNextMixedUnthrottled(ctx, providers, model, opts, excluded)
+		probeOpts := opts
+		probeOpts.Metadata = cloneRequestMetadata(baseMetadata)
+		next, nextExec, nextProvider, pickErr := m.pickNextMixedUnthrottled(ctx, providers, model, probeOpts, excluded)
 		if pickErr != nil || next == nil {
 			break
 		}
 		if _, exists := excluded[next.ID]; exists {
+			m.releasePreDispatchSelection(next, nextProvider, model, probeOpts)
 			break
 		}
 		excluded[next.ID] = struct{}{}
-		if m.flowControl.AvailableAccount(m.flowIdentity(next, req, opts)) {
+		if m.flowControl.AvailableAccount(m.flowIdentity(next, req, probeOpts)) {
 			m.releasePreDispatchSelection(first, provider, model, opts)
+			clear(opts.Metadata)
+			maps.Copy(opts.Metadata, probeOpts.Metadata)
 			return next, nextExec, nextProvider, nil
 		}
-		m.releasePreDispatchSelection(next, nextProvider, model, opts)
+		m.releasePreDispatchSelection(next, nextProvider, model, probeOpts)
 	}
 	return first, exec, provider, nil
 }

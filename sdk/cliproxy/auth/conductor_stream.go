@@ -1092,26 +1092,30 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		if errCtx := execCtx.Err(); errCtx != nil {
 			return nil, errCtx
 		}
-		admittedCtx, errAdmission := m.admitFlowExecution(execCtx, executor, auth, execReq, execOpts)
-		if errAdmission != nil {
+		if errIntercept != nil {
 			m.releasePreDispatchSelection(auth, provider, resultModel, execOpts)
-			if errCtx := execCtx.Err(); errCtx != nil {
-				return nil, errCtx
+		} else {
+			admittedCtx, errAdmission := m.admitFlowExecution(execCtx, executor, auth, execReq, execOpts)
+			if errAdmission != nil {
+				m.releasePreDispatchSelection(auth, provider, resultModel, execOpts)
+				if errCtx := execCtx.Err(); errCtx != nil {
+					return nil, errCtx
+				}
+				return nil, errAdmission
 			}
-			return nil, errAdmission
+			execCtx = admittedCtx
+			m.commitPreDispatchSelection(auth, execOpts)
+			execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
+			// LTS: the observable selected-auth callback fires once per candidate dispatch.
+			if !selectedPublished {
+				publishSelectedAuthMetadata(execOpts.Metadata, auth)
+				selectedPublished = true
+			}
+			markCodexModelFallbackDispatch(execOpts, auth.ID)
 		}
-		execCtx = admittedCtx
-		m.commitPreDispatchSelection(auth, execOpts)
 		entry := logEntryWithRequestID(execCtx)
-		execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
 		executionSeq := m.nextExecutionSeq()
 		accessToken := authAccessTokenForRequest(execCtx, auth, execOpts.Headers)
-		// LTS: the observable selected-auth callback fires once per candidate dispatch.
-		if !selectedPublished {
-			publishSelectedAuthMetadata(execOpts.Metadata, auth)
-			selectedPublished = true
-		}
-		markCodexModelFallbackDispatch(execOpts, auth.ID)
 		var activeAuth *atomic.Pointer[Auth]
 		syncActiveAuth := func() {
 			if activeAuth == nil {
@@ -1209,7 +1213,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			}
 		}
 
-		if onUpstreamAttempt != nil {
+		if errIntercept == nil && onUpstreamAttempt != nil {
 			onUpstreamAttempt(auth)
 		}
 		var preRefreshStreamErr error
@@ -1508,6 +1512,11 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				if result.CredentialScope || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 					currentErr := bootstrapErr
 					return nil, preferredExecutionAttemptError(currentErr, upstreamErr)
+				}
+				if idx < len(execModels)-1 {
+					if errDrain := m.discardFlowStreamBeforeRetry(execCtx, streamResult.Chunks); errDrain != nil {
+						return nil, errDrain
+					}
 				}
 				continue
 			}

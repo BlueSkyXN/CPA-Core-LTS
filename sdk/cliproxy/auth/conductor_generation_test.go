@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -784,5 +785,204 @@ func TestManager_ProviderTransitionRejectsStaleRefreshFailureGeneration(t *testi
 	}
 	if got := hook.results.Load(); got != 0 {
 		t.Fatalf("stale failed refresh emitted %d result hooks, want 0", got)
+	}
+}
+
+func TestMarkResultAfterRefreshNotifiesWithoutApplying(t *testing.T) {
+	for _, success := range []bool{false, true} {
+		t.Run(map[bool]string{false: "failed", true: "success"}[success], func(t *testing.T) {
+			store := &countingStore{}
+			hook := &recordingResultHook{}
+			m := NewManager(store, nil, hook)
+			ctx := WithSkipPersist(t.Context())
+			a, err := m.Register(ctx, &Auth{
+				ID: t.Name(), Provider: "codex", Status: StatusActive,
+				Metadata: map[string]any{"access_token": "first", "refresh_token": "grant-1"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resultCtx := contextWithAuthGeneration(t.Context(), a)
+			result := resultForAuth(a, a.Provider, "model", success, nil)
+			result.RefreshToken = authRefreshToken(a)
+			if !success {
+				result.Error = &Error{HTTPStatus: http.StatusTooManyRequests, Message: "late quota"}
+			}
+
+			// Both grants can rotate. A metadata edit between rotations does not
+			// replace the credential that owned the in-flight request.
+			for _, token := range []string{"second", "third"} {
+				next := a.Clone()
+				next.Metadata["access_token"] = token
+				next.Metadata["refresh_token"] = token + "-grant"
+				a, err = m.UpdateRefreshedAuth(ctx, a, next)
+				if err != nil {
+					t.Fatal(err)
+				}
+				edit := a.Clone()
+				edit.Label = token
+				a, err = m.Update(ctx, edit)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, _ := m.GetByID(a.ID)
+			store.saveCount.Store(0)
+			calls := 0
+			stop := m.AddHook(lifecycleTestHook{result: func() {
+				calls++
+				if !m.mu.TryLock() {
+					t.Fatal("manager lock held during OnResult")
+				}
+				m.mu.Unlock()
+				lockCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				release, err := m.lockAuthMutationContext(lockCtx, a.ID)
+				if err != nil {
+					t.Fatalf("mutation gate held during OnResult: %v", err)
+				}
+				release()
+			}})
+			defer stop()
+			if m.markResult(resultCtx, result) {
+				t.Fatal("late result marked the credential verified")
+			}
+			got := hook.Results()
+			if calls != 1 || len(got) != 1 || !reflect.DeepEqual(got[0], result) {
+				t.Fatalf("OnResult primary=%d observer=%d, want original attempt once each", len(got), calls)
+			}
+			after, _ := m.GetByID(a.ID)
+			if !reflect.DeepEqual(before, after) || store.saveCount.Load() != 0 {
+				t.Fatal("late result mutated or persisted auth state")
+			}
+		})
+	}
+}
+
+func TestMarkResultAfterRefreshFencesUnrelatedAttempts(t *testing.T) {
+	for _, scenario := range []string{"state-only", "unknown-generation", "different-generation", "wrong-provider", "missing-epoch", "wrong-epoch", "unknown-version", "replace", "rebind", "disk-adoption", "account-change", "reregister", "removed"} {
+		t.Run(scenario, func(t *testing.T) {
+			m, a, _, _ := setupSIWCBinding(t, "auth.json")
+			ctx := WithSkipPersist(t.Context())
+			if scenario == "rebind" {
+				var err error
+				a, err = m.BindCodexSIWC(ctx, a.ID, a.RegistrationEpoch, "account", bindingTokens("first"))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			resultCtx := contextWithAuthGeneration(ctx, a)
+			result := resultForAuth(a, a.Provider, "model", false, &Error{HTTPStatus: http.StatusTooManyRequests})
+			refresh := func(base *Auth) *Auth {
+				next := base.Clone()
+				next.Metadata["access_token"] = "rotated-" + authOuterAccessToken(base)
+				saved, err := m.UpdateRefreshedAuth(ctx, base, next)
+				if err != nil || saved == nil || saved.CredentialVersion <= base.CredentialVersion {
+					t.Fatalf("refresh fixture failed: %v", err)
+				}
+				return saved
+			}
+			current := refresh(a)
+			switch scenario {
+			case "state-only":
+				result.stateOnly = true
+			case "unknown-generation":
+				resultCtx = ctx
+			case "different-generation":
+				other := a.Clone()
+				other.generation++
+				resultCtx = contextWithAuthGeneration(ctx, other)
+			case "wrong-provider":
+				result.Provider = "different"
+			case "missing-epoch":
+				result.RegistrationEpoch = 0
+			case "wrong-epoch":
+				result.RegistrationEpoch++
+			case "unknown-version":
+				result.CredentialVersion = 0
+			case "replace":
+				next := current.Clone()
+				next.Metadata["access_token"] = "replacement"
+				next.Metadata["refresh_token"] = "replacement-grant"
+				updated, err := m.Update(ctx, next)
+				if err != nil {
+					t.Fatal(err)
+				}
+				refresh(updated)
+			case "rebind":
+				if _, err := m.BindCodexSIWC(ctx, a.ID, a.RegistrationEpoch, "account", bindingTokens("bound")); err != nil {
+					t.Fatal(err)
+				}
+			case "disk-adoption":
+				next := current.Clone()
+				next.Metadata["access_token"] = "adopted"
+				next.CodexRefreshPatch = codex.NewCredentialRefreshPatch(current.Metadata, next.Metadata, true, false)
+				next.CodexRefreshPatch.SetUpstreamRefreshed(false)
+				if _, err := m.UpdateRefreshedAuth(ctx, current, next); err != nil {
+					t.Fatal(err)
+				}
+			case "account-change":
+				next := current.Clone()
+				next.Metadata["account_id"] = "another"
+				if _, err := m.Update(ctx, next); err != nil {
+					t.Fatal(err)
+				}
+			case "reregister":
+				m.Remove(ctx, a.ID)
+				if _, err := m.Register(ctx, current); err != nil {
+					t.Fatal(err)
+				}
+			case "removed":
+				m.Remove(ctx, a.ID)
+			}
+			hook := &recordingResultHook{}
+			defer m.AddHook(hook)()
+			before, _ := m.GetByID(a.ID)
+			m.MarkResult(resultCtx, result)
+			after, _ := m.GetByID(a.ID)
+			if len(hook.Results()) != 0 || !reflect.DeepEqual(before, after) {
+				t.Fatal("unrelated result notified a hook or changed credential state")
+			}
+		})
+	}
+}
+
+func TestMarkResultAfterRefreshDuringExecute(t *testing.T) {
+	hook := &recordingResultHook{}
+	m := NewManager(nil, nil, hook)
+	exec := &providerTransitionTestExecutor{
+		provider: "refresh-result", executeStarted: make(chan struct{}), executeRelease: make(chan struct{}),
+	}
+	m.RegisterExecutor(exec)
+	m.SetRetryConfig(0, 0, 1)
+	a, err := m.Register(t.Context(), &Auth{
+		ID: t.Name(), Provider: exec.provider, Status: StatusActive,
+		Metadata: map[string]any{"access_token": "initial", "refresh_token": "grant"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerTestAdvisorModel(t, a.ID, a.Provider, "model")
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.Execute(t.Context(), []string{a.Provider}, cliproxyexecutor.Request{Model: "model"}, cliproxyexecutor.Options{})
+		done <- err
+	}()
+	waitProviderTransitionSignal(t, exec.executeStarted, "initial dispatch")
+	refreshed, err := m.ForceRefreshAuth(t.Context(), a.ID)
+	close(exec.executeRelease)
+	if err != nil || refreshed == nil || refreshed.CredentialVersion <= a.CredentialVersion {
+		t.Fatalf("refresh did not advance credential: %v", err)
+	}
+	if err := <-done; statusCodeFromError(err) != http.StatusTooManyRequests {
+		t.Fatalf("unexpected execution result: %v", err)
+	}
+	got := hook.Results()
+	if len(got) != 1 || got[0].CredentialVersion != a.CredentialVersion || got[0].Success {
+		t.Fatal("missing or misattributed in-flight result")
+	}
+	after, _ := m.GetByID(a.ID)
+	if !reflect.DeepEqual(after, refreshed) {
+		t.Fatal("late failure changed the refreshed credential")
 	}
 }

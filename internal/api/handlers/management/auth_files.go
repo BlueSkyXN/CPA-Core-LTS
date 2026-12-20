@@ -546,8 +546,8 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 		// Read file to get type field
 		full := filepath.Join(h.cfg.AuthDir, name)
 		if data, errRead := os.ReadFile(full); errRead == nil {
-			var fieldBuf [9]ojson.Result
-			fields := ojson.GetManyBytesNoCopy(fieldBuf[:0], data, "type", "email", "project_id", "priority", coreauth.AttributeWeight, "note", "websockets", "organization_type", "rate_limit_tier")
+			var fieldBuf [11]ojson.Result
+			fields := ojson.GetManyBytesNoCopy(fieldBuf[:0], data, "type", "email", "project_id", "priority", coreauth.AttributeWeight, "note", "websockets", "organization_type", "rate_limit_tier", coreauth.AttributeHTTPToWebsockets, "http-to-websockets")
 			typeValue := strings.Clone(fields[0].String())
 			emailValue := strings.Clone(fields[1].String())
 			fileData["type"] = typeValue
@@ -601,6 +601,18 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 				case ojson.String:
 					if parsed, errParse := strconv.ParseBool(strings.TrimSpace(wv.String())); errParse == nil {
 						fileData["websockets"] = parsed
+					}
+				}
+			}
+			if isV8 {
+				// Match the credential loader: an explicit canonical value wins.
+				flag := fields[9]
+				if !flag.Exists() {
+					flag = fields[10]
+				}
+				if flag.Type == ojson.True || flag.Type == ojson.False || flag.Type == ojson.String {
+					if enabled, ok := coreauth.ParseCredentialBool(flag.String()); ok {
+						fileData[coreauth.AttributeHTTPToWebsockets] = enabled
 					}
 				}
 			}
@@ -1265,7 +1277,8 @@ func isRuntimeOnlyAuth(auth *coreauth.Auth) bool {
 }
 
 func isUnsafeAuthFileName(name string) bool {
-	if strings.TrimSpace(name) == "" {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." {
 		return true
 	}
 	if strings.ContainsAny(name, "/\\") {

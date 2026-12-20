@@ -2474,7 +2474,11 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		// A stale token result can still reject the other current Codex token partition,
 		// but it cannot mutate a replacement account or a different provider lifecycle.
 		generation := authGenerationFromContext(ctx, result.AuthID)
-		if auth != nil && (generation == 0 || generation == auth.generation) &&
+		notify := !result.stateOnly && auth != nil && generation != 0 && generation == auth.generation &&
+			result.RegistrationEpoch != 0 && result.RegistrationEpoch == auth.RegistrationEpoch &&
+			strings.TrimSpace(result.Provider) != "" && strings.EqualFold(strings.TrimSpace(result.Provider), strings.TrimSpace(auth.Provider)) &&
+			auth.resultVersionFloor != 0 && result.CredentialVersion >= auth.resultVersionFloor && result.CredentialVersion < auth.CredentialVersion
+		if !notify && auth != nil && (generation == 0 || generation == auth.generation) &&
 			(result.RegistrationEpoch == 0 || result.RegistrationEpoch == auth.RegistrationEpoch) &&
 			strings.EqualFold(result.Provider, auth.Provider) && rejectsToken && result.AccessToken != "" {
 			if recordRejectedTokenOnAuth(auth, result.AccessToken) {
@@ -2483,7 +2487,11 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		m.mu.Unlock()
+		releaseMutation()
 		m.abandonCodexRateLimitContinuityAttempt(ctx)
+		if notify {
+			m.hook.OnResult(ctx, result)
+		}
 		return false
 	}
 	// The continuity state transition and the ModelState/cooldown mutation must
@@ -3466,7 +3474,7 @@ func (m *Manager) releasePreDispatchSelection(auth *Auth, provider, model string
 	if m == nil || auth == nil {
 		return
 	}
-	if affinity, ok := m.selector.(interface {
+	if affinity, ok := m.Selector().(interface {
 		ReleasePreDispatchSelection(string, cliproxyexecutor.Options)
 	}); ok && affinity != nil {
 		affinity.ReleasePreDispatchSelection(auth.ID, opts)
@@ -3477,7 +3485,7 @@ func (m *Manager) commitPreDispatchSelection(auth *Auth, opts cliproxyexecutor.O
 	if m == nil || auth == nil {
 		return
 	}
-	if affinity, ok := m.selector.(interface {
+	if affinity, ok := m.Selector().(interface {
 		CommitPreDispatchSelection(string, cliproxyexecutor.Options)
 	}); ok && affinity != nil {
 		affinity.CommitPreDispatchSelection(auth.ID, opts)
