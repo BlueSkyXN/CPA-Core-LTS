@@ -78,8 +78,10 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		return h.executeWithPluginExecutor(ctx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	ctx, providers, normalizedModel, errMsg := h.prepareExecutionRoute(ctx, entryProtocol, modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions)
-	if !decisions {
+	if errMsg == nil && !decisions {
 		providers = adjustExecutionProvidersForEntryProtocol(entryProtocol, providers)
+		explicitProvider := strings.TrimSpace(execOptions.ForcedProvider) != "" || strings.TrimSpace(routeDecision.Provider) != ""
+		providers, errMsg = filterExecutionProvidersForOpenAIImage(entryProtocol, normalizedModel, originalRequestedModel, providers, explicitProvider)
 	}
 	if errMsg != nil {
 		return nil, nil, errMsg

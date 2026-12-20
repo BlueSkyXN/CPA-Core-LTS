@@ -304,6 +304,9 @@ func (e *GeminiVertexExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 		return resp, errPrev
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+	if helps.IsOpenAIImageRequest(opts) {
+		return helps.ExecuteGeminiOpenAIImage(ctx, e.Identifier(), auth, req, opts, e.Execute)
+	}
 	if helps.ShouldExecuteVertexOpenAPIForRequest(e.cfg, auth, req.Model, opts) {
 		return e.executeOpenAPI(ctx, auth, req, opts)
 	}
@@ -338,6 +341,9 @@ func (e *GeminiVertexExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 		return nil, errPrev
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+	if helps.IsOpenAIImageRequest(opts) {
+		return helps.ExecuteGeminiOpenAIImageStream(ctx, e.Identifier(), auth, req, opts, e.ExecuteStream)
+	}
 	if helps.ShouldExecuteVertexOpenAPIForRequest(e.cfg, auth, req.Model, opts) {
 		return e.executeOpenAPIStream(ctx, auth, req, opts)
 	}
@@ -2235,6 +2241,7 @@ func (e *GeminiVertexExecutor) executeInteractions(ctx context.Context, auth *cl
 	baseModel := strings.TrimSpace(thinking.ParseSuffix(req.Model).ModelName)
 	from := opts.SourceFormat
 	helps.SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc, true)
+	helps.SanitizeGeminiInteractionsToolSchemasDoc(doc)
 
 	apiKey, baseURL := vertexAPICreds(auth)
 	var projectID string
@@ -2380,6 +2387,7 @@ func (e *GeminiVertexExecutor) executeInteractionsStream(ctx context.Context, au
 	baseModel := strings.TrimSpace(thinking.ParseSuffix(req.Model).ModelName)
 	from := opts.SourceFormat
 	helps.SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc, true)
+	helps.SanitizeGeminiInteractionsToolSchemasDoc(doc)
 	helps.SetBoolIfDifferentDoc(doc, "stream", true)
 
 	apiKey, baseURL := vertexAPICreds(auth)

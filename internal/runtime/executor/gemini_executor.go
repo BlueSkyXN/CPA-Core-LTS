@@ -140,6 +140,9 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		return resp, errPrev
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+	if helps.IsOpenAIImageRequest(opts) {
+		return helps.ExecuteGeminiOpenAIImage(ctx, e.Identifier(), auth, req, opts, e.Execute)
+	}
 	if shouldExecuteNativeInteractions(auth, opts) {
 		return e.executeInteractions(ctx, auth, req, opts)
 	}
@@ -335,6 +338,9 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		return nil, errPrev
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+	if helps.IsOpenAIImageRequest(opts) {
+		return helps.ExecuteGeminiOpenAIImageStream(ctx, e.Identifier(), auth, req, opts, e.ExecuteStream)
+	}
 	if shouldExecuteNativeInteractions(auth, opts) {
 		return e.executeInteractionsStream(ctx, auth, req, opts)
 	}
@@ -905,6 +911,7 @@ func (e *GeminiExecutor) executeInteractions(ctx context.Context, auth *cliproxy
 	requestPath := helps.PayloadRequestPath(opts)
 	fromProtocol := opts.SourceFormat.String()
 	sanitizeGeminiInteractionsUnsupportedInputIDsDoc(auth, doc)
+	helps.SanitizeGeminiInteractionsToolSchemasDoc(doc)
 	continuation := helps.PrepareAntigravityInteractionsDoc(auth, req, opts, targetName, doc)
 
 	baseURL := resolveGeminiBaseURL(auth)
@@ -1014,6 +1021,7 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 	requestPath := helps.PayloadRequestPath(opts)
 	fromProtocol := opts.SourceFormat.String()
 	sanitizeGeminiInteractionsUnsupportedInputIDsDoc(auth, doc)
+	helps.SanitizeGeminiInteractionsToolSchemasDoc(doc)
 	continuation := helps.PrepareAntigravityInteractionsDoc(auth, req, opts, targetName, doc)
 	helps.SetBoolIfDifferentDoc(doc, "stream", true)
 	baseURL := resolveGeminiBaseURL(auth)

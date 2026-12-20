@@ -757,6 +757,10 @@ oauth:
         codex:
             # SIWC OAuth 和 API 请求使用的客户端标识。
             signin-with-chatgpt-identifier: "CLIProxyAPI"
+            # 仅用于 Codex OAuth。HTTP/SSE 与 WebSocket 优先使用配置的 User-Agent，
+            # 即使启用 cloaking 也会覆盖内置值，其他请求头仍按原策略处理。
+            # header-defaults:
+            #     user-agent: "codex_cli_rs/0.114.0"
             live-media-relay:
                 enabled: false
                 # Maximum concurrent media sessions. Zero uses the default of 32.
