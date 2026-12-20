@@ -79,9 +79,10 @@ func ApplyPayloadConfigWithRequestDoc(cfg *config.Config, model, protocol, fromP
 // ApplyPayloadConfigWithRequestDocSourceModels applies payload config like
 // ApplyPayloadConfigWithRequestDoc and additionally lets source model IDs (the
 // upstream model IDs routed behind a requested alias) match model rules next to
-// the upstream and requested names.
-func ApplyPayloadConfigWithRequestDocSourceModels(cfg *config.Config, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel string, requestPath string, headers http.Header, selectedAuthKind []string, sourceModelIDs []string) {
-	applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, "", payloadAuthKind(selectedAuthKind), model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, sourceModelIDs)
+// the upstream and requested names. The optional name resolver is local to this
+// invocation and only affects Codex tool schema matching.
+func ApplyPayloadConfigWithRequestDocSourceModels(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel string, requestPath string, headers http.Header, authKind string, sourceModelIDs []string, resolveToolName func(string) string) {
+	applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg, targetExecutor, authKind, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, sourceModelIDs, payloadRuleHooks{resolveCodexToolName: resolveToolName})
 }
 
 // ApplyPayloadConfigWithRequestForExecutor applies payload config with explicit target executor context.

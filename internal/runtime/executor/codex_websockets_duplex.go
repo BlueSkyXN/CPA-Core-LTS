@@ -69,6 +69,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	// inherit the preceding response settings, just as they do upstream.
 	var metadataMu sync.Mutex
 	initial.requestServiceTier = coreusage.ServiceTierFromContext(ctx)
+	initial.redactCompaction = helps.CompactionLogRedacted(ctx)
 	pending := []*codexWebsocketPrepared{initial}
 	// Only explicit creates have a known upstream dispatch boundary. Keep each
 	// reporter with its pending request rather than starting it at response.created.
@@ -77,10 +78,16 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	allPrepared := []*codexWebsocketPrepared{initial}
 	// Serialize explicit creates against steering continuations. A response.created
 	// alone does not identify whether upstream created it automatically.
-	type codexSteerSubmission struct{ parent, eventID string }
+	type codexSteerSubmission struct {
+		parent, eventID  string
+		redactCompaction bool
+	}
 	// successorID is set once the response that consumes the steer has started; the steer
 	// stays outstanding until that response ends.
-	type codexAcceptedSteer struct{ parent, eventID, successorID string }
+	type codexAcceptedSteer struct {
+		parent, eventID, successorID string
+		redactCompaction             bool
+	}
 	var unacknowledgedSteers []codexSteerSubmission
 	acceptedSteers := make(map[string]codexAcceptedSteer)
 	current := initial
@@ -462,9 +469,13 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			nextReq.Payload = payload
 			nextOpts.OriginalRequest = payload
 			nextOpts.Headers = turnHeaders
+			// 原始控制项可能被拦截器改写，合成父响应也可能刚被还原为压缩项。
+			redact := helps.RequiresCompactionRedaction(nextOpts.Alt, payload, consumedPayload)
+			turnStreamCtx := helps.WithWebsocketTurnRedaction(writerFollowupCtx, redact)
+			turnStreamCtx = helps.WithInboundExecution(turnStreamCtx, true, true, nextOpts.Alt, payload, consumedPayload)
 			turnBaseModel := thinking.ParseSuffix(nextReq.Model).ModelName
 			if turnIsCompat := e.resolveCodexModelIsCompat(auth, nextReq, turnBaseModel); e.shouldCompactCompatResponsesTrigger(turnIsCompat, nextReq, nextOpts) {
-				if _, errExpand := e.expandCodexResponsesCompaction(streamCtx, auth, &nextReq, &nextOpts, turnBaseModel); errExpand != nil {
+				if _, errExpand := e.expandCodexResponsesCompaction(turnStreamCtx, auth, &nextReq, &nextOpts, turnBaseModel); errExpand != nil {
 					expandStatus := http.StatusBadRequest
 					var statusHolder interface{ StatusCode() int }
 					if errors.As(errExpand, &statusHolder) && statusHolder.StatusCode() > 0 {
@@ -515,7 +526,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				metadataMu.Lock()
 				localCompactionDeliveredAny = false
 				metadataMu.Unlock()
-				compactionCtx := coreusage.WithServiceTier(writerFollowupCtx, requestedTier)
+				compactionCtx := coreusage.WithServiceTier(turnStreamCtx, requestedTier)
 				compactionResp, errCompact := e.CodexExecutor.executeCodexResponsesCompaction(compactionCtx, auth, nextReq, nextOpts)
 				if errCompact != nil {
 					if streamCtx.Err() != nil {
@@ -593,10 +604,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				consumedPayload = nil
 				return true
 			}
-			turnCtx := helps.WithInboundExecution(followupCtx, true, true, nextOpts.Alt, nextReq.Payload, nextOpts.OriginalRequest)
-			nextReporter := helps.NewExecutorUsageReporter(coreusage.WithServiceTier(turnCtx, requestedTier), e, req.Model, auth)
+			nextReporter := helps.NewExecutorUsageReporter(coreusage.WithServiceTier(turnStreamCtx, requestedTier), e, req.Model, auth)
 			nextReporter.SetDiagnosticsInput(nextReq.Payload)
-			nextDiagnosticsCtx := nextReporter.DiagnosticsContext(streamCtx)
+			nextDiagnosticsCtx := nextReporter.DiagnosticsContext(turnStreamCtx)
 			diagnostics.Record(nextDiagnosticsCtx, diagnostics.Event{Layer: "account", Method: "websocket_connection", Result: "reused", AuthIndex: auth.Index})
 			prepared, errPrepare := e.prepareCodexWebsocketStream(nextDiagnosticsCtx, auth, nextReq, nextOpts, sess)
 			if errPrepare != nil {
@@ -623,6 +633,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				return false
 			}
 			affinityGuard := newCodexAffinityGuard(&prepared.identityState)
+			prepared.redactCompaction = redact
 			prepared.requestServiceTier = requestedTier
 			defer affinityGuard.Close()
 			if errConn := prepared.sessionInstructions.OnConnection(conn); errConn != nil {
@@ -660,7 +671,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				fail(fmt.Errorf("websocket credential is no longer enabled"))
 				return false
 			}
-			helps.RecordAPIWebsocketRequest(streamCtx, e.cfg, helps.UpstreamRequestLog{
+			helps.RecordAPIWebsocketRequest(turnStreamCtx, e.cfg, helps.UpstreamRequestLog{
 				URL: initial.wsURL, Method: "WEBSOCKET", Body: prepared.sessionInstructions.LogBody(payload), Provider: e.Identifier(), AuthID: auth.ID,
 			})
 			sessionHeader, _ := sess.affinityHeader(connection)
@@ -751,7 +762,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					steerOpts.OriginalRequest = payload
 					steerOpts.Headers = steerHeaders
 					steerBaseModel := thinking.ParseSuffix(req.Model).ModelName
-					steerIsCompat, errExpand := e.expandCodexResponsesCompaction(streamCtx, auth, &steerReq, &steerOpts, steerBaseModel)
+					redact := helps.RequiresCompactionRedaction(steerOpts.Alt, payload, consumedPayload)
+					steerLogCtx := helps.WithWebsocketTurnRedaction(streamCtx, redact)
+					steerIsCompat, errExpand := e.expandCodexResponsesCompaction(steerLogCtx, auth, &steerReq, &steerOpts, steerBaseModel)
 					if errExpand != nil {
 						var compactionErr *helps.CompactionHookError
 						if errors.As(errExpand, &compactionErr) {
@@ -791,7 +804,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						}
 						*steerDoc = *ojson.NewDoc(steerBody)
 					}
-					steerCtx := helps.WithPayloadFinalizer(streamCtx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", thinking.ParseSuffix(req.Model).ModelName, "codex", "", steerReq.Payload, steerReq, steerOpts, auth))
+					steerCtx := helps.WithPayloadFinalizer(steerLogCtx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", thinking.ParseSuffix(req.Model).ModelName, "codex", "", steerReq.Payload, steerReq, steerOpts, auth))
 					helps.FinalizePayloadDoc(steerCtx, steerDoc)
 					_ = steerDoc.Set("type", "response.steer")
 					parent := strings.Clone(steerDoc.Get("previous_response_id").String())
@@ -821,7 +834,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						continue
 					}
 					metadataMu.Lock()
-					unacknowledgedSteers = append(unacknowledgedSteers, codexSteerSubmission{parent: parent, eventID: steerEventID})
+					unacknowledgedSteers = append(unacknowledgedSteers, codexSteerSubmission{parent: parent, eventID: steerEventID, redactCompaction: redact})
 					consumedPayload = nil
 					if settings != nil {
 						steeringSettings[parent] = settings
@@ -834,7 +847,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						fail(fmt.Errorf("websocket credential is no longer enabled"))
 						return
 					}
-					helps.RecordAPIWebsocketRequest(streamCtx, e.cfg, helps.UpstreamRequestLog{
+					helps.RecordAPIWebsocketRequest(steerLogCtx, e.cfg, helps.UpstreamRequestLog{
 						URL: initial.wsURL, Method: "WEBSOCKET", Body: payload, Provider: e.Identifier(), AuthID: auth.ID,
 					})
 					if !sess.beginDuplexSteer(conn) {
@@ -1039,7 +1052,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				// unconfigured instructions for explicit rebuilds. Drop history and credentials.
 				// In-flight steering pins its parent's settings independently of this window.
 				snapshot := *current
-				snapshot.originalPayload, snapshot.wsHeaders = nil, nil
+				snapshot.originalPayload, snapshot.upstreamBody, snapshot.wsHeaders = nil, nil, nil
 				snapshotDoc := ojson.NewDoc([]byte("{}"))
 				if reasoning := ojson.GetBytesNoCopy(current.clientBody, "reasoning"); reasoning.Exists() {
 					_ = snapshotDoc.SetRawBytes("reasoning", []byte(reasoning.Raw))
@@ -1063,7 +1076,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					if reporter == nil {
 						// An automatic successor has no unambiguous client dispatch.
 						// Preserve usage without inventing near-zero timing measurements.
-						reporter = helps.NewExecutorUsageReporter(coreusage.WithServiceTier(followupCtx, current.requestServiceTier), e, req.Model, auth)
+						successorCtx := helps.WithInboundExecution(followupCtx, true, true, "", nil, nil)
+						reporter = helps.NewExecutorUsageReporter(coreusage.WithServiceTier(successorCtx, current.requestServiceTier), e, req.Model, auth)
 						reporter.SetTranslatedReasoningEffort(current.clientBody, current.to.String())
 						reporter.ObserveUpstreamWebsocketTransport()
 						diagnostics.Record(reporter.DiagnosticsContext(followupCtx), diagnostics.Event{Layer: "transport", Method: "websocket_successor", Result: "no_client_dispatch"})
@@ -1082,7 +1096,24 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			reporter.MarkFirstResponseByte()
 			reporter.ObserveTimingMessage(current.to.String(), payload)
 			observeCodexTokenEvent(reporter, payload)
-			helps.AppendCodexAPIWebsocketResponse(ctx, e.cfg, payload)
+			// 上游可能在 response.created 之前拒绝请求，或在 steer 确认中回显输入。
+			// 归属不明时只收紧日志，原始帧仍用于诊断、计量和下游转发。
+			metadataMu.Lock()
+			redact := current.redactCompaction
+			if !responseActive || eventType == "error" || eventType == "response.failed" {
+				for _, queued := range pending {
+					redact = redact || queued.redactCompaction
+				}
+			}
+			for _, steer := range unacknowledgedSteers {
+				redact = redact || steer.redactCompaction
+			}
+			for _, steer := range acceptedSteers {
+				redact = redact || steer.redactCompaction
+			}
+			metadataMu.Unlock()
+			logCtx := helps.WithWebsocketTurnRedaction(ctx, redact)
+			helps.AppendCodexAPIWebsocketResponse(logCtx, e.cfg, payload)
 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
 			// Steering acknowledgements, pending notifications and failures are opaque:
 			// preserve their IDs, input, sequence numbers and event types byte-for-byte.
@@ -1104,7 +1135,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				switch eventType {
 				case "response.steer.accepted":
-					acceptedSteers[id] = codexAcceptedSteer{parent: parent, eventID: consumeSubmission().eventID}
+					submission := consumeSubmission()
+					acceptedSteers[id] = codexAcceptedSteer{parent: parent, eventID: submission.eventID, redactCompaction: submission.redactCompaction}
 				case "response.steer.failed":
 					if _, accepted := acceptedSteers[id]; accepted {
 						removeAcceptedSteer(id)
@@ -1240,7 +1272,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				replayErr = clearCodexReasoningReplayOnInvalidSignature(ctx, eventPrepared.replayScope, streamErr.StatusCode(), body)
 			}
 			if replayErr != nil {
-				helps.RecordAPIWebsocketError(ctx, e.cfg, "replay_clear_error", replayErr)
+				helps.RecordAPIWebsocketError(logCtx, e.cfg, "replay_clear_error", replayErr)
 				eventReporter.PublishFailure(ctx, replayErr)
 				send(cliproxyexecutor.StreamChunk{Err: replayErr})
 				return
@@ -1248,7 +1280,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			if terminalErr != nil {
 				var status interface{ StatusCode() int }
 				terminalBusinessRejection = errors.As(terminalErr, &status) && status.StatusCode() == http.StatusBadRequest
-				helps.RecordAPIWebsocketError(ctx, e.cfg, "upstream_error", terminalErr)
+				helps.RecordAPIWebsocketError(logCtx, e.cfg, "upstream_error", terminalErr)
 				eventReporter.PublishFailure(ctx, terminalErr)
 				if isInitialResponse {
 					send(cliproxyexecutor.StreamChunk{Err: terminalErr})

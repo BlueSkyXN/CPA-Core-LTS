@@ -109,11 +109,63 @@ const RedactedCompactionBody = "[REDACTED COMPACTION]"
 
 type compactionLogKey struct{}
 
+// ContainsCompactionCapsule 标记响应或错误中可还原为明文摘要的 CPA 胶囊。
+func ContainsCompactionCapsule(payload []byte) bool {
+	return bytes.Contains(payload, []byte(antigravityCompactionCapsulePrefix))
+}
+
+// CompactionLogScanner 跨 Write 检测日志中的胶囊。只保存可能的前缀长度，
+// 不保留响应内容，也不推迟发送客户端数据。
+type CompactionLogScanner struct{ matched int }
+
+func (s *CompactionLogScanner) Contains(chunk []byte) bool {
+	const prefix = antigravityCompactionCapsulePrefix
+	if ContainsCompactionCapsule(chunk) {
+		return true
+	}
+	if s.matched > 0 {
+		var boundary [2 * (len(prefix) - 1)]byte
+		n := copy(boundary[:], prefix[:s.matched])
+		n += copy(boundary[n:], chunk)
+		if ContainsCompactionCapsule(boundary[:n]) {
+			return true
+		}
+		if len(chunk) < len(prefix) {
+			chunk = boundary[:n]
+		}
+	}
+	// 仅末尾不足一个完整标记的部分可能与下一片拼成胶囊。
+	for n := min(len(chunk), len(prefix)-1); n > 0; n-- {
+		if chunk[len(chunk)-n] == prefix[0] && bytes.Equal(chunk[len(chunk)-n:], []byte(prefix[:n])) {
+			s.matched = n
+			return false
+		}
+	}
+	s.matched = 0
+	return false
+}
+
+// RequiresCompactionRedaction 在翻译、展开或裁剪前判断这一轮是否含压缩历史。
+func RequiresCompactionRedaction(alt string, payload, original []byte) bool {
+	return alt == "responses/compact" || HasResponsesCompactionItem(payload) || HasResponsesCompactionTrigger(payload) || HasResponsesCompactionItem(original) || HasResponsesCompactionTrigger(original)
+}
+
+// WithWebsocketTurnRedaction 只传递当前轮的标记，不覆盖整条连接的 Gin 日志设置。
+func WithWebsocketTurnRedaction(ctx context.Context, redact bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if redact == CompactionLogRedacted(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, compactionLogKey{}, redact)
+}
+
 // WithCompactionLogPolicy marks a summary or replay before protocol conversion.
 // The client sent an opaque checkpoint, but upstream request and response bodies
 // can contain its plaintext. Preserve transport metadata and usage separately.
 func WithCompactionLogPolicy(ctx context.Context, alt string, payload, original []byte) context.Context {
-	if alt != "responses/compact" && !HasResponsesCompactionItem(payload) && !HasResponsesCompactionTrigger(payload) && !HasResponsesCompactionItem(original) && !HasResponsesCompactionTrigger(original) {
+	if CompactionLogRedacted(ctx) || !RequiresCompactionRedaction(alt, payload, original) {
 		return ctx
 	}
 	if ctx == nil {
@@ -127,7 +179,8 @@ func WithCompactionLogPolicy(ctx context.Context, alt string, payload, original 
 	return context.WithValue(ctx, compactionLogKey{}, true)
 }
 
-func redactCompactionBody(ctx context.Context) bool {
+// CompactionLogRedacted 供双工响应保存当前轮的布尔标记，避免保留请求上下文。
+func CompactionLogRedacted(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(compactionLogKey{}) == true
 }
 
@@ -138,7 +191,7 @@ func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequ
 	}
 	// LTS: redact credential-bearing Codex request metadata before any capture path.
 	info = redactCodexUpstreamRequestLog(info)
-	if redactCompactionBody(ctx) {
+	if CompactionLogRedacted(ctx) {
 		info.Body = []byte(RedactedCompactionBody)
 	}
 	// Upstream: honor the request-scoped capture and immutable policy before the
@@ -467,12 +520,20 @@ func RecordAPIResponseMetadata(ctx context.Context, cfg *config.Config, status i
 	updateAggregatedResponseIfMemoryBacked(ginCtx, attempts)
 }
 
+func compactionErrorForLog(ctx context.Context, err error) error {
+	if CompactionLogRedacted(ctx) || strings.Contains(err.Error(), antigravityCompactionCapsulePrefix) {
+		return fmt.Errorf("%s %s", RedactedCompactionBody, logging.SafeErrorDiagnostic(err))
+	}
+	return err
+}
+
 // RecordAPIResponseError retains local failures for the downstream RESPONSE log section.
 // API response capture contains upstream data only.
 func RecordAPIResponseError(ctx context.Context, cfg *config.Config, err error) {
 	if err == nil {
 		return
 	}
+	err = compactionErrorForLog(ctx, err)
 	if !requestLogCaptureEnabled(cfg) {
 		recordDeferredResponseError(ctx, cfg, err)
 		return
@@ -629,7 +690,7 @@ func BindAPIResponseStreamLogger(ctx context.Context, cfg *config.Config) *APIRe
 
 // AppendChunk appends an upstream response chunk to the bound request attempt.
 func (l *APIResponseStreamLogger) AppendChunk(chunk []byte) {
-	if l == nil || redactCompactionBody(l.ctx) {
+	if l == nil || CompactionLogRedacted(l.ctx) {
 		return
 	}
 	l.mu.Lock()
@@ -686,12 +747,12 @@ func (l *APIResponseStreamLogger) RecordError(err error) {
 	if l == nil || err == nil || l.capture == nil {
 		return
 	}
-	l.capture.RecordResponseError(err)
+	l.capture.RecordResponseError(compactionErrorForLog(l.ctx, err))
 }
 
 // AppendAPIResponseChunk appends an upstream response chunk to Gin context for request logging.
 func AppendAPIResponseChunk(ctx context.Context, cfg *config.Config, chunk []byte) {
-	if redactCompactionBody(ctx) {
+	if CompactionLogRedacted(ctx) {
 		return
 	}
 	if !requestLogCaptureEnabled(cfg) {
@@ -779,7 +840,7 @@ func RecordAPIWebsocketRequest(ctx context.Context, cfg *config.Config, info Ups
 		return
 	}
 	info = redactCodexUpstreamRequestLog(info)
-	if redactCompactionBody(ctx) {
+	if CompactionLogRedacted(ctx) {
 		info.Body = []byte(RedactedCompactionBody)
 	}
 
@@ -851,7 +912,7 @@ func RecordAPIWebsocketUpgradeRejection(ctx context.Context, cfg *config.Config,
 		if logging.DeferredAPIRequestCaptureDisabled(ctx) {
 			return
 		}
-		if redactCompactionBody(ctx) {
+		if CompactionLogRedacted(ctx) {
 			info.Body = []byte(RedactedCompactionBody)
 		}
 		deferOrReplacePendingAPIRequest(ctx, cfg, info)
@@ -890,7 +951,7 @@ func WebsocketUpgradeRequestURL(rawURL string) string {
 
 // AppendAPIWebsocketResponse stores an upstream websocket response frame in Gin context.
 func AppendAPIWebsocketResponse(ctx context.Context, cfg *config.Config, payload []byte) {
-	if redactCompactionBody(ctx) {
+	if CompactionLogRedacted(ctx) || ContainsCompactionCapsule(payload) {
 		return
 	}
 	if !requestLogCaptureEnabled(cfg) {
@@ -928,6 +989,7 @@ func RecordAPIWebsocketError(ctx context.Context, cfg *config.Config, stage stri
 	if err == nil {
 		return
 	}
+	err = compactionErrorForLog(ctx, err)
 	if !requestLogCaptureEnabled(cfg) {
 		stageErr := err
 		if trimmed := strings.TrimSpace(stage); trimmed != "" {

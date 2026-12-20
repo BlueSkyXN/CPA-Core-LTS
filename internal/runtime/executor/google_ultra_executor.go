@@ -105,14 +105,25 @@ func (e *GoogleUltraExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	return httpClient.Do(httpReq)
 }
 
+// Interactions 无法直接表达 Responses 压缩控制项，必须先处理历史再翻译。
+func (e *GoogleUltraExecutor) prepareCompactionHistory(ctx context.Context, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options) error {
+	if opts.Alt == "responses/compact" {
+		return statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	}
+	if helps.HasResponsesCompactionTriggerRequest(*req, *opts) {
+		return statusErr{code: http.StatusNotImplemented, msg: "google-ultra: compaction_trigger not supported"}
+	}
+	if errExpand := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, req, opts, e.Identifier()); errExpand != nil {
+		return compactionExpandError(errExpand)
+	}
+	return helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload)
+}
+
 // Execute performs a non-streaming request against interactions:createPerUserQuota.
 func (e *GoogleUltraExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if opts.Alt == "responses/compact" {
-		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
-	}
-	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
-		return resp, errPrev
+	if errCompact := e.prepareCompactionHistory(ctx, &req, &opts); errCompact != nil {
+		return resp, errCompact
 	}
 	targetName := thinking.ParseSuffix(req.Model).ModelName
 	reporter := helps.NewExecutorUsageReporter(ctx, e, targetName, auth)
@@ -211,11 +222,8 @@ func (e *GoogleUltraExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 // ExecuteStream performs a streaming SSE request against interactions:createPerUserQuota.
 func (e *GoogleUltraExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if opts.Alt == "responses/compact" {
-		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
-	}
-	if errPrev := helps.RejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {
-		return nil, errPrev
+	if errCompact := e.prepareCompactionHistory(ctx, &req, &opts); errCompact != nil {
+		return nil, errCompact
 	}
 	targetName := thinking.ParseSuffix(req.Model).ModelName
 	reporter := helps.NewExecutorUsageReporter(ctx, e, targetName, auth)
@@ -679,7 +687,8 @@ func (e *GoogleUltraExecutor) resolveGoogleUltraMonthlyRetryAfter(ctx context.Co
 		// shared async flight so the background goroutine never touches caller
 		// request state (such as a pooled *gin.Context).
 		usageHeaders := buildGoogleUltraUsageHeaders(auth, trimmedToken, clientVersion)
-		httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+		// 共享额度查询可能一直有等待者。仅限制这次 GET，不改变推理请求的超时。
+		httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, googleultra.TokenTimeout)
 		cacheKey := helps.GoogleUltraUsageCacheKey(authID, usageURL, credential)
 		fetch := func(flightCtx context.Context) (helps.GoogleUltraUsageQuota, bool, bool) {
 			return e.fetchGoogleUltraUsageQuota(flightCtx, httpClient, usageURL, usageHeaders)

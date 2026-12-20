@@ -74,6 +74,9 @@ type CopilotPhaseRequest struct {
 	Fields         []string `json:"fields,omitempty"`
 	Payload        []byte   `json:"payload,omitempty"`
 	Original       []byte   `json:"original,omitempty"`
+	// GrokToolNames optionally maps flattened wire names to their original names
+	// for this phase only. Omitted by older plugins and when no tool is renamed.
+	GrokToolNames map[string]string `json:"grok_tool_names,omitempty"`
 }
 
 type CopilotPhaseResponse struct {

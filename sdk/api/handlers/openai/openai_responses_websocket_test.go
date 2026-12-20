@@ -8914,3 +8914,13 @@ func TestForwardResponsesWebsocketDuplexErrorClassificationAfterResponseCreated(
 		}
 	})
 }
+
+func TestWebsocketTimelineRedactsCompactionResponse(t *testing.T) {
+	timeline := newInMemoryWebsocketTimelineLog()
+	payload := []byte(`{"type":"response.completed","response":{"output":[{"type":"compaction","encrypted_content":"cpa-ag-compact-v1:private-capsule"}]}}`)
+	original := bytes.Clone(payload)
+	timeline.Append("response", payload, time.Now())
+	if !bytes.Equal(original, payload) || strings.Contains(timeline.String(), "private-capsule") || !strings.Contains(timeline.String(), "REDACTED COMPACTION") {
+		t.Fatal("unexpected compaction response capture")
+	}
+}

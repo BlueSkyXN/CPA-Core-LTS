@@ -243,7 +243,16 @@ func (h *Host) callCopilotPhase(ctx context.Context, raw []byte) ([]byte, error)
 		result.MayWrite = helps.CopilotPayloadMayWrite(binding.cfg, req.Model, binding.requested, source, req.Protocol, binding.headers, sources, req.Fields...)
 	} else {
 		doc := ojson.NewDoc(req.Payload)
-		helps.ApplyPayloadConfigWithRequestDocSourceModels(binding.cfg, req.Model, req.Protocol, source, "", doc, req.Original, binding.requested, binding.path, binding.headers, []string{binding.auth.AuthKind()}, sources)
+		var resolveToolName func(string) string
+		if req.Protocol == translator.FormatOpenAIResponse.String() && len(req.GrokToolNames) > 0 {
+			resolveToolName = func(wire string) string {
+				if name := req.GrokToolNames[wire]; name != "" {
+					return name
+				}
+				return wire
+			}
+		}
+		helps.ApplyPayloadConfigWithRequestDocSourceModels(binding.cfg, copilot.Provider, req.Model, req.Protocol, source, "", doc, req.Original, binding.requested, binding.path, binding.headers, binding.auth.AuthKind(), sources, resolveToolName)
 		if out := doc.Bytes(); !bytes.Equal(out, req.Payload) {
 			result.Payload = out
 		}

@@ -48,7 +48,7 @@ func TestAntigravityCompactionRequiresCompleteSummary(t *testing.T) {
 					}))
 					defer server.Close()
 					executor := NewAntigravityExecutor(&config.Config{})
-					auth := &cliproxyauth.Auth{ID: "compaction-completion-test", Provider: "antigravity",
+					auth := &cliproxyauth.Auth{ID: t.Name(), Provider: "antigravity",
 						Metadata:   map[string]any{"access_token": "test-token", "expired": time.Now().Add(time.Hour).Format(time.RFC3339), "project_id": "test-project"},
 						Attributes: map[string]string{"base_url": server.URL}}
 					payload := []byte(`{"input":[{"role":"user","content":"synthetic history"},{"type":"compaction_trigger"}]}`)
@@ -57,6 +57,7 @@ func TestAntigravityCompactionRequiresCompleteSummary(t *testing.T) {
 						opts.Alt = "responses/compact"
 						payload = []byte(`{"input":[{"role":"user","content":"synthetic history"}]}`)
 					}
+					capture := registerIssue8223UsageCapture(t, auth.ID)
 					original := bytes.Clone(payload)
 					req := cliproxyexecutor.Request{Model: model, Payload: payload}
 					var result []byte
@@ -84,6 +85,10 @@ func TestAntigravityCompactionRequiresCompleteSummary(t *testing.T) {
 						var resp cliproxyexecutor.Response
 						resp, err = executor.Execute(context.Background(), auth, req, opts)
 						result = resp.Payload
+					}
+					record := waitIssue8223UsageRecord(t, capture)
+					if record.Failed != tc.wantError || (tc.wantError && record.Fail.StatusCode != http.StatusBadGateway) || record.Detail.TotalTokens != 17 {
+						t.Fatalf("summary usage: failed=%v status=%d tokens=%d", record.Failed, record.Fail.StatusCode, record.Detail.TotalTokens)
 					}
 					if !bytes.Equal(payload, original) {
 						t.Fatal("compaction mutated caller history")

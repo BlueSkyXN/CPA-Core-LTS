@@ -97,12 +97,11 @@ func (l *websocketTimelineLog) Append(eventType string, payload []byte, timestam
 	if l == nil || !l.enabled {
 		return
 	}
-	if strings.EqualFold(strings.TrimSpace(eventType), "request") {
-		if helps.HasResponsesCompactionItem(payload) || helps.HasResponsesCompactionTrigger(payload) {
-			payload = []byte(helps.RedactedCompactionBody)
-		} else {
-			payload = codexmetadata.RedactRequestBodyForLog(payload)
-		}
+	request := strings.EqualFold(strings.TrimSpace(eventType), "request")
+	if helps.ContainsCompactionCapsule(payload) || (request && helps.RequiresCompactionRedaction("", payload, nil)) {
+		payload = []byte(helps.RedactedCompactionBody)
+	} else if request {
+		payload = codexmetadata.RedactRequestBodyForLog(payload)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
