@@ -11,7 +11,7 @@ import (
 const (
 	pluginIdentifier      = "codebuddy"
 	pluginName            = "cpa-provider-codebuddy"
-	pluginVersion         = "0.2.5"
+	pluginVersion         = "0.2.6"
 	codeBuddyModel        = "hy3"
 	codeBuddyPreviewModel = "hy3-preview-agent"
 )
@@ -99,6 +99,7 @@ type registrationCapabilities struct {
 	ExecutorOutputFormats  []string                     `json:"executor_output_formats"`
 	ExecutionSessionCloser bool                         `json:"execution_session_closer"`
 	ManagementAPI          bool                         `json:"management_api"`
+	QuotaProvider          bool                         `json:"quota_provider"`
 }
 
 type identifierResponse struct {

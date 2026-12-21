@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/patquota"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -21,7 +22,7 @@ type pluginRuntime struct {
 	catalogCache   map[string]codeBuddyCatalogCacheEntry
 	catalogFlights map[string]*codeBuddyCatalogFlight
 	generation     uint64
-	summaryCache   map[string]codeBuddySummaryCacheEntry
+	summaryCache   map[string]*patquota.Entry[codeBuddySummary]
 }
 
 type activeExecution struct {
@@ -44,7 +45,7 @@ func newPluginRuntime(caller hostCaller) *pluginRuntime {
 		active:         make(map[string]*activeExecution),
 		catalogCache:   make(map[string]codeBuddyCatalogCacheEntry),
 		catalogFlights: make(map[string]*codeBuddyCatalogFlight),
-		summaryCache:   make(map[string]codeBuddySummaryCacheEntry),
+		summaryCache:   make(map[string]*patquota.Entry[codeBuddySummary]),
 	}
 }
 
@@ -63,7 +64,7 @@ func (r *pluginRuntime) configure(raw []byte) error {
 	r.config = cfg
 	r.generation++
 	r.catalogCache = make(map[string]codeBuddyCatalogCacheEntry)
-	r.summaryCache = make(map[string]codeBuddySummaryCacheEntry)
+	r.summaryCache = make(map[string]*patquota.Entry[codeBuddySummary])
 	r.accepting = true
 	r.mu.Unlock()
 	return nil
@@ -226,7 +227,7 @@ func (r *pluginRuntime) shutdown() {
 	r.mu.Lock()
 	r.generation++
 	r.catalogCache = make(map[string]codeBuddyCatalogCacheEntry)
-	r.summaryCache = make(map[string]codeBuddySummaryCacheEntry)
+	r.summaryCache = make(map[string]*patquota.Entry[codeBuddySummary])
 	r.mu.Unlock()
 }
 

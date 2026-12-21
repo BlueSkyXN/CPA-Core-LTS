@@ -176,8 +176,20 @@ func (r *pluginRuntime) dispatch(method string, raw []byte) ([]byte, error) {
 	case pluginabi.MethodPluginQuiesce, pluginabi.MethodPluginShutdown:
 		r.quiesce()
 		return okEnvelope(struct{}{})
-	case pluginabi.MethodAuthIdentifier, pluginabi.MethodExecutorIdentifier:
+	case pluginabi.MethodAuthIdentifier, pluginabi.MethodExecutorIdentifier, pluginabi.MethodQuotaIdentifier:
 		return okEnvelope(identifierResponse{Identifier: pluginIdentifier})
+	case pluginabi.MethodQuotaDescribe:
+		return okEnvelope(pluginapi.QuotaDescribeResponse{
+			SupportedProviders: []string{pluginIdentifier}, DisplayName: "Qoder", SupportsReset: false,
+		})
+	case pluginabi.MethodQuotaFetch:
+		resp, err := r.fetchQuota(raw)
+		if err != nil {
+			return nil, err
+		}
+		return okEnvelope(resp)
+	case pluginabi.MethodQuotaReset:
+		return nil, newPluginCallError("unsupported_operation", "Qoder quota is read-only", http.StatusNotImplemented, false)
 	case pluginabi.MethodAuthParse:
 		resp, errParse := parseAuthRequest(raw)
 		if errParse != nil {
@@ -288,6 +300,7 @@ func pluginRegistration() registration {
 			ExecutorModelScope:   pluginapi.ExecutorModelScopeOAuth,
 			ExecutorInputFormats: []string{"chat-completions"}, ExecutorOutputFormats: []string{"chat-completions"},
 			ManagementAPI: true,
+			QuotaProvider: true,
 		},
 	}
 }

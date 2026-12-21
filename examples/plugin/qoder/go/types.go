@@ -11,7 +11,7 @@ import (
 const (
 	pluginIdentifier     = "qoder"
 	pluginName           = "cpa-provider-qoder"
-	pluginVersion        = "0.3.4"
+	pluginVersion        = "0.3.5"
 	maxSSEFrameBytes     = 1024 * 1024
 	maxExecutorBodyBytes = 4 * 1024 * 1024
 )
@@ -89,6 +89,7 @@ type registrationCapabilities struct {
 	ExecutorInputFormats   []string                     `json:"executor_input_formats"`
 	ExecutorOutputFormats  []string                     `json:"executor_output_formats"`
 	ManagementAPI          bool                         `json:"management_api"`
+	QuotaProvider          bool                         `json:"quota_provider"`
 }
 
 type identifierResponse struct {

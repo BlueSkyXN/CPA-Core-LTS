@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/patquota"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -17,8 +18,9 @@ import (
 const qoderTestPAT = "pt-test-secret"
 
 type qoderSummaryFakeHost struct {
-	mu       sync.Mutex
-	requests []hostHTTPRequest
+	mu             sync.Mutex
+	requests       []hostHTTPRequest
+	exchangeStatus int
 }
 
 func (h *qoderSummaryFakeHost) Call(method string, payload any) (json.RawMessage, error) {
@@ -41,6 +43,9 @@ func (h *qoderSummaryFakeHost) Call(method string, payload any) (json.RawMessage
 		h.mu.Lock()
 		h.requests = append(h.requests, req)
 		h.mu.Unlock()
+		if h.exchangeStatus != 0 && strings.HasSuffix(req.URL, "/jobToken/exchange") {
+			return json.Marshal(hostHTTPResponse{StatusCode: h.exchangeStatus, Body: []byte(`{}`)})
+		}
 		return qoderFakeHTTPResponse(req.URL)
 	default:
 		return nil, errors.New("unexpected host callback")
@@ -102,6 +107,23 @@ func TestQoderManagementSummaryUsesPATAndCache(t *testing.T) {
 	if errSecond != nil || !bytes.Contains(second.Body, []byte(`"cached":true`)) {
 		t.Fatalf("cached summary = %s, err=%v", second.Body, errSecond)
 	}
+	stored, _ := json.Marshal(qoderAuth{Type: "qoder", AuthMode: "pat", PAT: qoderTestPAT})
+	req := patquota.FetchRequest{QuotaFetchRequest: pluginapi.QuotaFetchRequest{
+		AuthIndex: "qoder-index", Provider: "qoder", StorageJSON: stored,
+	}, HostCallbackID: "quota-callback"}
+	payload, _ := json.Marshal(req)
+	result, err := runtime.dispatch(pluginabi.MethodQuotaFetch, payload)
+	if err != nil || !bytes.Contains(result, []byte("751.25")) || bytes.Contains(result, []byte(qoderTestPAT)) || bytes.Contains(result, []byte("qoder-user-1")) {
+		t.Fatal("standard quota failed or exposed account details")
+	}
+	req.Provider = "another-provider"
+	payload, _ = json.Marshal(req)
+	if _, err = runtime.fetchQuota(payload); err == nil {
+		t.Fatal("mismatched provider accepted")
+	}
+	if _, err = runtime.dispatch(pluginabi.MethodQuotaReset, nil); err == nil {
+		t.Fatal("provider quota must be read-only")
+	}
 	host.mu.Lock()
 	requestCount := len(host.requests)
 	host.mu.Unlock()
@@ -114,6 +136,12 @@ func TestQoderManagementSummaryUsesPATAndCache(t *testing.T) {
 }
 
 func TestQoderQuotaPreservesExactValues(t *testing.T) {
+	for _, raw := range []string{`{"dedicatedResourcePackages":[]}`, `{"userQuota":{"available":false,"remaining":10,"total":10}}`} {
+		q := parseQoderQuota([]byte(raw))
+		if q.Code != "no_active_packages" || q.Remaining != nil || q.RemainingExact != "" {
+			t.Fatal("no active packages became an actual zero")
+		}
+	}
 	if quota := parseQoderQuota([]byte(`{"status":"ok"}`)); quota.Status != "upstream_error" || quota.Code != "quota_fields_missing" {
 		t.Fatalf("quota without recognized fields = %#v", quota)
 	}
@@ -148,11 +176,24 @@ func TestQoderQuotaExcludesUnavailableHistoricalPackagesFromCurrentTotals(t *tes
 	}
 }
 
+func TestQoderQuotaExchangeErrors(t *testing.T) {
+	for code, expected := range map[int]string{401: "auth_rejected", 429: "rate_limited", 503: "upstream_error"} {
+		host := &qoderSummaryFakeHost{exchangeStatus: code}
+		r := newPluginRuntime(host)
+		r.config.OpenAPIEndpoint = "https://openapi.example.test"
+		auth := qoderAuth{Type: pluginIdentifier, AuthMode: "pat", PAT: qoderTestPAT}
+		summary := r.loadSummary(auth, "fixture", "callback", true)
+		if summary.Quota.Status != expected || summary.Account.Status != expected || len(host.requests) != 1 {
+			t.Fatalf("exchange %d: account=%s quota=%s calls=%d, expected %s and one call", code, summary.Account.Status, summary.Quota.Status, len(host.requests), expected)
+		}
+	}
+}
+
 func TestQoderLegacyCredentialSummaryDoesNotExchange(t *testing.T) {
 	host := &qoderSummaryFakeHost{}
 	runtime := newPluginRuntime(host)
 	runtime.config = pluginConfig{OpenAPIEndpoint: "https://openapi.example.test", OpenAPIUserAgent: "qoder/1.1.40"}
-	summary := runtime.qoderSummary(qoderAuth{AuthMode: "pat", AccessToken: "legacy-bearer"}, "management-callback")
+	summary := runtime.qoderSummary(runtime.loadedConfig(), qoderAuth{AuthMode: "pat", AccessToken: "legacy-bearer"}, "management-callback")
 	if summary.Credential.Kind != "pat" || summary.Account.Status != "unsupported" || summary.Plan == nil || summary.Plan.Status != "unsupported" || summary.Quota.Status != "unsupported" {
 		t.Fatalf("legacy credential summary = %#v", summary)
 	}

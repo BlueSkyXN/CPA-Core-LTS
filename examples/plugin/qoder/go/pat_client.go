@@ -12,10 +12,7 @@ import (
 	"time"
 )
 
-const (
-	qoderSummaryCacheTTL = time.Minute
-	maxQoderAccountBody  = 256 * 1024
-)
+const maxQoderAccountBody = 256 * 1024
 
 type qoderTokenState struct {
 	Source       string
@@ -27,11 +24,6 @@ type qoderTokenState struct {
 type qoderTokenCacheEntry struct {
 	FetchedAt time.Time
 	State     qoderTokenState
-}
-
-type qoderSummaryCacheEntry struct {
-	FetchedAt time.Time
-	Summary   qoderSummary
 }
 
 type qoderSummary struct {
@@ -104,8 +96,7 @@ type qoderQuotaPackage struct {
 	ExpiresAt      string   `json:"expires_at,omitempty"`
 }
 
-func (r *pluginRuntime) qoderSummary(auth qoderAuth, callbackID string) qoderSummary {
-	cfg := r.loadedConfig()
+func (r *pluginRuntime) qoderSummary(cfg pluginConfig, auth qoderAuth, callbackID string) qoderSummary {
 	result := qoderSummary{
 		Provider:   pluginIdentifier,
 		Credential: qoderCredentialSummary{Kind: qoderCredentialKind(auth), Fingerprint: qoderCredentialFingerprint(auth)},
@@ -128,27 +119,23 @@ func (r *pluginRuntime) qoderSummary(auth qoderAuth, callbackID string) qoderSum
 		result.Quota = qoderQuotaSummary{Status: "upstream_error", Code: "host_callback_missing"}
 		return result
 	}
-	state, errToken := r.qoderToken(auth, callbackID)
+	state, errToken := r.cachedPATToken(auth, callbackID, cfg, "")
 	if errToken != nil {
-		result.Account = qoderAccountSummary{Status: "auth_rejected", Code: "pat_exchange_failed"}
-		result.Plan = &qoderPlanSummary{Status: "auth_rejected", Code: "pat_exchange_failed"}
-		result.Quota = qoderQuotaSummary{Status: "auth_rejected", Code: "pat_exchange_failed"}
+		status := qoderStatusForHTTP(tokenErrorStatus(errToken))
+		result.Account = qoderAccountSummary{Status: status, Code: "pat_exchange_failed"}
+		result.Plan = &qoderPlanSummary{Status: status, Code: "pat_exchange_failed"}
+		result.Quota = qoderQuotaSummary{Status: status, Code: "pat_exchange_failed"}
 		return result
 	}
 
-	if status, raw := r.qoderJSONWithRefresh(auth, callbackID, &state, "/api/v1/userinfo"); status == http.StatusOK {
-		result.Account = parseQoderAccount(raw)
-	} else {
-		result.Account = qoderComponentError(status, "userinfo")
-	}
-	if status, raw := r.qoderJSONWithRefresh(auth, callbackID, &state, "/api/v2/user/plan"); status == http.StatusOK {
+	if status, raw := r.qoderJSONWithRefresh(cfg, auth, callbackID, &state, "/api/v2/user/plan"); status == http.StatusOK {
 		plan := parseQoderPlan(raw)
 		result.Plan = &plan
 	} else {
 		plan := qoderPlanComponentError(status, "plan")
 		result.Plan = &plan
 	}
-	if status, raw := r.qoderJSONWithRefresh(auth, callbackID, &state, "/api/v2/quota/usage"); status == http.StatusOK {
+	if status, raw := r.qoderJSONWithRefresh(cfg, auth, callbackID, &state, "/api/v2/quota/usage"); status == http.StatusOK {
 		result.Quota = parseQoderQuota(raw)
 	} else {
 		result.Quota = qoderQuotaComponentError(status, "quota")
@@ -156,29 +143,24 @@ func (r *pluginRuntime) qoderSummary(auth qoderAuth, callbackID string) qoderSum
 	return result
 }
 
-func (r *pluginRuntime) qoderToken(auth qoderAuth, callbackID string) (qoderTokenState, error) {
-	if !auth.isPAT() {
-		return qoderTokenState{}, fmt.Errorf("Qoder summary requires a pt- PAT")
+func tokenErrorStatus(err error) int {
+	if call, ok := err.(*pluginCallError); ok && call.statusCode != 0 {
+		return call.statusCode
 	}
-	return r.cachedPATToken(auth, callbackID, r.loadedConfig(), "")
+	return http.StatusBadGateway
 }
 
-func (r *pluginRuntime) qoderJSONWithRefresh(auth qoderAuth, callbackID string, state *qoderTokenState, path string) (int, []byte) {
-	status, raw := r.qoderJSON(callbackID, state.Token, path)
+func (r *pluginRuntime) qoderJSONWithRefresh(cfg pluginConfig, auth qoderAuth, callbackID string, state *qoderTokenState, path string) (int, []byte) {
+	status, raw := r.qoderJSON(cfg, callbackID, state.Token, path)
 	if !qoderAuthRejected(status, raw) {
 		return status, raw
 	}
-	refreshed, errRefresh := r.qoderRefreshOrExchange(auth, callbackID, *state)
+	refreshed, errRefresh := r.cachedPATToken(auth, callbackID, cfg, state.Token)
 	if errRefresh != nil {
-		return status, raw
+		return tokenErrorStatus(errRefresh), nil
 	}
 	*state = refreshed
-	status, raw = r.qoderJSON(callbackID, state.Token, path)
-	return status, raw
-}
-
-func (r *pluginRuntime) qoderRefreshOrExchange(auth qoderAuth, callbackID string, state qoderTokenState) (qoderTokenState, error) {
-	return r.cachedPATToken(auth, callbackID, r.loadedConfig(), state.Token)
+	return r.qoderJSON(cfg, callbackID, state.Token, path)
 }
 
 func (r *pluginRuntime) qoderTokenRequest(source, refreshToken, callbackID, path string, body map[string]string) (qoderTokenState, error) {
@@ -238,8 +220,7 @@ func (r *pluginRuntime) qoderTokenRequestWithConfig(cfg pluginConfig, source, ca
 	}, nil
 }
 
-func (r *pluginRuntime) qoderJSON(callbackID, token, path string) (int, []byte) {
-	cfg := r.loadedConfig()
+func (r *pluginRuntime) qoderJSON(cfg pluginConfig, callbackID, token, path string) (int, []byte) {
 	headers := make(http.Header)
 	headers.Set("Accept", "application/json")
 	headers.Set("Authorization", "Bearer "+token)
@@ -331,15 +312,6 @@ func parseQoderQuota(raw []byte) qoderQuotaSummary {
 			result.Packages = append(result.Packages, parseQoderQuotaPackage(name, item))
 		}
 	}
-	if len(result.Packages) == 0 {
-		result.Total = floatPointer(0)
-		result.TotalExact = "0"
-		result.Used = floatPointer(0)
-		result.UsedExact = "0"
-		result.Remaining = floatPointer(0)
-		result.RemainingExact = "0"
-		return result
-	}
 	return aggregateQoderQuota(result)
 }
 
@@ -367,11 +339,14 @@ func parseQoderQuotaPackage(name string, value map[string]any) qoderQuotaPackage
 }
 
 func aggregateQoderQuota(result qoderQuotaSummary) qoderQuotaSummary {
-	unit := firstNonEmpty(result.Packages[0].Unit, "credits")
+	var unit string
 	totals, used, remaining := make([]string, 0), make([]string, 0), make([]string, 0)
 	for _, item := range result.Packages {
 		if !qoderQuotaPackageContributes(item) {
 			continue
+		}
+		if unit == "" {
+			unit = firstNonEmpty(item.Unit, "credits")
 		}
 		if !strings.EqualFold(firstNonEmpty(item.Unit, "credits"), unit) || item.TotalExact == "" || item.UsedExact == "" || item.RemainingExact == "" {
 			result.Status = "partial"
@@ -384,13 +359,8 @@ func aggregateQoderQuota(result qoderQuotaSummary) qoderQuotaSummary {
 		remaining = append(remaining, item.RemainingExact)
 	}
 	if len(totals) == 0 {
-		result.Unit = unit
-		result.Total = floatPointer(0)
-		result.TotalExact = "0"
-		result.Used = floatPointer(0)
-		result.UsedExact = "0"
-		result.Remaining = floatPointer(0)
-		result.RemainingExact = "0"
+		result.Status = "unsupported"
+		result.Code = "no_active_packages"
 		return result
 	}
 	var ok bool
@@ -707,10 +677,6 @@ func approximateQoderPointer(value string) *float64 {
 		return nil
 	}
 	return &parsed
-}
-
-func floatPointer(value float64) *float64 {
-	return &value
 }
 
 func qoderCredentialFingerprint(auth qoderAuth) string {

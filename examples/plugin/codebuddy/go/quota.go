@@ -8,6 +8,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/patquota"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 type codeBuddyQuota struct {
@@ -38,6 +41,35 @@ type codeBuddyQuotaPackage struct {
 	RemainingExact string   `json:"remaining_exact,omitempty"`
 	CycleStart     string   `json:"cycle_start,omitempty"`
 	CycleEnd       string   `json:"cycle_end,omitempty"`
+	ResetTime      string   `json:"-"`
+}
+
+func (r *pluginRuntime) fetchQuota(raw []byte) (pluginapi.QuotaFetchResponse, error) {
+	var req patquota.FetchRequest
+	if decodeRequest(raw, &req) != nil || !req.ValidFor(pluginIdentifier) {
+		return pluginapi.QuotaFetchResponse{}, newPluginCallError("invalid_request", "Invalid CodeBuddy quota request", http.StatusBadRequest, false)
+	}
+	auth, err := parseStoredAuth(req.StorageJSON)
+	if err != nil {
+		return pluginapi.QuotaFetchResponse{}, newPluginCallError("invalid_auth", "Invalid CodeBuddy credential", http.StatusBadRequest, false)
+	}
+	s := r.loadSummary(auth, req.AuthIndex, req.HostCallbackID, false)
+	q := s.Quota
+	var plan string
+	if s.Plan != nil && s.Plan.Status == "available" {
+		plan = s.Plan.Name
+	}
+	response, failure := patquota.Response(q.Status, plan, q.Unit, q.Total, q.Used, q.Remaining)
+	if failure != "" {
+		if q.Code == "no_personal_resources" {
+			failure = "no_personal_resources"
+		}
+		return response, newPluginCallError("quota_"+failure, "CodeBuddy quota: "+failure, http.StatusBadGateway, failure == "rate_limited" || failure == "upstream_error")
+	}
+	for _, pkg := range q.Packages {
+		patquota.AddPackage(&response, "CodeBuddy", pkg.Name, pkg.ResetTime, pkg.Total, pkg.Remaining)
+	}
+	return response, nil
 }
 
 func (r *pluginRuntime) codeBuddyQuotaSummary(auth codeBuddyAuth, callbackID string) (result codeBuddyQuota) {
@@ -48,6 +80,9 @@ func (r *pluginRuntime) codeBuddyQuotaSummary(auth codeBuddyAuth, callbackID str
 	personal := r.fetchPersonalResources(auth, callbackID)
 	if enterprise.Status == "available" {
 		enterprise.Packages = append(personal.Packages, enterprise.Packages...)
+		if personal.Status == "available" && !strings.EqualFold(enterprise.Unit, personal.Unit) {
+			return codeBuddyQuota{Status: "partial", Code: "mixed_units", Packages: enterprise.Packages}
+		}
 		if personal.Status == "available" && personal.TotalExact != "" {
 			// 个人资源包与企业周期额度单位一致（credits）时合并总量；否则只并列展示。
 			if mergedTotal, ok := sumExactDecimals([]string{enterprise.TotalExact, personal.TotalExact}); ok {
@@ -142,6 +177,7 @@ func (r *pluginRuntime) fetchEnterpriseUsage(auth codeBuddyAuth, callbackID stri
 		RemainingExact: remaining,
 		CycleStart:     stringValue(data, "cycleStartTime", "cycle_start_time"),
 		CycleEnd:       stringValue(data, "cycleEndTime", "cycle_end_time"),
+		ResetTime:      stringValue(data, "cycleResetTime", "cycle_reset_time"),
 	}
 	return codeBuddyQuota{
 		Status: "available",

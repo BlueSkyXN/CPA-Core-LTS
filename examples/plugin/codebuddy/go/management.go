@@ -9,11 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/patquota"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
-
-const codeBuddySummaryCacheTTL = time.Minute
 
 type codeBuddySummary struct {
 	Provider   string            `json:"provider"`
@@ -79,11 +78,6 @@ type summaryPlan struct {
 	CycleEnd   string `json:"cycle_end,omitempty"`
 }
 
-type codeBuddySummaryCacheEntry struct {
-	FetchedAt time.Time
-	Summary   codeBuddySummary
-}
-
 func (r *pluginRuntime) handleManagement(raw []byte) (pluginapi.ManagementResponse, error) {
 	var req rpcManagementRequest
 	if errDecode := decodeRequest(raw, &req); errDecode != nil {
@@ -111,17 +105,7 @@ func (r *pluginRuntime) handleManagement(raw []byte) (pluginapi.ManagementRespon
 		return managementJSONResponse(http.StatusBadRequest, map[string]any{"error": "invalid_auth"}), nil
 	}
 
-	r.mu.Lock()
-	cfg, generation := r.config, r.generation
-	cacheKey := fmt.Sprintf("%d:%s", generation, codeBuddySummaryCacheKey(auth, cfg, authIndex))
-	cached, okCached := r.summaryCache[cacheKey]
-	r.mu.Unlock()
-	if okCached && time.Since(cached.FetchedAt) < codeBuddySummaryCacheTTL {
-		result := cloneCodeBuddySummary(cached.Summary)
-		result.Cached = true
-		return managementJSONResponse(http.StatusOK, result), nil
-	}
-
+	result := r.loadSummary(auth, authIndex, req.HostCallbackID, true)
 	name := strings.TrimSpace(authFile.Name)
 	label := auth.Label
 	if runtimeInfo, errRuntime := callHostAuthGetRuntime(r.caller, authIndex); errRuntime == nil {
@@ -139,22 +123,49 @@ func (r *pluginRuntime) handleManagement(raw []byte) (pluginapi.ManagementRespon
 		label = authLabelForDisplay(authFile.JSON)
 	}
 
-	result := codeBuddySummary{
-		Provider:  pluginIdentifier,
-		AuthIndex: authIndex,
-		Name:      name,
-		Label:     label,
-		Credential: summaryCredential{
-			Kind:        codeBuddyCredentialKind(auth),
-			Fingerprint: codeBuddyCredentialFingerprint(auth),
-		},
-		Account:   summaryAccount{Status: "fallback", Source: "auth_label"},
-		Plan:      &summaryPlan{Status: "unknown", Code: "plan_not_verified"},
-		Quota:     r.codeBuddyQuotaSummary(auth, req.HostCallbackID),
-		UpdatedAt: time.Now().UTC(),
-	}
+	result.Name, result.Label = name, label
+	return managementJSONResponse(http.StatusOK, result), nil
+}
 
-	if catalog, errCatalog := r.catalogForAuth(auth, req.HostCallbackID); errCatalog == nil {
+func (r *pluginRuntime) loadSummary(auth codeBuddyAuth, authIndex, callbackID string, includeDetails bool) codeBuddySummary {
+	r.mu.Lock()
+	cfg := r.config
+	key := codeBuddySummaryCacheKey(auth, cfg, authIndex)
+	entry := r.summaryCache[key]
+	if entry == nil {
+		entry = &patquota.Entry[codeBuddySummary]{}
+		r.summaryCache[key] = entry
+	}
+	r.mu.Unlock()
+
+	var details func(*codeBuddySummary)
+	if includeDetails {
+		details = func(result *codeBuddySummary) {
+			r.loadAccountDetails(result, auth, callbackID, cfg)
+		}
+	}
+	result, cached := entry.Load(func() codeBuddySummary {
+		s := codeBuddySummary{
+			Provider: pluginIdentifier, AuthIndex: authIndex,
+			Credential: summaryCredential{Kind: codeBuddyCredentialKind(auth), Fingerprint: codeBuddyCredentialFingerprint(auth)},
+			Account:    summaryAccount{Status: "fallback", Source: "auth_label"},
+			Plan:       &summaryPlan{Status: "unknown", Code: "plan_not_verified"},
+			Quota:      r.codeBuddyQuotaSummary(auth, callbackID),
+			UpdatedAt:  time.Now().UTC(),
+		}
+		if cfg.PaymentTypeEndpoint != "" {
+			if plan := r.fetchPaymentType(auth, callbackID); plan.Status != "unknown" {
+				s.Plan = plan
+			}
+		}
+		return s
+	}, details)
+	result.Cached = cached
+	return result
+}
+
+func (r *pluginRuntime) loadAccountDetails(result *codeBuddySummary, auth codeBuddyAuth, callbackID string, cfg pluginConfig) {
+	if catalog, errCatalog := r.catalogForAuth(auth, callbackID); errCatalog == nil {
 		status := "available"
 		if catalog.Stale {
 			status = "stale"
@@ -170,25 +181,10 @@ func (r *pluginRuntime) handleManagement(raw []byte) (pluginapi.ManagementRespon
 		}
 	}
 	if cfg.AccountEndpoint != "" {
-		if account := r.fetchCodeBuddyAccount(auth, req.HostCallbackID); account.Status == "available" {
+		if account := r.fetchCodeBuddyAccount(auth, callbackID); account.Status == "available" {
 			result.Account = account
 		}
 	}
-	if cfg.PaymentTypeEndpoint != "" {
-		if plan := r.fetchPaymentType(auth, req.HostCallbackID); plan.Status != "unknown" {
-			result.Plan = plan
-		}
-	}
-
-	r.mu.Lock()
-	if r.summaryCache == nil {
-		r.summaryCache = make(map[string]codeBuddySummaryCacheEntry)
-	}
-	if r.generation == generation {
-		r.summaryCache[cacheKey] = codeBuddySummaryCacheEntry{FetchedAt: time.Now(), Summary: cloneCodeBuddySummary(result)}
-	}
-	r.mu.Unlock()
-	return managementJSONResponse(http.StatusOK, result), nil
 }
 
 func managementJSONResponse(status int, value any) pluginapi.ManagementResponse {

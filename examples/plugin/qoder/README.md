@@ -135,6 +135,14 @@ ignored.
 
 ## Read-only account, plan and quota Summary
 
+Starting with 0.3.5, the plugin supports `POST /v8/management/plugins/{id}/quota`.
+Use the credential's `quota_plugin_id` for the path and its `auth_index` in
+the JSON body. This read-only route returns the plan and active package
+balances. Summary shares the one-minute billing cache and adds account
+identity, exact decimals and historical grants. When no package is active,
+Summary reports `no_active_packages` and the standard route reports an
+unavailable balance. A confirmed zero remaining balance is returned as zero.
+
 The plugin registers:
 
 ```text

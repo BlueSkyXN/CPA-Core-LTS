@@ -115,6 +115,14 @@ catalog outage never substitutes the static `hy3` or
 
 ## Read-only account and quota Summary
 
+Starting with 0.2.6, the plugin supports the standard read-only quota API.
+Use the credential's `quota_plugin_id` for `POST /v8/management/plugins/{id}/quota`
+and pass its `auth_index` in the JSON body. The response includes the plan,
+total, used and remaining credits, and package balances as fractions. A
+missing package or incomplete total is distinct from zero remaining credits.
+The standard route shares a one-minute billing cache with Summary. Only
+Summary loads account identity and catalog details.
+
 The plugin registers:
 
 ```text
@@ -212,14 +220,7 @@ readiness 检查本地配置和凭据格式；远端目录可通过刷新模型�
 
 ## 企业账号与后续 OAuth
 
-PAT/API Key 模式没有网页 Cookie 会话，不能假定有企业余额查询权限。当前版本
-**尚未实现原生 OAuth 登录和企业额度查询**；企业账号的 Key 不会因此被禁用、改写
-为个人账号或自动切换到另一凭证。个人资源查询失败与推理权限分开处理。
-
-下一步先验证现有 CLI Key 对企业成员额度接口的权限，并核对成员 UID、enterpriseId
-和计费范围。确需登录 Token 时，再在同一个 `codebuddy` Provider 下增加显式 OAuth
-模式。企业与个人模式需明确绑定，企业接口 401/403 不能自动降级到个人额度或切换
-计费账号。
+PAT/API Key 可查询供应商授权的企业成员额度。查询使用所选账号，不切换推理凭证或计费身份。企业成员额度与公司总池的范围不同。原生 OAuth 登录尚未实现。
 实现范围和验收条件见 [PAT Provider 指南](../../../docs/lts/pat-providers.md)。
 
 本地动态库到 Core 的统计回归：在仓库根运行
