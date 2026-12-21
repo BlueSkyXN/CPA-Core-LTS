@@ -62,7 +62,6 @@ func CodexClientModelThinkingLevels(slug string) []string {
 
 // loadCodexClientModelsFromBytes reports whether registered Codex models need refreshing.
 func loadCodexClientModelsFromBytes(data []byte, source string) (bool, error) {
-	data = mergeGuardCodexClientModels(data)
 	if err := validateCodexClientModelsForLTS(data); err != nil {
 		return false, fmt.Errorf("%s: %w", source, err)
 	}

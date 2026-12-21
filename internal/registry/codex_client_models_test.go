@@ -262,7 +262,7 @@ func TestLoadCodexClientModelsRejectsInvalidWithoutReplacing(t *testing.T) {
 		t.Fatalf("load valid catalog: %v", err)
 	}
 	beforeInvalid, revision := GetCodexClientModelsSnapshot()
-	if revision != initialRevision+1 || !slices.Equal(beforeInvalid, mergeGuardCodexClientModels(valid)) {
+	if revision != initialRevision+1 || !slices.Equal(beforeInvalid, valid) {
 		t.Fatal("valid client catalog was not published")
 	}
 
