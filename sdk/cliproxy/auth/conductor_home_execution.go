@@ -439,7 +439,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				selection.End("attempt_canceled")
 				return cliproxyexecutor.Response{}, errCtx
 			}
-			admittedCtx, errAdmission := admitExecutorExecution(execCtx, selection.Executor, preparedAuth, execReq, execOpts)
+			admittedCtx, errAdmission := m.admitCheckedExecutor(execCtx, selection.Executor, preparedAuth, execReq, execOpts)
 			if errAdmission != nil {
 				m.releasePreDispatchSelection(preparedAuth, selection.Provider, resultModel, execOpts)
 				if errCtx := execCtx.Err(); errCtx != nil {

@@ -291,7 +291,7 @@ func (m *Manager) codexModelFallbackEnabled(providers []string) bool {
 		return false
 	}
 	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
-	return cfg != nil && cfg.Codex.ModelFallback.Effective().Enabled
+	return cfg != nil && (cfg.Codex.ModelFallback.Enabled || (cfg.Codex.LunaReserve.Enabled && cfg.Codex.LunaReserve.AutoFallback && !cfg.Home.Enabled))
 }
 
 func withCodexModelFallbackRequestBudget(opts cliproxyexecutor.Options, stream bool) cliproxyexecutor.Options {

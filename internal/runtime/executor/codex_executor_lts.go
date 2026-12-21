@@ -174,7 +174,11 @@ func ClassifyCodexUpstreamError(statusCode int, body []byte, now time.Time) Code
 		classification.ModelFallbackReason = config.CodexModelFallbackTriggerCapacity
 	} else if isCodexUsageLimitError(body) {
 		classification.HTTPStatus = http.StatusTooManyRequests
-		classification.ModelFallbackReason = config.CodexModelFallbackTriggerUsageLimit
+		// Billing and subscription-sharing codes take precedence over the
+		// generic usage-limit envelope and block every bucket on the account.
+		if !isCodexAccountQuotaError(body) {
+			classification.ModelFallbackReason = config.CodexModelFallbackTriggerUsageLimit
+		}
 	}
 	classification.RetryAfter = parseCodexRetryAfter(classification.HTTPStatus, body, now)
 	classification.RequestInvalid = isCodexRequestInvalidError(classification.HTTPStatus, body)

@@ -309,7 +309,7 @@ func (m *Manager) admitFlowExecution(ctx context.Context, executor ProviderExecu
 		if !allowed {
 			return ctx, wrapRequestStopError(&flowcontrol.Error{Code: "flow_control_target_changed"})
 		}
-		return admitExecutorExecution(ctx, executor, auth, req, opts)
+		return m.admitCheckedExecutor(ctx, executor, auth, req, opts)
 	}
 	if auth == nil {
 		return ctx, wrapRequestStopError(&flowcontrol.Error{Code: "flow_control_target_changed"})
@@ -377,7 +377,7 @@ func (m *Manager) admitFlowExecution(ctx context.Context, executor ProviderExecu
 	if err := m.checkResourceExecution(ctx, auth, req, opts); err != nil {
 		return ctx, err
 	}
-	admitted, err := admitExecutorExecution(ctx, executor, auth, req, opts)
+	admitted, err := m.admitCheckedExecutor(ctx, executor, auth, req, opts)
 	if err != nil {
 		p.CancelBeforeDispatch()
 		return admitted, err

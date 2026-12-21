@@ -96,7 +96,7 @@ func (m *Manager) codexModelFallbackPlan(providers []string, req cliproxyexecuto
 		return internalconfig.EffectiveCodexModelFallbackConfig{}, "", nil, false
 	}
 	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
-	if cfg == nil {
+	if cfg == nil || (!cfg.Codex.ModelFallback.Enabled && !(cfg.Codex.LunaReserve.Enabled && cfg.Codex.LunaReserve.AutoFallback)) {
 		return internalconfig.EffectiveCodexModelFallbackConfig{}, "", nil, false
 	}
 	effective := cfg.Codex.ModelFallback.Effective()
@@ -105,15 +105,17 @@ func (m *Manager) codexModelFallbackPlan(providers []string, req cliproxyexecuto
 		sourceModel = strings.TrimSpace(req.Model)
 	}
 	confirmedUsageLimit := m.codexModelHasConfirmedUsageLimitCooldown(sourceModel, opts)
-	reason := modelFallbackReasonFromError(err)
+	typedReason := modelFallbackReasonFromError(err)
+	reason := typedReason
 	if reason == "" && confirmedUsageLimit {
 		reason = internalconfig.CodexModelFallbackTriggerUsageLimit
 	}
-	if reason == "" || !effective.AllowsTrigger(reason) {
+	if reason == "" || isLunaReserveModel(sourceModel) {
 		return effective, reason, nil, false
 	}
 	targets := effective.TargetsFor(sourceModel, reason)
-	if confirmedUsageLimit && reason == internalconfig.CodexModelFallbackTriggerUsageLimit {
+	confirmed := confirmedUsageLimit && reason == internalconfig.CodexModelFallbackTriggerUsageLimit
+	if confirmed && effective.AllowsTrigger(reason) {
 		targets = append(targets, effective.GlobalTargets...)
 	}
 	seen := map[string]struct{}{strings.ToLower(sourceModel): {}}
@@ -125,7 +127,7 @@ func (m *Manager) codexModelFallbackPlan(providers []string, req cliproxyexecuto
 			base = target
 		}
 		key := strings.ToLower(base)
-		if target == "" {
+		if target == "" || isLunaReserveModel(base) {
 			continue
 		}
 		if _, ok := seen[key]; ok {
@@ -133,6 +135,12 @@ func (m *Manager) codexModelFallbackPlan(providers []string, req cliproxyexecuto
 		}
 		seen[key] = struct{}{}
 		filtered = append(filtered, target)
+	}
+	// Reserve always runs last, even if a generic mapping names it earlier.
+	if confirmed && cfg.Codex.LunaReserve.Enabled && cfg.Codex.LunaReserve.AutoFallback &&
+		(typedReason == internalconfig.CodexModelFallbackTriggerUsageLimit || isCodexModelFallbackZeroDispatchError(err)) {
+		prefix := sourceModel[:strings.LastIndexByte(sourceModel, '/')+1]
+		filtered = append(filtered, prefix+CodexLunaReserveModel)
 	}
 	if len(filtered) == 0 {
 		return effective, reason, nil, false

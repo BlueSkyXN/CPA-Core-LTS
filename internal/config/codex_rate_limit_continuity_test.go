@@ -53,3 +53,23 @@ codex:
 		t.Fatalf("Effective() = %+v", effective)
 	}
 }
+
+func TestLunaReserveConfigLayouts(t *testing.T) {
+	for _, body := range []string{
+		"codex:\n  luna-reserve: {enabled: true, auto-fallback: true}\n",
+		"upstream:\n  codex:\n    luna-reserve: {enabled: true, auto-fallback: true}\n",
+		"oauth:\n  providers:\n    codex:\n      luna-reserve: {enabled: true, auto-fallback: true}\n",
+	} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadConfigOptional(path, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.Codex.LunaReserve.Enabled || !cfg.Codex.LunaReserve.AutoFallback {
+			t.Fatalf("lost reserve options in %s", body)
+		}
+	}
+}

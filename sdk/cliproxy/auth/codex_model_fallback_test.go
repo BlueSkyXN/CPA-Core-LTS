@@ -1043,16 +1043,12 @@ func TestManagerExecuteCodexModelFallbackContextResetContinuesOrderedTargetsWith
 	manager.codexRateLimitContinuity.mu.Lock()
 	stateA := manager.codexRateLimitContinuity.states[codexRateLimitContinuityKey{authID: "fallback-target-a", model: "gpt-target-a"}]
 	stateB := manager.codexRateLimitContinuity.states[codexRateLimitContinuityKey{authID: "fallback-target-b", model: "gpt-target-b"}]
-	leaseB := time.Time{}
-	if stateB != nil {
-		leaseB = stateB.establishedSessions["execution:"+sessionID]
-	}
 	manager.codexRateLimitContinuity.mu.Unlock()
-	if stateA == nil || stateA.phase != codexRateLimitContinuityFreshBlocked {
-		t.Fatalf("target A continuity state = %+v, want FreshBlocked", stateA)
+	if stateA == nil || stateA.phase != codexRateLimitContinuityConfirmedCooldown {
+		t.Fatalf("target A continuity state = %+v, want ConfirmedCooldown", stateA)
 	}
-	if stateB == nil || stateB.phase != codexRateLimitContinuityHealthy || leaseB.IsZero() {
-		t.Fatalf("target B continuity state = %+v lease=%v, want Healthy established", stateB, leaseB)
+	if stateB == nil || stateB.phase != codexRateLimitContinuityHealthy || len(stateB.inFlight) != 0 {
+		t.Fatalf("target B continuity state = %+v, want Healthy without pending attempts", stateB)
 	}
 }
 

@@ -177,6 +177,26 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 
 		models = coreauth.CodexModelsForPlan(a.Attributes["plan_type"],
 			registry.GetCodexProModels, registry.GetCodexPlusModels, registry.GetCodexTeamModels, registry.GetCodexFreeModels)
+		// Keep the opt-in boundary even when a catalog refresh adds Reserve.
+		// Registration only makes the route discoverable. The manager checks
+		// the selected account's current entitlement before inference.
+		addReserve := cfg != nil && !cfg.Home.Enabled && cfg.Codex.LunaReserve.Enabled && coreauth.CodexLunaReserveCandidate(a)
+		for i, model := range models {
+			if model != nil && strings.EqualFold(model.ID, coreauth.CodexLunaReserveModel) {
+				if !addReserve {
+					models = append(models[:i:i], models[i+1:]...)
+				}
+				addReserve = false
+				break
+			}
+		}
+		if addReserve {
+			models = append(models, &registry.ModelInfo{
+				ID: coreauth.CodexLunaReserveModel, Object: "model", Type: "openai", OwnedBy: "openai",
+				DisplayName: "GPT-Reserve", SupportedParameters: []string{"tools"},
+				Thinking: &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh", "max"}},
+			})
+		}
 	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
 		models = registry.GetKimiModels()
 	case "xai":
