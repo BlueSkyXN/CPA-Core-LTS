@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,56 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
 )
+
+func TestUsageCompressionBufferedAbort(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, encoding := range []string{"br", "zstd", "gzip"} {
+		t.Run(encoding, func(t *testing.T) {
+			r := gin.New()
+			r.GET("/usage/export", usageCompression(), func(c *gin.Context) {
+				c.Header("Content-Type", "application/json")
+				if c.Writer.Written() {
+					t.Fatal("empty response reported as written")
+				}
+				for _, size := range []int{10, 64 << 10} {
+					if _, err := c.Writer.Write(bytes.Repeat([]byte("x"), size)); err != nil {
+						t.Fatal(err)
+					}
+					if !c.Writer.Written() {
+						t.Fatal("buffered response reported as empty")
+					}
+				}
+				_ = c.Error(context.Canceled)
+				c.Abort()
+			})
+			req := httptest.NewRequest("GET", "/usage/export", nil)
+			req.Header.Set("Accept-Encoding", encoding)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != encoding {
+				t.Fatal("aborted response was replaced")
+			}
+		})
+	}
+}
+
+type failedUsageCompressor struct{ calls int }
+
+func (c *failedUsageCompressor) Write([]byte) (int, error) { c.calls++; return 0, io.ErrClosedPipe }
+func (*failedUsageCompressor) Close() error                { return nil }
+
+func TestUsageCompressionRemembersWriteError(t *testing.T) {
+	broken := &failedUsageCompressor{}
+	w := &usageCompressionWriter{started: true, compressor: broken}
+	for i := 0; i < 2; i++ {
+		if _, err := w.WriteString("x"); err != io.ErrClosedPipe || w.err != err {
+			t.Fatal("lost compression failure")
+		}
+	}
+	if broken.calls != 1 {
+		t.Fatal("retried a failed compressor")
+	}
+}
 
 func TestUsageEncoding(t *testing.T) {
 	for _, tt := range []struct {

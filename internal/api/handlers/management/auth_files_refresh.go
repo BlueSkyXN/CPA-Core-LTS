@@ -68,7 +68,7 @@ func (h *Handler) RefreshAuthFiles(c *gin.Context) {
 	}
 
 	refreshed, err := h.authManager.ForceRefreshAuth(ctx, targetAuth.ID)
-	if err != nil {
+	if err != nil || refreshed == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": "auth refresh failed",
 		})

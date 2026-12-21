@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -123,4 +124,38 @@ func TestFlowSequentialStreamCleanupUsesActualProducerCompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	next.Release()
+}
+
+func TestFlowRequestScopedBootstrapRetryWaitsForProducer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, _, a := flowFixture(t, flowcontrol.Config{Version: 3, Enabled: true, Queue: flowcontrol.QueueConfig{MaxWaiting: 2, MaxWaitMS: 1000}, Rules: []flowcontrol.Rule{{ID: "account", Stage: "attempt", Scope: "account", MaxConcurrent: 2}}})
+		a.Metadata = map[string]any{"request_scoped_errors": []internalconfig.RequestScopedErrorRule{{Status: 400, Match: []string{"bootstrap_chunk_error"}, Action: "continue"}}}
+		first := make(chan executor.StreamChunk, 1)
+		first <- executor.StreamChunk{Err: customStatusError{code: 400, msg: "bootstrap_chunk_error"}}
+		calls := 0
+		exec := &customStreamMockExecutor{identifier: a.Provider, streamFn: func(_ context.Context, _ *Auth, _ executor.Request, _ executor.Options) (*executor.StreamResult, error) {
+			calls++
+			if calls == 1 {
+				return &executor.StreamResult{Chunks: first}, nil
+			}
+			return &executor.StreamResult{Chunks: issue7737CompletedStream()}, nil
+		}}
+		done := make(chan error, 1)
+		go func() {
+			stream, err := m.executeStreamWithModelPool(t.Context(), exec, a, a.Provider, executor.Request{Model: "flow-model"}, executor.Options{Stream: true}, "flow-model", "", []string{"model-a", "model-b"}, true, OAuthModelAliasResult{}, nil, false, false)
+			if err == nil {
+				for range stream.Chunks {
+				}
+			}
+			done <- err
+		}()
+		synctest.Wait()
+		if calls != 1 || m.FlowControlSnapshot().Attempts != 1 {
+			t.Error("second attempt started before the first producer finished")
+		}
+		close(first)
+		if err := <-done; err != nil || calls != 2 || m.FlowControlSnapshot().Attempts != 0 {
+			t.Fatalf("retry calls=%d err=%v", calls, err)
+		}
+	})
 }

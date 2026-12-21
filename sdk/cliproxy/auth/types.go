@@ -186,6 +186,9 @@ type Auth struct {
 	// registered or changes provider so stale asynchronous work cannot write back
 	// into a replacement auth with the same ID.
 	generation uint64 `json:"-"`
+	// Oldest in-flight version still eligible for OnResult after refresh.
+	// This is process-local and never authorizes credential state updates.
+	resultVersionFloor uint64 `json:"-"`
 	// fileSnapshotPath and fileSnapshotDigest bind an unversioned file-synthesized
 	// Auth snapshot to the source file path and SHA-256 byte digest it observed.
 	// Cleared when committed to a Manager so runtime clones are not treated as

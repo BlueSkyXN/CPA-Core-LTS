@@ -94,6 +94,7 @@ func runCodexDuplexPayloadTurns(t *testing.T, rules config.PayloadConfig, turns 
 	defer cancel()
 	input := make(chan core.WebsocketInput, 1)
 	ctx = core.WithWebsocketInput(core.WithDownstreamWebsocket(ctx), input)
+	ctx = helps.WithInboundExecution(ctx, true, true, "", []byte(turns[0]), nil)
 	ctx = coreusage.WithRequestedModelAlias(ctx, t.Name())
 	ctx = coreusage.WithServiceTier(ctx, helps.RequestedServiceTier([]byte(turns[0])))
 	var finalized atomic.Int32
@@ -165,6 +166,11 @@ func TestCodexDuplexUsageTracksRequestedTierPerTurn(t *testing.T) {
 			`{"type":"response.append","input":[]}`,
 			`{"type":"response.create","service_tier":"ultrafast","event_id":"reject","input":[]}`,
 		}, []string{"priority", "ultrafast", "ultrafast", "priority", "auto", "ultrafast"}},
+		{"native_compaction", false, []string{
+			`{"input":[]}`,
+			`{"type":"response.create","input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}]}`,
+			`{"type":"response.append","input":[]}`,
+		}, []string{"auto", "auto", "auto"}},
 		{"local_compaction", true, []string{
 			`{"service_tier":"priority","input":[]}`,
 			`{"type":"response.create","service_tier":"ultrafast","input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}]}`,
@@ -182,6 +188,27 @@ func TestCodexDuplexUsageTracksRequestedTierPerTurn(t *testing.T) {
 			bodies := runCodexDuplexPayloadTurns(t, rules, tc.turns, tc.compat, false)
 			for i, requested := range tc.requested {
 				rec := capture.await(t)
+				if rec.Execution == nil {
+					t.Fatalf("turn %d: missing execution attribution", i)
+				}
+				steer := ojson.Get(tc.turns[i], "type").String() == "response.steer"
+				if count := rec.Execution.InferenceRequests; (steer && count != nil) || (!steer && (count == nil || *count != 1)) {
+					t.Errorf("turn %d: unexpected inference count (steer=%t)", i, steer)
+				}
+				if helps.HasResponsesCompactionTrigger([]byte(tc.turns[i])) {
+					mode := "native"
+					if tc.compat {
+						mode = "cpa"
+					}
+					if rec.Execution.RequestKind != "compaction" || rec.Execution.CompactionMode != mode {
+						t.Errorf("turn %d: execution=%+v, want compaction/%s", i, rec.Execution, mode)
+					}
+				} else if rec.Execution.RequestKind != "inference" || rec.Execution.CompactionMode != "" {
+					t.Errorf("turn %d: unexpected compaction attribution", i)
+				}
+				if i > 0 && !tc.compat && (rec.Size.UpstreamTransport != "websocket" || rec.Size.UpstreamRequestBytes != 0 || rec.Size.UpstreamRequestWireBytes != 0 || rec.Size.UpstreamResponseBytes == 0) {
+					t.Errorf("turn %d: invalid duplex request sizes: %+v", i, rec.Size)
+				}
 				if rec.RequestServiceTier != requested || rec.ServiceTier != requested {
 					t.Errorf("turn %d: request=%q alias=%q, want %q", i, rec.RequestServiceTier, rec.ServiceTier, requested)
 				}

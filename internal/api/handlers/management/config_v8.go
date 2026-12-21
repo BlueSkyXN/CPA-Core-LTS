@@ -93,7 +93,6 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 			return
 		}
 		c.Header("Cache-Control", "no-store")
-		c.Header("ETag", configRevision(raw))
 		if yamlRequest {
 			data, err = config.ReplaceFirstConfigDocument(data, doc)
 			if err != nil {

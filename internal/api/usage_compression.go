@@ -89,6 +89,10 @@ func usageCompression() gin.HandlerFunc {
 			return
 		}
 		writer.start(false)
+		if writer.err != nil {
+			_ = c.Error(writer.err)
+			return
+		}
 		if writer.compressor != nil {
 			if err := writer.compressor.Close(); err != nil {
 				_ = c.Error(err)
@@ -145,14 +149,25 @@ func (w *usageCompressionWriter) start(large bool) {
 	}
 }
 
+// 压缩器可能还没有向底层写入字节。已接收的数据不能再拼接另一份错误响应。
+func (w *usageCompressionWriter) Written() bool {
+	return w.started || len(w.pending) > 0 || w.ResponseWriter.Written()
+}
+
 func (w *usageCompressionWriter) write(p []byte) (int, error) {
 	if w.err != nil {
 		return 0, w.err
 	}
+	var dst io.Writer = w.ResponseWriter
 	if w.compressor != nil {
-		return w.compressor.Write(p)
+		dst = w.compressor
 	}
-	return w.ResponseWriter.Write(p)
+	n, err := dst.Write(p)
+	if err == nil && n < len(p) {
+		err = io.ErrShortWrite
+	}
+	w.err = err
+	return n, err
 }
 
 func (w *usageCompressionWriter) Write(p []byte) (int, error) {
@@ -170,6 +185,9 @@ func (w *usageCompressionWriter) WriteString(s string) (int, error) { return w.W
 func (w *usageCompressionWriter) WriteHeaderNow()                   { w.start(false); w.ResponseWriter.WriteHeaderNow() }
 func (w *usageCompressionWriter) Flush() {
 	w.start(false)
+	if w.err != nil {
+		return
+	}
 	if flusher, ok := w.compressor.(interface{ Flush() error }); ok {
 		if err := flusher.Flush(); err != nil {
 			w.err = err

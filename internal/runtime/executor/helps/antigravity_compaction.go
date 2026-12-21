@@ -829,6 +829,12 @@ func ValidateSummaryOutput(payload []byte) error {
 	return nil
 }
 
+// ValidateResponsesCompactionSummary 在结算上游用量前使用与封装阶段相同的校验。
+func ValidateResponsesCompactionSummary(payload []byte) error {
+	_, err := validatedSummaryText(payload)
+	return err
+}
+
 func validatedSummaryText(payload []byte) (string, error) {
 	if err := ValidateResponsesCompactionSummaryStatus(payload); err != nil {
 		return "", err

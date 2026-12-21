@@ -259,7 +259,7 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 					if strictVersion {
 						credVer = *opts.expectedVersion
 					}
-					if errRec := m.recordRefreshFailure(callCtx, id, latest.Clone(), failedToken, credVer, false, time.Now(), resultErr); errors.Is(errRec, errVerifyCredentialSuperseded) {
+					if errRec := m.recordRefreshFailure(callCtx, id, latest.Clone(), failedToken, credVer, false, time.Now(), resultErr); errors.Is(errRec, errVerifyCredentialSuperseded) || errors.Is(errRec, errVerifyCredentialRemoved) {
 						return nil, errRec
 					}
 				}
@@ -298,7 +298,7 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 				if strictVersion {
 					credVer = *opts.expectedVersion
 				}
-				if errRec := m.recordRefreshFailure(callCtx, id, base, failedToken, credVer, false, time.Now(), errRefresh); errors.Is(errRec, errVerifyCredentialSuperseded) {
+				if errRec := m.recordRefreshFailure(callCtx, id, base, failedToken, credVer, false, time.Now(), errRefresh); errors.Is(errRec, errVerifyCredentialSuperseded) || errors.Is(errRec, errVerifyCredentialRemoved) {
 					return nil, errRec
 				}
 			}

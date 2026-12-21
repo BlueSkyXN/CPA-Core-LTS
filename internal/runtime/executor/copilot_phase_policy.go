@@ -11,15 +11,18 @@ import (
 type CopilotPhasePolicy func(pluginapi.CopilotPhaseRequest) (pluginapi.CopilotPhaseResponse, error)
 
 func (e *CopilotExecutor) applyPhase(model, protocol string, doc *ojson.Doc, original []byte, requested string, opts x.Options, source []string, grok ...*helps.CopilotGrokResponses) error {
+	var grokState *helps.CopilotGrokResponses
+	if len(grok) > 0 {
+		grokState = grok[0]
+	}
 	if e.phasePolicy == nil {
-		var grokState *helps.CopilotGrokResponses
-		if len(grok) > 0 {
-			grokState = grok[0]
-		}
 		helps.ApplyCopilotPayloadConfigDoc(e.cfg, e.Identifier(), model, protocol, opts.SourceFormat.String(), "", doc, original, requested, helps.PayloadRequestPath(opts), opts.Headers, grokState, source...)
 		return nil
 	}
-	result, err := e.phasePolicy(pluginapi.CopilotPhaseRequest{Model: model, SourceProtocol: opts.SourceFormat.String(), Protocol: protocol, Payload: doc.Bytes(), Original: original})
+	result, err := e.phasePolicy(pluginapi.CopilotPhaseRequest{
+		Model: model, SourceProtocol: opts.SourceFormat.String(), Protocol: protocol,
+		Payload: doc.Bytes(), Original: original, GrokToolNames: grokState.CanonicalToolNames(),
+	})
 	if err != nil {
 		return err
 	}

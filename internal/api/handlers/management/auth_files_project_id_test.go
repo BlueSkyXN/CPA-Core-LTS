@@ -123,12 +123,43 @@ func TestListAuthFilesFromDisk_IncludesWebsockets(t *testing.T) {
 	}
 }
 
+func TestListAuthFilesDiskHTTPToWebsocketsOnlyV8(t *testing.T) {
+	dir := t.TempDir()
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: dir}, nil)
+	for _, tc := range []struct {
+		raw  string
+		want any
+	}{
+		{`{"type":"codex","http_to_websockets":false,"http-to-websockets":true}`, false},
+		{`{"type":"codex","http-to-websockets":"true"}`, true},
+		{`{"type":"codex","http_to_websockets":"false"}`, false},
+		{`{"type":"codex","http_to_websockets":1}`, nil},
+		{`{"type":"codex"}`, nil},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "sample.json"), []byte(tc.raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := firstAuthFileEntryVersion(t, h, true)[coreauth.AttributeHTTPToWebsockets]; got != tc.want {
+			t.Errorf("v8 flag=%v, want %v", got, tc.want)
+		}
+		if _, found := firstAuthFileEntry(t, h)[coreauth.AttributeHTTPToWebsockets]; found {
+			t.Error("v8 option appeared in v0 listing")
+		}
+	}
+}
+
 func firstAuthFileEntry(t *testing.T, h *Handler) map[string]any {
+	t.Helper()
+	return firstAuthFileEntryVersion(t, h, false)
+}
+
+func firstAuthFileEntryVersion(t *testing.T, h *Handler, v8 bool) map[string]any {
 	t.Helper()
 
 	rec := httptest.NewRecorder()
 	ginCtx, _ := gin.CreateTestContext(rec)
 	ginCtx.Request = httptest.NewRequest(http.MethodGet, "/v0/management/auth-files", nil)
+	ginCtx.Set(ConfigV8ContextKey, v8)
 
 	h.ListAuthFiles(ginCtx)
 

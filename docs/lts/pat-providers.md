@@ -135,6 +135,12 @@ schema 语义在 LTS 与 upstream 存在一处分叉，第三方作者必须区�
 
 凭据脱敏自声明：插件在注册 `Metadata` 里声明 `SensitiveEndpoints`（`Method` 为空匹配任意方法；`PathSuffix` 大小写不敏感按后缀匹配 URL 路径，兼容地区端点与企业代理）。宿主将所有已注册插件的声明并集与内置规则合并，命中即把该调用的请求/响应 body 从日志中替换为 `[REDACTED CREDENTIAL EXCHANGE]`，网络字节不变；插件卸载或重配后并集随之重建。声明是安全方向的补充：多声明只会多脱敏，不影响转发。
 
+### Copilot 阶段回调
+
+Copilot 插件通过 `CopilotPhaseRequest.grok_tool_names` 可选传递本轮 Grok 扁平化名称到原始工具名的映射。宿主按本轮实际选择的凭据、来源模型、User-Agent 和最终模型应用 payload 规则。映射只参与工具参数类型匹配，不改变路由、工具调用名称和用户明确写入的参数类型。
+
+该字段沿用现有阶段回调，未提升 ABI 或 schema。旧格式请求可以省略映射。旧插件与旧宿主能否加载仍遵循原有版本检查。需要扁平化名称匹配时，插件和宿主都要包含本次改动。
+
 ## 发布前验证
 
 1. 分别在 `examples/plugin/` 下的 `qoder/go`、`copilot/go`、`codebuddy/go`、`ollama-cloud/go`、`zcode-coding-plan/go` 运行 `go test -race -count=1 ./...`、`go vet ./...`。Coding Plan 测试用 `CP_NODE` 指向 Node 24.14.0。另在仓库根运行 `python3 examples/plugin/ollama-cloud/test_cpa.py` 和 `sh examples/plugin/zcode-coding-plan/test-cpa.sh`。

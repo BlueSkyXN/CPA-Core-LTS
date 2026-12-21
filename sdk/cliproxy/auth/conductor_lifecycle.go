@@ -312,6 +312,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	} else if auth.CredentialVersion == 0 {
 		auth.CredentialVersion = 1
 	}
+	auth.resultVersionFloor = auth.CredentialVersion
 	auth.Generation = 1
 	aliasTableBeforeSave := m.oauthModelAlias.Load()
 	// Serialize this credential, but release the manager lock during store I/O.
@@ -698,6 +699,15 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	} else {
 		auth.generation = m.nextAuthGenerationLocked()
 		clearProviderRuntimeState(auth, now)
+	}
+	// Only a refresh of the current credential can carry pending execution
+	// notifications across a version change. Disk adoption is a replacement.
+	refresh := mode == updateModeRefresh && base != nil && !baseSuperseded &&
+		(auth.CodexRefreshPatch == nil || auth.CodexRefreshPatch.UpstreamRefreshed())
+	auth.resultVersionFloor = existing.resultVersionFloor
+	if !sameProvider || existing.RegistrationEpoch != auth.RegistrationEpoch || (credChanged && !refresh) ||
+		authMetadataString(existing, "account_id") != authMetadataString(auth, "account_id") {
+		auth.resultVersionFloor = auth.CredentialVersion
 	}
 	// Runtime inheritance is same-provider only: a provider replacement starts a
 	// fresh generation (clearProviderRuntimeState above) and must not re-adopt
@@ -1464,6 +1474,7 @@ func (m *Manager) Load(ctx context.Context) error {
 		if auth.CredentialVersion == 0 {
 			auth.CredentialVersion = 1
 		}
+		auth.resultVersionFloor = auth.CredentialVersion
 		m.auths[auth.ID] = auth.Clone()
 	}
 

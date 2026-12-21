@@ -1900,26 +1900,33 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				return cliproxyexecutor.Response{}, errCtx
 			}
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, upstreamModel, restoreExecutionModel)
-			admittedCtx, errAdmission := m.admitFlowExecution(execCtx, executor, auth, execReq, execOpts)
-			if errAdmission != nil {
-				if errCtx := execCtx.Err(); errCtx != nil {
-					return cliproxyexecutor.Response{}, errCtx
+			if errIntercept != nil {
+				// A credential-scoped planning error still needs normal result
+				// classification below, but no executor will own a flow slot.
+				m.releasePreDispatchSelection(auth, provider, resultModel, execOpts)
+			} else {
+				admittedCtx, errAdmission := m.admitFlowExecution(execCtx, executor, auth, execReq, execOpts)
+				if errAdmission != nil {
+					m.releasePreDispatchSelection(auth, provider, resultModel, execOpts)
+					if errCtx := execCtx.Err(); errCtx != nil {
+						return cliproxyexecutor.Response{}, errCtx
+					}
+					if isRequestInvalidError(errAdmission) {
+						return cliproxyexecutor.Response{}, errAdmission
+					}
+					authErr = errAdmission
+					break
 				}
-				if isRequestInvalidError(errAdmission) {
-					return cliproxyexecutor.Response{}, errAdmission
+				execCtx = admittedCtx
+				m.commitPreDispatchSelection(auth, execOpts)
+				execCtx = withUpstreamAttemptProvider(syncMetadataSessionToContext(execCtx, execOpts.Metadata), provider)
+				// LTS: the observable selected-auth callback fires once per candidate dispatch.
+				if !selectedPublished {
+					publishSelectedAuthMetadata(execOpts.Metadata, auth)
+					selectedPublished = true
 				}
-				authErr = errAdmission
-				break
+				markCodexModelFallbackDispatch(execOpts, auth.ID)
 			}
-			execCtx = admittedCtx
-			m.commitPreDispatchSelection(auth, execOpts)
-			execCtx = withUpstreamAttemptProvider(syncMetadataSessionToContext(execCtx, execOpts.Metadata), provider)
-			// LTS: the observable selected-auth callback fires once per candidate dispatch.
-			if !selectedPublished {
-				publishSelectedAuthMetadata(execOpts.Metadata, auth)
-				selectedPublished = true
-			}
-			markCodexModelFallbackDispatch(execOpts, auth.ID)
 			executionSeq := m.nextExecutionSeq()
 			startExec := time.Now()
 			attemptStart := startExec
@@ -2333,25 +2340,29 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				return cliproxyexecutor.Response{}, errCtx
 			}
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, upstreamModel, restoreExecutionModel)
-			admittedCtx, errAdmission := m.admitFlowExecution(execCtx, executor, auth, execReq, execOpts)
-			if errAdmission != nil {
+			if errIntercept != nil {
 				m.releasePreDispatchSelection(auth, provider, resultModel, execOpts)
-				if errCtx := execCtx.Err(); errCtx != nil {
-					return cliproxyexecutor.Response{}, errCtx
+			} else {
+				admittedCtx, errAdmission := m.admitFlowExecution(execCtx, executor, auth, execReq, execOpts)
+				if errAdmission != nil {
+					m.releasePreDispatchSelection(auth, provider, resultModel, execOpts)
+					if errCtx := execCtx.Err(); errCtx != nil {
+						return cliproxyexecutor.Response{}, errCtx
+					}
+					if isRequestInvalidError(errAdmission) {
+						return cliproxyexecutor.Response{}, errAdmission
+					}
+					authErr = errAdmission
+					break
 				}
-				if isRequestInvalidError(errAdmission) {
-					return cliproxyexecutor.Response{}, errAdmission
+				execCtx = admittedCtx
+				m.commitPreDispatchSelection(auth, execOpts)
+				execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
+				// LTS: the observable selected-auth callback fires once per candidate dispatch.
+				if !selectedPublished {
+					publishSelectedAuthMetadata(execOpts.Metadata, auth)
+					selectedPublished = true
 				}
-				authErr = errAdmission
-				break
-			}
-			execCtx = admittedCtx
-			m.commitPreDispatchSelection(auth, execOpts)
-			execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
-			// LTS: the observable selected-auth callback fires once per candidate dispatch.
-			if !selectedPublished {
-				publishSelectedAuthMetadata(execOpts.Metadata, auth)
-				selectedPublished = true
 			}
 			executionSeq := m.nextExecutionSeq()
 			startExec := time.Now()

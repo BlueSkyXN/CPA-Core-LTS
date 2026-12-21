@@ -98,6 +98,8 @@ Panel 对每类使用原价格算法选取 status、单价和警告，再计算�
 - `added` 和 `skipped` 是本次新增和去重跳过的明细数；`total_requests`、`failed_requests` 是目标实例合并后的累计值，不是本次导入的行数。只有汇总、明细为空时，可能返回 `added=0`、`skipped=0`；不会按汇总补造明细。
 - [去重身份](../../internal/usage/logger_plugin.go)按 API、模型、时间戳（含纳秒）、来源、账号索引、失败标记及原因和状态、Token 各分项与总量判断，不含 `request_id` 和 `execution`。与已有行或同一批较早行身份相同的记录会跳过；即使请求 ID 不同也可能合并。先导入旧记录再补导同身份的新记录，不会补齐缺失的执行字段。
 
+v1、v2、v3 明细均可省略 `cache_observation`。存在观测对象时，导入会在去重前校验版本、读写状态和值的关系。显式观测到 0 和未提供读数分别保留。供应商计量无效可用不带值的 `invalid` 状态表示。字段名大小写不匹配返回 `usage_shape_invalid`，观测语义错误按归档版本返回 `usage_v1_token_contract_invalid`、`usage_v2_token_contract_invalid` 或 `usage_v3_token_contract_invalid`。整批校验通过后才合并。明细数组按实际读取的记录扩容，汇总中的 `total_requests` 不参与容量分配。
+
 需要验证无损恢复时：
 
 1. 将原始文件、校验和、源版本及时间范围保存在实例之外，按敏感数据保护。检查归档内各 API、模型的汇总与明细是否相符。`evicted_details` 大于零表示有未导出的历史；仅靠这份快照无法还原全部记录。即使未报告淘汰，也要核对源端范围。
@@ -152,6 +154,8 @@ Canonical v3 可选 `token_breakdown` 复用 SDK 的 accounting schema 2（`sche
 | `summary_model` | CPA 摘要最后观测到的请求模型，来自实际模型路径、翻译后的模型或插件宿主 HTTP 请求。缺失时可采用已观测的响应模型。虚拟模型与原始计费归属保持独立。 |
 | `planning_requests` | 已识别的动态 Copilot 宿主回调中，实际发往 /auto、/model/fusion 的 POST 次数。观测到推理且无规划时为 0。 |
 | `inference_requests` | 同一计量记录中可识别的 Responses、compact、Chat、Messages、Gemini 生成、Interactions HTTP 发送以及已观测的 WS create/append 尝试，包含重试和失败。模型目录、凭据交换、计数请求不计入。 |
+
+双工 WebSocket 的后续轮次分别记录推理请求数和压缩方式。steer 控制消息不单独计为推理请求。Antigravity、Meta 和 Kimi 生成摘要后先验证结果，摘要不可用的失败明细仍保留上游已报告的 Token。
 
 v3 导入时，`execution` 可以省略。提供时必须包含 `request_kind`，只接受上表的六个原名字段。空字符串、null、大小写别名和未知成员会使整份导入返回 `usage_shape_invalid`，避免复导时丢失字段。计数可省略，显式 0 会原样保留。读取运行态时仍可忽略新增成员。
 

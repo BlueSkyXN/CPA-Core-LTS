@@ -144,6 +144,15 @@ func TestManagerBlockedSaveSerializesLoad(t *testing.T) {
 					t.Error("Load did not advance the async lifecycle fence")
 				}
 				saved.generation = got.generation
+				// A refresh can still notify in-flight callers before Load. The new
+				// registration must fence off every earlier credential version.
+				if operation == "Refresh" && saved.resultVersionFloor != base.CredentialVersion {
+					t.Fatal("refresh did not retain the original result version floor")
+				}
+				if got.resultVersionFloor != got.CredentialVersion {
+					t.Fatal("Load did not reset the result version floor")
+				}
+				saved.resultVersionFloor = got.CredentialVersion
 				if !reflect.DeepEqual(saved, got) {
 					t.Errorf("store and manager diverged: saved=%+v got=%+v", saved, got)
 				}

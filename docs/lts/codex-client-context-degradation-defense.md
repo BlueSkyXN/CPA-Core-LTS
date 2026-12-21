@@ -8,7 +8,7 @@ CPA-Core-LTS 针对 Codex 上游 reasoning 截断（516/1034 现象）的多层�
 
 维护本文件时以当前代码和可提交配置为准，不以 `local/` 研究材料为准。具体顺序：
 
-1. 先核对 `internal/config/config.go` 的枚举、默认值和归一化。
+1. 先核对 `internal/config/config_lts_constants.go` 的枚举和 `internal/config/config_lts.go` 中的配置结构、默认值与归一化。
 2. 再核对 `internal/runtime/executor/codex_abnormal_reasoning_retry.go` 与 `sdk/cliproxy/auth/*retry_without_penalty*.go` 的 runtime 行为。
 3. 最后同步 `config.example.yaml`、`docs/lts/core-feature-contracts.yaml`、`scripts/check-lts-contract.sh` 和 `CPA-Panel-LTS` 配置面影响；没有 contract marker 变化时不要为了本文新增 marker。
 4. 区分"代码默认"和"部署推荐"。Core 默认偏保守，HFS / Codex 生产入口可以显式启用更积极的组合。
@@ -61,29 +61,30 @@ CPA-Core-LTS 提供三层防御：
 ### 推荐 YAML
 
 ```yaml
-codex:
-  abnormal-reasoning-retry:
-    enabled: true
-    action: retry
-    reasoning-efforts:
-      - xhigh
-    reasoning-tokens:
-      - 516
-      - 1034
-    auth-kinds:
-      - oauth
-    stream-buffer: true
-    stream-buffer-max-bytes: 16777216
-    max-retries: 2
-    exhausted-behavior: pass-through
-    delivery-policy: best-non-special
-    fallback-policy: best-special
-    client-usage-aggregation: sum-with-delivered-total
-    hedged-retry:
+upstream:
+  codex:
+    abnormal-reasoning-retry:
       enabled: true
-      hedge-delay-ms: 1000
-      require-distinct-auth: true
-      mode: quality
+      action: retry
+      reasoning-efforts:
+        - xhigh
+      reasoning-tokens:
+        - 516
+        - 1034
+      auth-kinds:
+        - oauth
+      stream-buffer: true
+      stream-buffer-max-bytes: 16777216
+      max-retries: 2
+      exhausted-behavior: pass-through
+      delivery-policy: best-non-special
+      fallback-policy: best-special
+      client-usage-aggregation: sum-with-delivered-total
+      hedged-retry:
+        enabled: true
+        hedge-delay-ms: 1000
+        require-distinct-auth: true
+        mode: quality
 ```
 
 多实例部署时可为不同实例配置不同的 `model-contains`，按需缩窄或扩大命中范围。
@@ -296,7 +297,7 @@ non-streaming final response 和 streaming finalizer 遵守相同的 client usag
 
 #### action 模式
 
-`action` 模式定义在 `internal/config/config.go:319` 至 `:321`：
+`action` 模式定义在 `internal/config/config_lts_constants.go`：
 
 | 模式 | 行为 |
 | --- | --- |
@@ -312,7 +313,7 @@ non-streaming final response 和 streaming finalizer 遵守相同的 client usag
 
 `fallback-policy`（all-special + pass-through）：`best-special` 是耗尽兜底，不意味着 special 被重新定义为健康响应。
 
-`client-usage-aggregation` 三模式定义在 `internal/config/config.go:324` 至 `:326`：`delivered-only`（默认，全字段自洽）、`sum`（全量相加）、`sum-with-delivered-total`（小项相加但 total 锁定）。
+`client-usage-aggregation` 三模式定义在 `internal/config/config_lts_constants.go`：`delivered-only`（默认，全字段自洽）、`sum`（全量相加）、`sum-with-delivered-total`（小项相加但 total 锁定）。
 
 #### 聚合逻辑
 
@@ -348,14 +349,14 @@ return usage(normalize(current))
 
 #### 配置归一化
 
-归一化逻辑在 `internal/config/config.go:453` 至 `:530`。空值、unknown 和 legacy value 按默认回落：`action` 从 `enabled` 推导；`client-usage-aggregation` → `delivered-only`；`delivery-policy` → `best-non-special`；`fallback-policy` → `best-special`；`hedged-retry.mode` → `quality`。
+归一化逻辑在 `internal/config/config_lts.go` 的 `CodexAbnormalReasoningRetryConfig.Effective`。空值、unknown 和 legacy value 按默认回落：`action` 从 `enabled` 推导；`client-usage-aggregation` → `delivered-only`；`delivery-policy` → `best-non-special`；`fallback-policy` → `best-special`；`hedged-retry.mode` → `quality`。
 
 ### 实现地图
 
 | 组件 | 文件 | 行号 |
 | --- | --- | --- |
-| Config schema 和默认值 | `internal/config/config.go` | `:318` 至 `:451` |
-| Config normalization | `internal/config/config.go` | `:453` 至 `:530` |
+| Config schema 和默认值 | `internal/config/config_lts.go`、`internal/config/config_lts_constants.go` | `CodexAbnormalReasoningRetryConfig` 和相关枚举 |
+| Config normalization | `internal/config/config_lts.go` | `CodexAbnormalReasoningRetryConfig.Effective` |
 | Policy 和 error contract | `internal/runtime/executor/codex_abnormal_reasoning_retry.go` | `:22` 至 `:173` |
 | Policy constructor（config → runtime） | `internal/runtime/executor/codex_abnormal_reasoning_retry.go` | `:175` 至 `:232` |
 | Retry / observe-only 分支 | `internal/runtime/executor/codex_abnormal_reasoning_retry.go` | `:238` 至 `:321` |

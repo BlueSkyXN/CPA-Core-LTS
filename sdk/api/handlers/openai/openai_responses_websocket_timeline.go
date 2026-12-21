@@ -97,11 +97,21 @@ func (l *websocketTimelineLog) Append(eventType string, payload []byte, timestam
 	if l == nil || !l.enabled {
 		return
 	}
-	if strings.EqualFold(strings.TrimSpace(eventType), "request") {
-		if helps.HasResponsesCompactionItem(payload) || helps.HasResponsesCompactionTrigger(payload) {
-			payload = []byte(helps.RedactedCompactionBody)
-		} else {
-			payload = codexmetadata.RedactRequestBodyForLog(payload)
+	request := strings.EqualFold(strings.TrimSpace(eventType), "request")
+	if helps.ContainsCompactionCapsule(payload) || (request && helps.RequiresCompactionRedaction("", payload, nil)) {
+		payload = []byte(helps.RedactedCompactionBody)
+	} else if request {
+		payload = codexmetadata.RedactRequestBodyForLog(payload)
+	} else if eventType == "response" {
+		// 双工 steer 可能回显已展开的摘要，且下游时间线看不到对应的请求。
+		// 只记录已知控制事件的类型，避免记录任意扩展字段或回显的输入。
+		switch kind := websocketPayloadEventType(payload); kind {
+		case "response.steer.accepted", "response.steer.pending", "response.steer.failed":
+			payload = []byte(`{"type":"` + kind + `"}`)
+		default:
+			if strings.HasPrefix(kind, "response.steer.") {
+				payload = []byte(`{"type":"response.steer"}`)
+			}
 		}
 	}
 	l.mu.Lock()

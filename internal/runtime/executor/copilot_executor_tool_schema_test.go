@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	tr "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -299,6 +300,31 @@ func TestCopilotExecutor_NormalizesNonOpenAIModelsToolIntegerTypesForCodex(t *te
 				t.Errorf("chat->responses (mai-code-2) exec_command.yield_time_ms type = %q, want integer; body=%s", gotType, prepared.body)
 			}
 		})
+	})
+
+	t.Run("plugin phase receives per-turn grok names even for a possible rewrite", func(t *testing.T) {
+		exec := NewCopilotExecutor(&config.Config{}).WithPluginRequest(func(phase pluginapi.CopilotPhaseRequest) (pluginapi.CopilotPhaseResponse, error) {
+			if len(phase.Fields) > 0 {
+				return pluginapi.CopilotPhaseResponse{MayWrite: true}, nil
+			}
+			if phase.GrokToolNames["collaboration-wait_agent"] != "collaboration__wait_agent" {
+				t.Error("lost the canonical Grok tool name")
+			}
+			if _, changed := phase.GrokToolNames["exec_command"]; changed {
+				t.Error("unmodified tool name sent in callback")
+			}
+			return pluginapi.CopilotPhaseResponse{Payload: phase.Payload}, nil
+		}, "")
+		auth := copilotTestAuth(t, t.Name(), "grok-4.7", copilot.Responses)
+		prepared, err := exec.prepare(t.Context(), auth, cliproxyexecutor.Request{
+			Model: "copilot/grok-4.7", Payload: []byte(copilotCodexResponsesToolSchemaPayload),
+		}, cliproxyexecutor.Options{SourceFormat: tr.FormatOpenAIResponse, Headers: codexHeaders.Clone()}, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ojson.GetBytesNoCopy(prepared.body, `tools.#(name=="collaboration-wait_agent").parameters.properties.timeout_ms.type`).String(); got != "number" {
+			t.Errorf("plugin rewrote timeout_ms before the host chose a model: %q", got)
+		}
 	})
 
 	t.Run("grok responses retains integer normalization", func(t *testing.T) {

@@ -2220,6 +2220,8 @@ func TestMetaExecutor_ResponsesCompactionTriggerAndReplay_Issue6781(t *testing.T
 	}
 
 	returnIncomplete = true
+	auth.ID = t.Name() + "-incomplete"
+	capture := registerIssue8223UsageCapture(t, auth.ID)
 	_, errIncExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "muse-wonder-1.0",
 		Payload: triggerPayload,
@@ -2232,6 +2234,9 @@ func TestMetaExecutor_ResponsesCompactionTriggerAndReplay_Issue6781(t *testing.T
 		t.Fatal("expected Execute(compaction_trigger) to fail on incomplete summary, got nil")
 	}
 	assertStatusErr(t, errIncExec, http.StatusBadGateway)
+	if record := waitIssue8223UsageRecord(t, capture); !record.Failed || record.Fail.StatusCode != http.StatusBadGateway || record.Detail.TotalTokens != 20 {
+		t.Fatalf("incomplete summary usage: failed=%v status=%d tokens=%d", record.Failed, record.Fail.StatusCode, record.Detail.TotalTokens)
+	}
 
 	_, errIncStream := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "muse-wonder-1.0",
@@ -2246,6 +2251,9 @@ func TestMetaExecutor_ResponsesCompactionTriggerAndReplay_Issue6781(t *testing.T
 		t.Fatal("expected ExecuteStream(compaction_trigger) to fail on incomplete summary, got nil")
 	}
 	assertStatusErr(t, errIncStream, http.StatusBadGateway)
+	if record := waitIssue8223UsageRecord(t, capture); !record.Failed || record.Fail.StatusCode != http.StatusBadGateway || record.Detail.TotalTokens != 20 {
+		t.Fatalf("incomplete summary usage: failed=%v status=%d tokens=%d", record.Failed, record.Fail.StatusCode, record.Detail.TotalTokens)
+	}
 }
 
 func TestMetaExecutor_PromptCacheRetentionPassthrough_Issue7424(t *testing.T) {

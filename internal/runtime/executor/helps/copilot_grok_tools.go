@@ -129,6 +129,24 @@ func (g *CopilotGrokResponses) CanonicalToolName(wireName string) string {
 	return ref.name
 }
 
+// CanonicalToolNames copies only names changed by flattening or collision handling.
+// No tool parameters or replay state are included in the phase callback.
+func (g *CopilotGrokResponses) CanonicalToolNames() map[string]string {
+	if g == nil {
+		return nil
+	}
+	var names map[string]string
+	for wire := range g.functions {
+		if name := g.CanonicalToolName(wire); name != wire {
+			if names == nil {
+				names = make(map[string]string)
+			}
+			names[wire] = name
+		}
+	}
+	return names
+}
+
 func (g *CopilotGrokResponses) wireName(ref copilotGrokTool) string {
 	if ref.kind == util.ResponsesToolSearchType {
 		return copilotGrokSearch

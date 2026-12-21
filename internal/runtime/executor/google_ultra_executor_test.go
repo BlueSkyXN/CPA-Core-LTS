@@ -14,6 +14,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/googleultra"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature/signaturetest"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -933,5 +934,64 @@ func TestGoogleUltraExecutorHomeOnlyNeedsAttribution(t *testing.T) {
 	cfg.GoogleUltra.ClientVersion = "bad\nversion"
 	if err := executor.PrepareRequest(request, auth); err == nil {
 		t.Fatal("Home executor accepted invalid client version")
+	}
+}
+
+func TestGoogleUltraResponsesCompactionHistory(t *testing.T) {
+	const model = "gemini-4-hydrogen"
+	capsule, err := helps.SealAntigravityCompaction("synthetic summary marker", "another-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stream := range []bool{false, true} {
+		name := "nonstream"
+		if stream {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				input := ojson.GetBytes(body, "input").Raw
+				if !strings.Contains(ojson.GetBytes(body, "system_instruction").String(), "synthetic summary marker") || !strings.Contains(input, "follow up") || strings.Contains(string(body), capsule) {
+					t.Error("interactions request did not preserve expanded history and follow-up")
+				}
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "data: "+`{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","model":"gemini-4-hydrogen"}}`+"\n\n")
+				} else {
+					_, _ = io.WriteString(w, `{"id":"int_1","model":"gemini-4-hydrogen","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"ok"}]}]}`)
+				}
+			}))
+			defer server.Close()
+			exec := NewGoogleUltraExecutor(testGoogleUltraExecutorConfig())
+			auth := &cliproxyauth.Auth{ID: t.Name(), Provider: constant.GoogleUltra, Attributes: map[string]string{"base_url": server.URL}, Metadata: map[string]any{"access_token": "synthetic"}}
+			run := func(payload, alt string) error {
+				req := cliproxyexecutor.Request{Model: model, Payload: []byte(payload)}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: req.Payload, Stream: stream, Alt: alt}
+				if stream {
+					res, err := exec.ExecuteStream(context.Background(), auth, req, opts)
+					if err != nil {
+						return err
+					}
+					for chunk := range res.Chunks {
+						if chunk.Err != nil {
+							return chunk.Err
+						}
+					}
+					return nil
+				}
+				_, err := exec.Execute(context.Background(), auth, req, opts)
+				return err
+			}
+			if err := run(`{"input":[{"type":"compaction","encrypted_content":"`+capsule+`"},{"role":"user","content":"follow up"}]}`, ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(`{"input":[{"type":"compaction_trigger"}]}`, ""); statusCodeFromTestErr(err) != http.StatusNotImplemented {
+				t.Fatalf("trigger: got %v, want 501", err)
+			}
+			if err := run(`{"input":"history"}`, "responses/compact"); statusCodeFromTestErr(err) != http.StatusNotImplemented {
+				t.Fatalf("compact: got %v, want 501", err)
+			}
+		})
 	}
 }

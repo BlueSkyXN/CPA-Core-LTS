@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -24,6 +25,39 @@ import (
 )
 
 const testGoogleUltraMonthlyAllowance429Body = `{"error":{"message":"You've reached your monthly Google AI Ultra allowance in third-party apps. Switch to a Gemini API key (https://aistudio.google.com/apikey) or wait for it to reset.","code":"RESOURCE_EXHAUSTED"}}`
+
+func TestGoogleUltraMonthlyAllowance429_ProbeTimeout(t *testing.T) {
+	for _, shared := range []bool{true, false} {
+		t.Run(fmt.Sprintf("shared=%t", shared), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				exec := NewGoogleUltraExecutor(testGoogleUltraExecutorConfig())
+				if !shared {
+					exec.usageCache = nil
+				}
+				transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if _, ok := req.Context().Deadline(); !ok || req.Method != http.MethodGet {
+						t.Error("expected a bounded quota GET")
+						return nil, context.Canceled
+					}
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				})
+				ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", transport)
+				auth := &cliproxyauth.Auth{ID: t.Name(), Provider: constant.GoogleUltra}
+				err429 := statusErr{code: http.StatusTooManyRequests, credentialScoped: true, msg: "quota exceeded"}
+				start := time.Now()
+				err := exec.enrichGoogleUltraStatusErr(ctx, auth, "synthetic", "fixture", err429)
+				var got statusErr
+				if !errors.As(err, &got) || got.code != err429.code || !got.credentialScoped || got.retryAfter != nil {
+					t.Fatalf("probe timeout replaced the original 429: %v", err)
+				}
+				if elapsed := time.Since(start); elapsed != googleultra.TokenTimeout || ctx.Err() != nil {
+					t.Fatalf("quota lookup elapsed=%v caller error=%v", elapsed, ctx.Err())
+				}
+			})
+		})
+	}
+}
 
 func TestGoogleUltraMonthlyAllowance429_CredentialScopedAndResetCooldown(t *testing.T) {
 	resetAt := time.Now().UTC().Add(16 * 24 * time.Hour).Truncate(time.Second)

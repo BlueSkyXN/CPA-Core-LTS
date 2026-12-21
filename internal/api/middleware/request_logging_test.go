@@ -29,6 +29,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
 )
 
 type trackedRequestBody struct {
@@ -1840,4 +1841,78 @@ func TestRequestLoggingMiddlewareIsolatesDeferredResponseAcrossStreamCancelAndGi
 			t.Fatalf("concurrent error log missing API RESPONSE 1:\n%s", logText)
 		}
 	})
+}
+
+func TestCompactionLogRedactionBeforeValidation(t *testing.T) {
+	h := openai.NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&config.SDKConfig{}, nil))
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/responses/compact", `{"stream":true,"input":"private-history"}`},
+		{"/v1/responses", `{"input":[{"role":"user","content":"private-history` + strings.Repeat("x", 1<<20) + `"},{"type":"configuration_update"},{"type":"compaction_trigger"}]}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			dir := t.TempDir()
+			router := gin.New()
+			router.Use(RequestLoggingMiddleware(logging.NewFileRequestLogger(false, dir, "", 10)))
+			router.POST("/v1/responses", h.Responses)
+			router.POST("/v1/responses/compact", h.Compact)
+			resp := httptest.NewRecorder()
+			router.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)))
+			if resp.Code != http.StatusBadRequest {
+				t.Fatalf("got %d, want 400", resp.Code)
+			}
+			paths, err := filepath.Glob(filepath.Join(dir, "error-*.log"))
+			if err != nil || len(paths) != 1 {
+				t.Fatalf("error log count=%d, err=%v", len(paths), err)
+			}
+			data, err := os.ReadFile(paths[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(data, []byte("private-history")) || !bytes.Contains(data, []byte(helps.RedactedCompactionBody)) {
+				t.Fatal("early 400 did not redact compaction request")
+			}
+		})
+	}
+}
+
+func TestCompactionResponseLogPreservesWire(t *testing.T) {
+	const capsule = "cpa-ag-compact-v1:private-capsule"
+	for _, mode := range []string{"http", "stream", "stream-split", "stream-unmarked-split"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			router := gin.New()
+			router.Use(RequestLoggingMiddleware(logging.NewFileRequestLogger(true, dir, "", 10)))
+			router.POST("/v1/responses", func(c *gin.Context) {
+				if mode == "stream-split" {
+					c.Set(logging.RequestBodyOverrideContextKey, helps.RedactedCompactionBody)
+				}
+				if mode != "http" {
+					c.Header("Content-Type", "text/event-stream")
+				}
+				c.Writer.WriteHeader(http.StatusOK)
+				if mode == "stream-split" || mode == "stream-unmarked-split" {
+					_, _ = c.Writer.WriteString(capsule[:7])
+					_, _ = c.Writer.Write([]byte(capsule[7:]))
+				} else {
+					_, _ = c.Writer.Write([]byte(capsule))
+				}
+			})
+			resp := httptest.NewRecorder()
+			router.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
+			if resp.Body.String() != capsule {
+				t.Fatal("response body was modified on the wire")
+			}
+			paths, err := filepath.Glob(filepath.Join(dir, "*.log"))
+			if err != nil || len(paths) != 1 {
+				t.Fatalf("log count=%d, err=%v", len(paths), err)
+			}
+			data, err := os.ReadFile(paths[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(data, []byte("private-capsule")) || !bytes.Contains(data, []byte(helps.RedactedCompactionBody)) {
+				t.Fatal("response log did not redact capsule")
+			}
+		})
+	}
 }

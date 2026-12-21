@@ -507,3 +507,75 @@ func TestLateRemovalKeepsReregisteredRefreshSchedule(t *testing.T) {
 		t.Fatal("old removal cleared the new registration's scheduled refresh")
 	}
 }
+
+func TestVerifyExecutionRefreshFailureDuringCredentialChange(t *testing.T) {
+	for _, code := range []string{"credential_superseded", "auth_not_found"} {
+		t.Run(code, func(t *testing.T) {
+			m := NewManager(nil, nil, nil)
+			exec := &issue7737VerifyExecutor{id: "antigravity"}
+			m.RegisterExecutor(exec)
+			a, err := m.Register(t.Context(), &Auth{ID: t.Name(), Provider: exec.id, Status: StatusActive, Metadata: map[string]any{"type": exec.id, "project_id": "test-project", "access_token": "old", "refresh_token": "old-grant"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec.onStream = func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+				_, err := RefreshExecutionAuth(ctx, auth, func(ctx context.Context, base *Auth) (*Auth, error) {
+					if code == "auth_not_found" {
+						m.Remove(ctx, base.ID)
+					} else {
+						base.Metadata["access_token"] = "replacement"
+						base.Metadata["refresh_token"] = "replacement-grant"
+						if _, err := m.Update(ctx, base); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return nil, &Error{Code: "invalid_grant", HTTPStatus: 400, Message: "invalid_grant"}
+				})
+				return nil, err
+			}
+			got, err := m.VerifyInference(t.Context(), a.ID, "gemini-3.8-flash-high")
+			var authErr *Error
+			if !errors.As(err, &authErr) || authErr.HTTPStatus != 409 || authErr.Code != code || exec.streamCalls.Load() != 1 {
+				t.Fatalf("VerifyInference returned %v, want 409 %s after one attempt", err, code)
+			}
+			if code == "auth_not_found" && got != nil {
+				t.Fatal("removed credential returned")
+			}
+			if code == "credential_superseded" && (got == nil || authAccessToken(got) != "replacement" || got.InferenceVerified || got.RefreshError != nil) {
+				t.Fatal("obsolete failure mutated replacement")
+			}
+		})
+	}
+}
+
+func TestRefreshSuccessAfterCredentialRemoval(t *testing.T) {
+	for _, mode := range []string{"manual", "verify"} {
+		t.Run(mode, func(t *testing.T) {
+			m := NewManager(nil, nil, nil)
+			exec := &unauthorizedRefreshExecutor{id: "codex", onRefresh: func() { m.Remove(t.Context(), t.Name()) }}
+			m.RegisterExecutor(exec)
+			a, err := m.Register(t.Context(), &Auth{
+				ID: t.Name(), Provider: exec.id, Status: StatusActive,
+				Metadata: map[string]any{"access_token": "old", "refresh_token": "old-grant"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved *Auth
+			if mode == "manual" {
+				saved, err = m.ForceRefreshAuth(t.Context(), a.ID)
+			} else {
+				saved, err = m.refreshAuthForRequestAtVersion(t.Context(), a.ID, "", a.RegistrationEpoch, a.CredentialVersion)
+				if !errors.Is(err, errVerifyCredentialRemoved) {
+					t.Fatalf("expected credential removal, got %v", err)
+				}
+			}
+			if saved != nil || err == nil {
+				t.Fatal("discarded refresh returned success or a credential")
+			}
+			if _, ok := m.GetByID(a.ID); ok {
+				t.Fatal("refresh restored the deleted credential")
+			}
+		})
+	}
+}

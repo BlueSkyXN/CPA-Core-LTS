@@ -42,6 +42,7 @@ const (
 	// Copied from the tool's tools/list _meta._codex_apps entry, which Codex forwards on tools/call.
 	videoViewResourceURI = "/connector_openai_video_tool/implicit_link::connector_openai_video_tool/video_view"
 
+	mcpCloseTimeout    = 5 * time.Second
 	mcpProtocolVersion = "2025-06-18"
 	mcpClientName      = "codex-mcp-client"
 	mcpClientVersion   = "0.177.4"
@@ -534,6 +535,9 @@ func (s *mcpSession) close(ctx context.Context) {
 	if s.sessionID == "" || ctx.Err() != nil {
 		return
 	}
+	// 清理失败不影响已读取的帧。沿用调用方取消信号，单独限制收尾时间。
+	ctx, cancel := context.WithTimeout(ctx, mcpCloseTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, mcpURL, nil)
 	if err != nil {
 		return

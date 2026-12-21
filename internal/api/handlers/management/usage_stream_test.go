@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +17,64 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/usage"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
+
+// 单模型解码，不计夹具构造、全量快照校验与合并。B/op 反映累计分配，非峰值。
+func BenchmarkUsageImportSingleModel(b *testing.B) {
+	const row = `{"tokens":{"input_tokens":1,"output_tokens":0,"reasoning_tokens":0,"cached_tokens":0,"total_tokens":1}}`
+	for _, size := range []int{0, 1, 10000, 100000} {
+		b.Run(fmt.Sprintf("rows=%d", size), func(b *testing.B) {
+			total := size
+			if size == 0 {
+				total = 250000
+			}
+			rows := strings.TrimSuffix(strings.Repeat(row+",", size), ",")
+			input := fmt.Sprintf(`{"total_requests":%d,"details":[%s]}`, total, rows)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(input)))
+			for b.Loop() {
+				got, err := newUsageImportScratch().decodeSingleModel(json.NewDecoder(strings.NewReader(input)), 3)
+				if err != nil || len(got.Details) != size {
+					b.Fatalf("details=%d err=%v", len(got.Details), err)
+				}
+			}
+		})
+	}
+}
+
+func TestUsageImportCapacityFollowsActualDetails(t *testing.T) {
+	for _, hint := range []string{"8", "256", "250000", "1125899906842624"} {
+		for _, rows := range []string{"", `{"tokens":{"input_tokens":1,"output_tokens":0,"reasoning_tokens":0,"cached_tokens":0,"total_tokens":1}}`} {
+			raw := `{"total_requests":` + hint + `,"details":[` + rows + `]}`
+			got, err := newUsageImportScratch().decodeSingleModel(json.NewDecoder(strings.NewReader(raw)), 3)
+			if err != nil || got.Details == nil || cap(got.Details) > 1 || (len(got.Details) == 0) != (rows == "") {
+				t.Fatalf("hint=%s details=%d cap=%d err=%v", hint, len(got.Details), cap(got.Details), err)
+			}
+		}
+	}
+}
+
+func TestUsageImportDetailBlockBoundaries(t *testing.T) {
+	for _, count := range []int{255, 256, 257, 512, 513} {
+		var input strings.Builder
+		input.WriteString(`{"total_requests":1,"details":[`)
+		for i := 0; i < count; i++ {
+			if i > 0 {
+				input.WriteByte(',')
+			}
+			fmt.Fprintf(&input, `{"latency_ms":%d}`, i+1)
+		}
+		input.WriteString("]}")
+		got, err := newUsageImportScratch().decodeSingleModel(json.NewDecoder(strings.NewReader(input.String())), 3)
+		if err != nil || len(got.Details) != count {
+			t.Fatalf("count=%d details=%d err=%v", count, len(got.Details), err)
+		}
+		for i, detail := range got.Details {
+			if detail.LatencyMs != int64(i+1) {
+				t.Fatalf("count=%d wrong detail at index %d", count, i)
+			}
+		}
+	}
+}
 
 func TestUsageManagementImportOutOfOrderVersionAndDuplicateKeys(t *testing.T) {
 	gin.SetMode(gin.TestMode)

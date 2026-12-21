@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +18,85 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/usage"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
+
+func TestUsageImportCacheObservationRoundTrip(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const valid = `{"version":1,"read":{"state":"present","value":0},"write":{"state":"absent"}}`
+	for _, tc := range []struct {
+		name, field, state string
+		reject             bool
+	}{
+		{"unknown", "", "", false},
+		{"extensions", `,"cache_observation":{"version":1,"read":{"state":"present","value":0,"future":{"VALUE":9}},"write":{"state":"absent","future":1},"extra":true}`, "present", false},
+		{"zero", `,"cache_observation":` + valid, "present", false},
+		{"invalid-meter", `,"cache_observation":{"version":1,"read":{"state":"invalid"},"write":{"state":"absent"}}`, "invalid", false},
+		{"wrong-version", `,"cache_observation":{"version":99}`, "", true},
+		{"contradiction", `,"cache_observation":{"version":1,"read":{"state":"absent","value":0},"write":{"state":"absent"}}`, "", true},
+		{"case-alias", `,"Cache_Observation":` + valid, "", true},
+		{"case-version", `,"cache_observation":{"version":1,"VERSION":1,"read":{"state":"absent"},"write":{"state":"absent"}}`, "", true},
+		{"case-read", `,"cache_observation":{"version":1,"READ":{"state":"absent"},"read":{"state":"absent"},"write":{"state":"absent"}}`, "", true},
+		{"case-write", `,"cache_observation":{"version":1,"read":{"state":"absent"},"Write":{"state":"absent"}}`, "", true},
+		{"case-read-value", `,"cache_observation":{"version":1,"read":{"state":"present","value":3,"VALUE":0},"write":{"state":"absent"}}`, "", true},
+		{"case-write-value", `,"cache_observation":{"version":1,"read":{"state":"absent"},"write":{"state":"present","VALUE":0,"value":3}}`, "", true},
+		{"case-state", `,"cache_observation":{"version":1,"read":{"state":"absent"},"write":{"state":"invalid","State":"absent"}}`, "", true},
+		{"case-source", `,"cache_observation":{"version":1,"read":{"state":"absent","source":"a","\u0053ource":"b"},"write":{"state":"absent"}}`, "", true},
+		{"case-unicode", `,"cache_observation":{"version":1,"read":{"state":"absent","ſtate":"invalid"},"write":{"state":"absent"}}`, "", true},
+	} {
+		for version := 1; version <= 3; version++ {
+			for _, reversed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("v%d/%s/usage-first=%t", version, tc.name, reversed), func(t *testing.T) {
+					row := func(index, field string) string {
+						return `{"timestamp":"2026-06-10T08:00:00Z","auth_index":"` + index + `","tokens":{"input_tokens":1,"output_tokens":0,"reasoning_tokens":0,"cached_tokens":0,"total_tokens":1}` + field + `}`
+					}
+					versionField := fmt.Sprintf(`"version":%d`, version)
+					block := `"usage":{"apis":{"fixture":{"models":{"test":{"details":[` + row("a", "") + "," + row("b", tc.field) + `]}}}}}`
+					if reversed {
+						versionField, block = block, versionField
+					}
+					stats, h, before := seededUsageImportHandler()
+					rec := performUsageImport(h, []byte("{"+versionField+","+block+"}"))
+					if tc.reject {
+						code := fmt.Sprintf("usage_v%d_token_contract_invalid", version)
+						if strings.HasPrefix(tc.name, "case-") {
+							code = usageCodeShapeInvalid
+						}
+						if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), code) || !reflect.DeepEqual(before, stats.Snapshot()) {
+							t.Fatalf("expected atomic rejection with %s, status=%d", code, rec.Code)
+						}
+						return
+					}
+					if rec.Code != http.StatusOK {
+						t.Fatalf("import status=%d", rec.Code)
+					}
+					exp := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(exp)
+					c.Request = httptest.NewRequest(http.MethodGet, "/v0/management/usage/export", nil)
+					h.ExportUsageStatistics(c)
+					other := &Handler{usageStats: usage.NewRequestStatistics()}
+					if restored := performUsageImport(other, exp.Body.Bytes()); restored.Code != http.StatusOK || exp.Code != http.StatusOK {
+						t.Fatalf("export=%d restore=%d", exp.Code, restored.Code)
+					}
+					rows := other.usageStats.Snapshot().APIs["fixture"].Models["test"].Details
+					if len(rows) != 2 {
+						t.Fatalf("rows=%d", len(rows))
+					}
+					obs := rows[1].CacheObservation
+					if tc.state == "" && obs != nil || tc.state != "" && (obs == nil || obs.Read.State != tc.state) {
+						t.Fatal("cache observation state changed")
+					}
+					if tc.state == "present" && (obs.Read.Value == nil || *obs.Read.Value != 0) {
+						t.Fatal("reported zero lost")
+					}
+					retry := performUsageImport(other, exp.Body.Bytes())
+					var out struct{ Added, Skipped int }
+					if retry.Code != http.StatusOK || json.Unmarshal(retry.Body.Bytes(), &out) != nil || out.Added != 0 || out.Skipped != 3 {
+						t.Fatalf("repeated restore: %+v", out)
+					}
+				})
+			}
+		}
+	}
+}
 
 func TestUsageManagementRetainedExportRoundTrip(t *testing.T) {
 	stats, h, original := seededUsageImportHandler()

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -129,6 +130,49 @@ func TestSessionClosePropagatesCancellation(t *testing.T) {
 	if !called {
 		t.Fatal("missing session DELETE")
 	}
+}
+
+func TestSessionCloseHasIndependentDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		started := time.Now()
+		r := newRemote(cleanupTransport(func(req *http.Request) (*http.Response, error) {
+			if _, ok := req.Context().Deadline(); !ok {
+				t.Fatal("session cleanup has no deadline")
+			}
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}))
+		s := mcpSession{client: r.httpClient(), remote: r, sessionID: "fixture"}
+		s.close(ctx)
+		if elapsed := time.Since(started); elapsed != mcpCloseTimeout || ctx.Err() != nil {
+			t.Fatalf("cleanup elapsed=%v caller error=%v", elapsed, ctx.Err())
+		}
+	})
+}
+
+func TestFinalizeRetryRespectsCallerDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const retryInterval = 250 * time.Millisecond
+		const budget = time.Minute + 100*time.Millisecond
+		ctx, cancel := context.WithTimeout(t.Context(), budget)
+		defer cancel()
+		started := time.Now()
+		transport := &fakeTransport{handle: func(_ recordedRequest, i int) *http.Response {
+			if time.Since(started) != time.Duration(i)*retryInterval {
+				t.Fatal("finalization retried without the expected delay")
+			}
+			return response(http.StatusOK, "application/json", `{"status":"retry"}`)
+		}}
+		r := newRemote(transport)
+		err := r.finalize(ctx, r.httpClient(), "file_test", nil)
+		if err != context.DeadlineExceeded || time.Since(started) != budget {
+			t.Fatalf("finalization elapsed=%v error=%v", time.Since(started), err)
+		}
+		if calls := len(transport.all()); calls != int(budget/retryInterval)+1 {
+			t.Fatalf("unexpected number of finalization attempts: %d", calls)
+		}
+	})
 }
 
 func TestFinalizeWaitsForUpstream(t *testing.T) {

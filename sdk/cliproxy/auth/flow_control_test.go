@@ -12,6 +12,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	executor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/flowcontrol"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 type flowFixtureExecutor struct {
@@ -354,5 +355,101 @@ func TestFlowV3PreviewAccountMetadataIsNotInvented(t *testing.T) {
 		if row.Complete || row.CanStart || row.Matches[0].Known {
 			t.Fatal("invented target is shown usable", row)
 		}
+	}
+}
+
+func TestFlowAccountProbeKeepsWinningAffinity(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		t.Run(map[bool]string{false: "alternative", true: "original"}[full], func(t *testing.T) {
+			m, e, first := flowFixture(t, flowcontrol.Config{Version: 3, Enabled: true, Rules: []flowcontrol.Rule{{ID: "account", Stage: "attempt", Scope: "account", MaxConcurrent: 1}}})
+			second, err := m.Register(t.Context(), &Auth{ID: first.ID + "-other", Provider: first.Provider, Status: StatusActive})
+			if err != nil {
+				t.Fatal(err)
+			}
+			registerTestAdvisorModel(t, second.ID, second.Provider, "flow-model")
+			third, err := m.Register(t.Context(), &Auth{ID: first.ID + "-third", Provider: first.Provider, Status: StatusActive})
+			if err != nil {
+				t.Fatal(err)
+			}
+			registerTestAdvisorModel(t, third.ID, third.Provider, "flow-model")
+			s := NewSessionAffinitySelector(&FillFirstSelector{})
+			defer s.Stop()
+			m.SetSelector(s)
+			advisor := &testOutcomeAdvisorScheduler{testBindingAdvisorScheduler: &testBindingAdvisorScheduler{advisorActive: true, advise: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+				preferred := second.ID
+				for _, c := range req.Candidates {
+					if c.ID == first.ID {
+						preferred = first.ID
+					}
+				}
+				return pluginapi.SchedulerPickResponse{Handled: true, AuthID: preferred}, true, nil
+			}}}
+			m.SetPluginScheduler(advisor)
+			opts := executor.Options{Metadata: map[string]any{}, Headers: http.Header{"X-Claude-Code-Session-Id": {"flow-session"}}}
+			want := second
+			for _, a := range []*Auth{first, second, third} {
+				if a == second && !full {
+					break
+				}
+				p, err := m.flowControl.Acquire(t.Context(), m.flowIdentity(a, executor.Request{Model: "flow-model"}, opts), 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer p.Release()
+			}
+			if full {
+				want = first
+			}
+			picked, _, _, err := m.pickNextMixed(withPreDispatchSelection(t.Context()), []string{e.Identifier()}, "flow-model", opts, nil)
+			if err != nil || picked == nil || picked.ID != want.ID {
+				t.Fatalf("unexpected candidate, want %s: %v", want.ID, err)
+			}
+			if len(advisor.outcomes) != 1 || advisor.outcomes[0].result != pluginapi.SessionBindingOutcomeUnbound || advisor.outcomes[0].selectionID != "" {
+				t.Fatalf("outcomes before admission: %+v", advisor.outcomes)
+			}
+			m.commitPreDispatchSelection(picked, opts)
+			selectionID, _ := opts.Metadata[executor.SelectionIDMetadataKey].(string)
+			if len(advisor.outcomes) != 2 || advisor.outcomes[1].result != pluginapi.SessionBindingOutcomeApplied || selectionID == "" || advisor.outcomes[1].selectionID != selectionID {
+				t.Fatalf("outcomes after admission: %+v", advisor.outcomes)
+			}
+			primary, _ := extractSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+			if got, ok := s.cache.Get(sessionAffinityCacheKey("mixed", primary, "flow-model", "")); !ok || got != want.ID {
+				t.Fatalf("cached %q, want %q", got, want.ID)
+			}
+		})
+	}
+}
+
+func TestFlowAccountProbeRestoresOnlyAdmittedBinding(t *testing.T) {
+	m, e, first := flowFixture(t, flowcontrol.Config{Version: 3, Enabled: true, Rules: []flowcontrol.Rule{{ID: "account", Stage: "attempt", Scope: "account", MaxConcurrent: 1}}})
+	second, err := m.Register(t.Context(), &Auth{ID: first.ID + "-other", Provider: first.Provider, Status: StatusActive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerTestAdvisorModel(t, second.ID, second.Provider, "flow-model")
+	s := NewSessionAffinitySelector(&FillFirstSelector{})
+	defer s.Stop()
+	m.SetSelector(s)
+	plugin := &fakeAdvisorAndRestorerPlugin{store: newFakePersistedBindingStore(), restorerEnabled: true, lookupHook: func(_ context.Context, req pluginapi.SessionBindingRestoreLookupRequest) (pluginapi.SessionBindingRestoreLookupResponse, bool, error) {
+		id := second.ID
+		if len(req.Candidates) > 1 {
+			id = first.ID
+		}
+		return pluginapi.SessionBindingRestoreLookupResponse{Handled: true, AuthID: id, LastActiveAt: req.HostStartedAt.Add(-time.Second), CrossAccount: id == first.ID}, true, nil
+	}}
+	m.SetPluginScheduler(plugin)
+	opts := newExplicitSessionOpts("flow-restore")
+	permit, err := m.flowControl.Acquire(t.Context(), m.flowIdentity(first, executor.Request{Model: "flow-model"}, opts), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer permit.Release()
+	picked, _, _, err := m.pickNextMixed(withPreDispatchSelection(t.Context()), []string{e.Identifier()}, "flow-model", opts, nil)
+	if err != nil || picked == nil || picked.ID != second.ID || len(plugin.restoredEvents) != 0 || isCrossAccountFailoverMetadata(opts.Metadata) {
+		t.Fatalf("probe leaked the rejected binding: %v", err)
+	}
+	m.commitPreDispatchSelection(picked, opts)
+	if len(plugin.restoredEvents) != 1 || plugin.restoredEvents[0].AuthID != second.ID {
+		t.Fatal("missing restore confirmation for the winning credential")
 	}
 }

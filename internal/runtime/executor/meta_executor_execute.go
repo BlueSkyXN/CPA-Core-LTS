@@ -235,6 +235,13 @@ func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	if len(out.sourceEvent) > 0 {
 		reporter.ObserveResponseModel(out.sourceEvent)
 	}
+	if isSummaryTurn(ctx) {
+		if errSummary := helps.ValidateResponsesCompactionSummary(out.payload); errSummary != nil {
+			err = statusErr{code: http.StatusBadGateway, msg: errSummary.Error()}
+			upstreamUsage.PublishFailure(ctx, reporter, err)
+			return resp, err
+		}
+	}
 	if detail, ok := helps.ParseCodexUsage(out.sourceEvent); ok {
 		reporter.Publish(ctx, detail)
 	} else {
@@ -373,7 +380,7 @@ func (e *MetaExecutor) executeMetaCompactionWithDecision(ctx context.Context, au
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.CompactionHooks = nil
 
-	ctx = helps.WithSummaryExecution(ctx)
+	ctx = context.WithValue(helps.WithSummaryExecution(ctx), summaryTurnKey{}, true)
 	summaryResp, errSummary := e.Execute(ctx, auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary

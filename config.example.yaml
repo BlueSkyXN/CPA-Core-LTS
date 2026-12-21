@@ -1,36 +1,39 @@
 # CPA-Core-LTS v8 configuration. Legacy files remain readable; migration is explicit.
 # LTS Flow, Amp, and request-body limits retain their existing root keys.
+config-version: 8
+
 # Maximum size in bytes for standard protocol-handler JSON request bodies and
 # every decoded Content-Encoding layer. The safe default is 16 MiB. Set a positive
 # value to allow larger bounded multimodal requests; 0 or negative values use the default.
 api-request-body-max-bytes: 16777216
+
 # Credential concurrency is configured by Home in Home mode. The synthesized Home config is
 # authoritative and local values, including the values below, are ignored. Do not use local
 # configuration to override a Home concurrency policy.
-# credential-concurrency:
-#   lifecycle-config-revision: 1
-#   observation-barrier-revision: 0
-#   cpa-heartbeat-timeout: "3s"
-#   cpa-cancel-bound: "5s"
-#   reclaim-grace: "5s"
-#   cleanup-interval: "5s"
-#   release-flush-interval: 250ms
-#   release-max-backoff: 2s
-#   busy-retry-min: 250ms
-#   busy-retry-max: 1s
-#   max-limit: 1000000
-
-# Credential in-flight observation snapshot contract.
-# credential-in-flight:
-#   snapshot-interval: 2s
-#   stale-after: 10s
-#   max-part-bytes: 262144
-#   max-part-count: 64
-#   max-revision-bytes: 16777216
-#   max-aggregate-groups: 100000
-#   max-details: 10000
-#   max-string-bytes: 256
-#   staging-retention: 1m
+# credentials:
+#     concurrency:
+#       lifecycle-config-revision: 1
+#       observation-barrier-revision: 0
+#       cpa-heartbeat-timeout: "3s"
+#       cpa-cancel-bound: "5s"
+#       reclaim-grace: "5s"
+#       cleanup-interval: "5s"
+#       release-flush-interval: 250ms
+#       release-max-backoff: 2s
+#       busy-retry-min: 250ms
+#       busy-retry-max: 1s
+#       max-limit: 1000000
+#     # Credential in-flight observation snapshot contract.
+#     in-flight:
+#       snapshot-interval: 2s
+#       stale-after: 10s
+#       max-part-bytes: 262144
+#       max-part-count: 64
+#       max-revision-bytes: 16777216
+#       max-aggregate-groups: 100000
+#       max-details: 10000
+#       max-string-bytes: 256
+#       staging-retention: 1m
 
 # Standard dynamic library plugins are trusted in-process code. They are disabled by default.
 # Build Go examples with go build -buildmode=c-shared for the target GOOS/GOARCH.
@@ -68,15 +71,13 @@ plugins:
             config2: "string"
             config3: 3
             mode: "safe" # enum example: safe, fast
-# Core auth auto-refresh and manual refresh-all worker pool size (OAuth/file-based auth token refresh).
-# When > 0, overrides the default worker count (16).
-# auth-auto-refresh-workers: 16
 
-# Quota exceeded behavior (legacy keys stay commented; set them explicitly to enable)
+# Optional quota fallback settings.
 # quota-exceeded:
 #     switch-project: true # Whether to automatically switch to another project when a quota is exceeded
 #     switch-preview-model: true # Whether to automatically switch to a preview model when a quota is exceeded
-# antigravity-credits moved to the Claude provider example below.
+# Configure credit fallback under oauth.providers.antigravity.antigravity-credits.
+
 # Routing strategy for selecting credentials when multiple match.
 routing:
     # An explicitly configured auto alias always uses its own credentials.
@@ -209,6 +210,135 @@ requests:
     #   keepalive-seconds: 15   # Default: 0 (disabled). <= 0 disables keep-alives.
     #   bootstrap-retries: 1    # Default: 0 (disabled). Retries before first byte is sent.
     #   send-keepalive-before-ft: false # 首个 token 前发送 SSE 心跳，需启用 keepalive-seconds。
+
+    # Optional payload configuration (canonical v8 location: requests.payload).
+    # Execution-scope examples and boundaries: docs/lts/payload-execution-scope.md
+    # payload:
+    #   default: # Default rules only set parameters when they are missing in the payload.
+    #     - models:
+    #         - name: "gemini-2.5-pro" # Supports wildcards (e.g., "gemini-*")
+    #           scope: "any" # optional: any (default), requested (client model), or upstream (resolved model)
+    #           protocol: "gemini" # restricts the rule to a specific protocol, options: openai, gemini, claude, codex, antigravity, meta
+    #           from-protocol: "responses" # restricts the rule to the source protocol, options: openai, responses, gemini, claude
+    #           auth-kind: "apikey" # optional: selected upstream credential kind, apikey or oauth
+    #           request-paths: # optional non-empty list of exact CPA business paths, not upstream URLs
+    #             - /v1/responses
+    #             - /backend-api/codex/responses
+    #           headers: # all configured request headers must match; values support "*" wildcards
+    #             X-Client-Tier: "tenant-*-region-*"
+    #           match: # all payload JSON paths must equal the configured values
+    #             - "metadata.client": "codex"
+    #           not-match: # payload JSON paths must not equal the configured values
+    #             - "metadata.mode": "dev"
+    #           exist: # all payload JSON paths must exist and not be null
+    #             - "tools.#(type==\"web_search\").type"
+    #           not-exist: # all payload JSON paths must be missing or null
+    #             - "metadata.disable_payload"
+    #       params: # JSON path (gjson/sjson syntax) -> value
+    #         "generationConfig.thinkingConfig.thinkingBudget": 32768
+    #     - models:
+    #         - name: "muse-*"
+    #           protocol: "meta"
+    #       params:
+    #         prompt_cache_retention: "24h" # opt into Meta's 24h prompt cache when the client omits prompt_cache_retention
+    #   default-raw: # Default raw rules set parameters using raw JSON when missing (must be valid JSON).
+    #     - models:
+    #         - name: "gemini-2.5-pro" # Supports wildcards (e.g., "gemini-*")
+    #           protocol: "gemini" # restricts the rule to a specific protocol, options: openai, gemini, claude, codex, antigravity, meta
+    #       params: # JSON path (gjson/sjson syntax) -> raw JSON value (strings are used as-is, must be valid JSON)
+    #         "generationConfig.responseJsonSchema": "{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}}}"
+    #   override: # Override rules always set parameters, overwriting any existing values.
+    #     - models:
+    #         - name: "gpt-5.4-fast"
+    #           protocol: "codex"
+    #         - name: "gpt-5.5-fast"
+    #           protocol: "codex"
+    #       params:
+    #         service_tier: priority
+    #     - models:
+    #         - name: "gpt-*" # Supports wildcards (e.g., "gpt-*")
+    #           scope: "requested" # use requested to distinguish aliases such as gpt-5.5-fast from upstream gpt-5.5
+    #           protocol: "codex" # restricts the rule to a specific protocol, options: openai, gemini, claude, codex, antigravity, meta
+    #       params: # JSON path (gjson/sjson syntax) -> value
+    #         "reasoning.effort": "high"
+    #     - models:
+    #         - name: "claude-fable-5-1"
+    #           protocol: "claude"
+    #       params:
+    #         max_tokens: 128000 # override the final Claude Messages output budget after protocol translation
+    #   override-raw: # Override raw rules always set parameters using raw JSON (must be valid JSON).
+    #     # Daybreak Blue injection for the oauth.model-alias "<base>-blue" recipe.
+    #     # scope: requested restricts the rule to calls that explicitly select the
+    #     # virtual model, so the plain base model is never modified. If the upstream
+    #     # rejects the program (403 access_program_not_enabled) the proxy rotates to
+    #     # another credential without cooling the base model on this one.
+    #     - models:
+    #         - name: "gpt-5.6-sol-blue"
+    #           protocol: codex
+    #           scope: requested
+    #       params:
+    #         access_programs:
+    #           cyber: daybreak_blue
+    #     - models:
+    #         - name: "gpt-*" # Supports wildcards (e.g., "gpt-*")
+    #           protocol: "codex" # restricts the rule to a specific protocol, options: openai, gemini, claude, codex, antigravity, meta
+    #       params: # JSON path (gjson/sjson syntax) -> raw JSON value (strings are used as-is, must be valid JSON)
+    #         "response_format": "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\",\"schema\":{\"type\":\"object\"}}}"
+    #   replace: # Ordered literal and Go RE2 regex replacements in existing strings; runs after overrides, before filter.
+    #     - models:
+    #         - name: "*"
+    #           protocol: "claude"
+    #           from-protocol: "openai"
+    #       target:
+    #         role: user # system, developer, or user
+    #         positions: [1, 2] # One-based positions of the selected role in the final upstream body; missing positions are skipped.
+    #         # all: true      # Select all messages of this role instead of positions (mutually exclusive).
+    #       replacements: # Each entry is either {"source": "destination"} (literal) or {pattern, replacement} (Go RE2 regex; $1/${1} expand captures).
+    #         - "you are hero": "you are fool"
+    #         - "remove this phrase": ""
+    #         - pattern: '(?i)\bhero\b'
+    #           replacement: "friend"
+    #         - pattern: '(?s)<debug>.*?</debug>'
+    #           replacement: ""
+    #       # Invalid regex entries are skipped with an index-only warning; other replacements still run.
+    #       # Role targets process text blocks separately; assistant replies, images, tools, and thinking are not modified.
+    #       # Supported layouts: OpenAI Chat, Claude, Responses/Codex, Gemini, and Antigravity.
+    #       # system includes Claude system, Gemini systemInstruction, and Responses instructions (each counts as one message, before any system messages).
+    #       # developer merged into system during translation must be selected as system.
+    #       # Matching uses final upstream roles, not the original client roles.
+    #     - models:
+    #         - name: "*"
+    #           protocol: "codex"
+    #       target:
+    #         paths: # Alternative to role/positions/all (mutually exclusive); paths are relative to the provider payload root.
+    #           - 'tools.#(type=="function")#.description'
+    #           - "metadata.description"
+    #       replacements: # Same ordered literal and Go RE2 regex rules as role targets; $1/${1} expand captures.
+    #         - "old name": "new name"
+    #         - "remove this phrase": ""
+    #         - pattern: '(?i)user-(\d+)'
+    #           replacement: 'account-${1}'
+    #         - pattern: '(?s)<debug>.*?</debug>'
+    #           replacement: ""
+    #       # Invalid regex entries are skipped with an index-only warning; other replacements still run.
+    #       # Path targets edit only existing string nodes, regardless of role or field; missing/non-string nodes are skipped.
+    #       # Objects/arrays are not traversed recursively; duplicate resolved paths are replaced once per rule.
+    #   filter: # Filter rules remove specified parameters from the payload.
+    #     - models:
+    #         - name: "gemini-2.5-pro" # Supports wildcards (e.g., "gemini-*")
+    #           protocol: "gemini" # restricts the rule to a specific protocol, options: openai, gemini, claude, codex, antigravity, meta
+    #       params: # JSON paths (gjson/sjson syntax) to remove from the payload
+    #         - "generationConfig.thinkingConfig.thinkingBudget"
+    #         - "generationConfig.responseJsonSchema"
+    #     - models:
+    #         - name: "gpt-*" # Supports wildcards (e.g., "gpt-*")
+    #           protocol: "codex"
+    #       params:
+    #         # Flat tools array (standard OpenAI format or Codex CLI < 0.154):
+    #         - 'tools.#(name=="apply_patch")'
+    #         # Nested additional_tools structure in input[] (Codex CLI >= 0.154 "Responses Lite"):
+    #         - 'input.#(type=="additional_tools")#.tools.#(name=="functions")#.tools.#(name=="apply_patch")#'
+
 multimedia:
     # Experimental MP4 staging and video reads for authenticated Codex OAuth clients.
     # Review account routing and retention in docs/codex-video.md before enabling.
@@ -696,6 +826,10 @@ management:
     # An unsupported source skips the download and keeps any existing local panel.
     panel-github-repository: "https://github.com/BlueSkyXN/CPA-Panel-LTS"
 oauth:
+    # Core auth auto-refresh and manual refresh-all worker pool size (OAuth/file-based auth token refresh).
+    # When > 0, overrides the default worker count (16).
+    # auth-auto-refresh-workers: 16
+
     # OAuth 渠道模型策略与账号策略共同作用于真实模型 ID；空的已启用 allowlist 排除全部模型。
     # model-policy:
     #     copilot:
@@ -703,18 +837,164 @@ oauth:
     #         denylist: {enabled: true, models: ["*-preview"]}
     # Authentication directory (supports ~ for home directory)
     auth-dir: "~/.cli-proxy-api"
+
+    # Global OAuth model name aliases (per channel)
+    # These aliases rename model IDs for both model listing and request routing.
+    # Supported channels: vertex, aistudio, antigravity, claude, codex, kimi, xai, meta.
+    # NOTE: Aliases do not apply to gemini-api-key, interactions-api-key, codex-api-key, xai-api-key, meta-api-key, claude-api-key, openai-compatibility, vertex-api-key, or ampcode.
+    # NOTE: Because aliases affect the merged /v1 model list and merged request routing, overlapping
+    # client-visible names can become ambiguous across providers. /api/provider/{provider}/... helps
+    # you select the protocol surface, but inference backend selection can still follow the resolved
+    # model/alias. For strict backend pinning, use unique aliases/prefixes or avoid overlapping names.
+    # You can repeat the same name with different aliases to expose multiple client model names.
+    # Optional per-entry fields:
+    #   fork: true                  # keep the upstream model and also expose the alias as a separate client-visible model
+    #   display-name: "Model Name" # override the human-readable name shown in model catalogs
+    #   force-mapping: true         # rewrite upstream response model fields back to the client-visible alias (example below uses antigravity only)
+    # Per-auth OAuth aliases can also be stored in an OAuth auth JSON file as "model_aliases".
+    # Legacy "model-aliases" credentials remain supported and are normalized at load time.
+    # They apply only to that selected auth and take precedence over global aliases for the same client-visible alias.
+    # Example auth JSON:
+    # {
+    #   "type": "codex",
+    #   "email": "user@example.com",
+    #   "model_aliases": [
+    #     {"name": "gpt-5.3-codex-spark", "alias": "gpt-5.5"},
+    #     {"name": "gpt-5.3-codex-spark", "alias": "gpt-5.4"}
+    #   ]
+    # }
+    # model-alias:
+    #   vertex:
+    #     - name: "gemini-2.5-pro"
+    #       alias: "g2.5p"
+    #   aistudio:
+    #     - name: "gemini-2.5-pro"
+    #       alias: "g2.5p"
+    #   antigravity:
+    #     - name: "gemini-pro-agent"                   # upstream Antigravity model id
+    #       alias: "gemini-3.1-pro-preview"            # client-visible id (Gemini 3.1 Pro Preview)
+    #       display-name: "Antigravity Gemini 3.1 Pro" # optional catalog display name
+    #       fork: true
+    #       force-mapping: true
+    #   claude:
+    #     - name: "claude-sonnet-4-5-20250929"
+    #       alias: "cs4.5"
+    #   codex:
+    #     - name: "gpt-5"
+    #       alias: "g5"
+    #     # Daybreak Blue model-name recipe (approved Codex OAuth accounts): expose a
+    #     # "<base>-blue" virtual model that reaches the upstream as the base model
+    #     # with access_programs.cyber=daybreak_blue injected. The plain base model
+    #     # keeps its default behavior. Requires the matching requests.payload rule.
+    #     - name: "gpt-5.6-sol"
+    #       alias: "gpt-5.6-sol-blue"
+    #       fork: true
+    #       display-name: "GPT-5.6 Sol (Daybreak Blue)"
+    #   kimi:
+    #     - name: "kimi-k2.5"
+    #       alias: "k2.5"
+    #   xai:
+    #     - name: "grok-4.3"
+    #       alias: "grok-latest"
+    #   meta:
+    #     - name: "muse-spark-1.3"
+    #       alias: "muse-latest"
+    #   sample-provider:                  # plugin provider keys are supported for OAuth plugins
+    #     - name: "sample-model-latest"
+    #       alias: "sample-latest"
+
+    # OAuth provider excluded models
+    # excluded-models:
+    #   vertex:
+    #     - "gemini-3-pro-preview"
+    #   aistudio:
+    #     - "gemini-3-pro-preview"
+    #   antigravity:
+    #     - "gemini-3-pro-preview"
+    #   claude:
+    #     - "claude-3-5-haiku-20241022"
+    #   codex:
+    #     - "gpt-5-codex-mini"
+    #   kimi:
+    #     - "kimi-k2-thinking"
+    #   xai:
+    #     - "grok-3-mini"
+    #   meta:
+    #     - "muse-spark-1.1"
+
+    # OAuth provider request-scoped error rules (custom error classification for OAuth credentials)
+    # request-scoped-errors:
+    #   vertex:
+    #     - status: 400
+    #       match:
+    #         - "maximum_context_length"
+    #         - "context_length_exceeded"
+    #       match-regexr:
+    #         - "maximum_context_length$"
+    #         - "^context_length_exceeded"
+    #       action: "stop" # options: "stop", "stop-and-cooldown", "continue", "continue-and-cooldown"
+    #   aistudio:
+    #     - status: 400
+    #       match:
+    #         - "invalid_argument"
+    #       action: "stop"
+    #   antigravity:
+    #     - status: 500
+    #       match:
+    #         - "internal_server_error"
+    #       action: "stop-and-cooldown"
+    #   claude:
+    #     - status: 400
+    #       match:
+    #         - "prompt is too long"
+    #       action: "stop"
+    #   codex:
+    #     - status: 400
+    #       match:
+    #         - "context_window_exceeded"
+    #       action: "stop"
+    #   kimi:
+    #     - status: 400
+    #       match:
+    #         - "length_limit"
+    #       action: "stop"
+    #   xai:
+    #     - status: 400
+    #       match:
+    #         - "max_tokens_exceeded"
+    #       action: "stop"
+    #   meta:
+    #     - status: 400
+    #       match:
+    #         - "context_length_exceeded"
+    #       action: "stop"
+
     providers:
         # Claude OAuth login scopes. Set false to omit org:create_api_key on new logins.
         # claude:
         #     oauth-include-create-api-key: true
         antigravity:
+            # Signature cache validation for thinking blocks (Antigravity/Claude).
+            # When true (default), cached signatures are preferred and validated.
+            # When false, client signatures are used directly after normalization (bypass mode for testing).
+            # signature-cache-enabled: true
+
+            # Bypass mode signature validation strictness (only applies when signature cache is disabled).
+            # When true, validates full Claude protobuf tree (Field 2 -> Field 1 structure).
+            # When false (default), only checks R/E prefix + base64 + first byte 0x12.
+            # signature-bypass-strict: false
+
             # refresh-mode: proactive
             # refresh-lead: 5m
             # gzip-request-min-bytes: -1
             # preserve-stream-usage-metadata: false
             # user-agent-platform: host
             # strict-hub-envelope: false
-            # aicode-endpoint-mode: "v1internal" # auto, v1internal or v1alpha
+            # v1internal (default), v1alpha, or auto (follow upstream endpoint and migration flags).
+            # USE_AICODE overrides YAML and Panel at runtime, including after a configuration reload.
+            # 1/t/true/yes/on selects v1alpha. 0/f/false/no/off selects v1internal.
+            # Matching ignores case and surrounding whitespace. Unset or unrecognized values use YAML.
+            # aicode-endpoint-mode: "v1internal"
             # skip-refresh-on-tos-violation: false
             antigravity-credits: true # Whether to use credits as last-resort fallback when all free-tier auths are exhausted for Claude models
             # sensitive-words:             # optional: words to obfuscate with zero-width characters in system instructions
@@ -741,6 +1021,7 @@ oauth:
         #   client-version: ""
         # Devin provider behavior.
         # devin:
+        #     model-level-cooling: true # Limit daily/weekly quota cooldowns to the requested model. Default: false.
         #     sensitive-words:             # optional: words to obfuscate with zero-width characters in system instructions and prompts
         #         - "API"
         #         - "proxy"
@@ -791,6 +1072,8 @@ observability:
     logs:
         # Enable debug logging
         debug: false
+        # Log individual requests and responses. Disabled by default. Logs may contain user content.
+        # request-log: true
         # When true, write application logs to rotating files instead of stdout
         logging-to-file: false
         # Maximum total size (MB) of log files under the logs directory. When exceeded, the oldest log
@@ -814,17 +1097,6 @@ observability:
         # The local Redis RESP usage output is disabled.
         # Default: 60. Max: 3600.
         redis-usage-queue-retention-seconds: 60
-config-version: 8
-
-# Signature cache validation for thinking blocks (Antigravity/Claude).
-# When true (default), cached signatures are preferred and validated.
-# When false, client signatures are used directly after normalization (bypass mode for testing).
-# antigravity-signature-cache-enabled: true
-
-# Bypass mode signature validation strictness (only applies when signature cache is disabled).
-# When true, validates full Claude protobuf tree (Field 2 -> Field 1 structure).
-# When false (default), only checks R/E prefix + base64 + first byte 0x12.
-# antigravity-signature-bypass-strict: false
 
 # API-key upstreams are separate from access.api-keys (client authentication).
 # Each provider contains named groups: one base-url, shared settings, and a keys list.
@@ -1322,265 +1594,6 @@ config-version: 8
 #       to: "gemini-claude-sonnet-4-5-thinking"
 #     - from: "claude-haiku-4-5-20251001"
 #       to: "gemini-2.5-flash"
-
-# Global OAuth model name aliases (per channel)
-# These aliases rename model IDs for both model listing and request routing.
-# Supported channels: vertex, aistudio, antigravity, claude, codex, kimi, xai, meta.
-# NOTE: Aliases do not apply to gemini-api-key, interactions-api-key, codex-api-key, xai-api-key, meta-api-key, claude-api-key, openai-compatibility, vertex-api-key, or ampcode.
-# NOTE: Because aliases affect the merged /v1 model list and merged request routing, overlapping
-# client-visible names can become ambiguous across providers. /api/provider/{provider}/... helps
-# you select the protocol surface, but inference backend selection can still follow the resolved
-# model/alias. For strict backend pinning, use unique aliases/prefixes or avoid overlapping names.
-# You can repeat the same name with different aliases to expose multiple client model names.
-# Optional per-entry fields:
-#   fork: true                  # keep the upstream model and also expose the alias as a separate client-visible model
-#   display-name: "Model Name" # override the human-readable name shown in model catalogs
-#   force-mapping: true         # rewrite upstream response model fields back to the client-visible alias (example below uses antigravity only)
-# Per-auth OAuth aliases can also be stored in an OAuth auth JSON file as "model_aliases".
-# Legacy "model-aliases" credentials remain supported and are normalized at load time.
-# They apply only to that selected auth and take precedence over global aliases for the same client-visible alias.
-# Example auth JSON:
-# {
-#   "type": "codex",
-#   "email": "user@example.com",
-#   "model_aliases": [
-#     {"name": "gpt-5.3-codex-spark", "alias": "gpt-5.5"},
-#     {"name": "gpt-5.3-codex-spark", "alias": "gpt-5.4"}
-#   ]
-# }
-# oauth-model-alias:
-#   vertex:
-#     - name: "gemini-2.5-pro"
-#       alias: "g2.5p"
-#   aistudio:
-#     - name: "gemini-2.5-pro"
-#       alias: "g2.5p"
-#   antigravity:
-#     - name: "gemini-pro-agent"                   # upstream Antigravity model id
-#       alias: "gemini-3.1-pro-preview"            # client-visible id (Gemini 3.1 Pro Preview)
-#       display-name: "Antigravity Gemini 3.1 Pro" # optional catalog display name
-#       fork: true
-#       force-mapping: true
-#   claude:
-#     - name: "claude-sonnet-4-5-20250929"
-#       alias: "cs4.5"
-#   codex:
-#     - name: "gpt-5"
-#       alias: "g5"
-#     # Daybreak Blue model-name recipe (approved Codex OAuth accounts): expose a
-#     # "<base>-blue" virtual model that reaches the upstream as the base model
-#     # with access_programs.cyber=daybreak_blue injected. The plain base model
-#     # keeps its default behavior. Requires the payload rule below.
-#     - name: "gpt-5.6-sol"
-#       alias: "gpt-5.6-sol-blue"
-#       fork: true
-#       display-name: "GPT-5.6 Sol (Daybreak Blue)"
-#   kimi:
-#     - name: "kimi-k2.5"
-#       alias: "k2.5"
-#   xai:
-#     - name: "grok-4.3"
-#       alias: "grok-latest"
-#   meta:
-#     - name: "muse-spark-1.3"
-#       alias: "muse-latest"
-#   sample-provider:                  # plugin provider keys are supported for OAuth plugins
-#     - name: "sample-model-latest"
-#       alias: "sample-latest"
-
-# OAuth provider excluded models
-# oauth-excluded-models:
-#   vertex:
-#     - "gemini-3-pro-preview"
-#   aistudio:
-#     - "gemini-3-pro-preview"
-#   antigravity:
-#     - "gemini-3-pro-preview"
-#   claude:
-#     - "claude-3-5-haiku-20241022"
-#   codex:
-#     - "gpt-5-codex-mini"
-#   kimi:
-#     - "kimi-k2-thinking"
-#   xai:
-#     - "grok-3-mini"
-#   meta:
-#     - "muse-spark-1.1"
-
-# OAuth provider request-scoped error rules (custom error classification for OAuth credentials)
-# oauth-request-scoped-errors:
-#   vertex:
-#     - status: 400
-#       match:
-#         - "maximum_context_length"
-#         - "context_length_exceeded"
-#       match-regexr:
-#         - "maximum_context_length$"
-#         - "^context_length_exceeded"
-#       action: "stop" # options: "stop", "stop-and-cooldown", "continue", "continue-and-cooldown"
-#   aistudio:
-#     - status: 400
-#       match:
-#         - "invalid_argument"
-#       action: "stop"
-#   antigravity:
-#     - status: 500
-#       match:
-#         - "internal_server_error"
-#       action: "stop-and-cooldown"
-#   claude:
-#     - status: 400
-#       match:
-#         - "prompt is too long"
-#       action: "stop"
-#   codex:
-#     - status: 400
-#       match:
-#         - "context_window_exceeded"
-#       action: "stop"
-#   kimi:
-#     - status: 400
-#       match:
-#         - "length_limit"
-#       action: "stop"
-#   xai:
-#     - status: 400
-#       match:
-#         - "max_tokens_exceeded"
-#       action: "stop"
-#   meta:
-#     - status: 400
-#       match:
-#         - "context_length_exceeded"
-#       action: "stop"
-
-# Optional payload configuration (canonical v8 location: requests.payload).
-# Execution-scope examples and boundaries: docs/lts/payload-execution-scope.md
-# payload:
-#   default: # Default rules only set parameters when they are missing in the payload.
-#     - models:
-#         - name: "gemini-2.5-pro" # Supports wildcards (e.g., "gemini-*")
-#           scope: "any" # optional: any (default), requested (client model), or upstream (resolved model)
-#           protocol: "gemini" # restricts the rule to a specific protocol, options: openai, gemini, claude, codex, antigravity, meta
-#           from-protocol: "responses" # restricts the rule to the source protocol, options: openai, responses, gemini, claude
-#           auth-kind: "apikey" # optional: selected upstream credential kind, apikey or oauth
-#           request-paths: # optional non-empty list of exact CPA business paths, not upstream URLs
-#             - /v1/responses
-#             - /backend-api/codex/responses
-#           headers: # all configured request headers must match; values support "*" wildcards
-#             X-Client-Tier: "tenant-*-region-*"
-#           match: # all payload JSON paths must equal the configured values
-#             - "metadata.client": "codex"
-#           not-match: # payload JSON paths must not equal the configured values
-#             - "metadata.mode": "dev"
-#           exist: # all payload JSON paths must exist and not be null
-#             - "tools.#(type==\"web_search\").type"
-#           not-exist: # all payload JSON paths must be missing or null
-#             - "metadata.disable_payload"
-#       params: # JSON path (gjson/sjson syntax) -> value
-#         "generationConfig.thinkingConfig.thinkingBudget": 32768
-#     - models:
-#         - name: "muse-*"
-#           protocol: "meta"
-#       params:
-#         prompt_cache_retention: "24h" # opt into Meta's 24h prompt cache when the client omits prompt_cache_retention
-#   default-raw: # Default raw rules set parameters using raw JSON when missing (must be valid JSON).
-#     - models:
-#         - name: "gemini-2.5-pro" # Supports wildcards (e.g., "gemini-*")
-#           protocol: "gemini" # restricts the rule to a specific protocol, options: openai, gemini, claude, codex, antigravity, meta
-#       params: # JSON path (gjson/sjson syntax) -> raw JSON value (strings are used as-is, must be valid JSON)
-#         "generationConfig.responseJsonSchema": "{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}}}"
-#   override: # Override rules always set parameters, overwriting any existing values.
-#     - models:
-#         - name: "gpt-5.4-fast"
-#           protocol: "codex"
-#         - name: "gpt-5.5-fast"
-#           protocol: "codex"
-#       params:
-#         service_tier: priority
-#     - models:
-#         - name: "gpt-*" # Supports wildcards (e.g., "gpt-*")
-#           scope: "requested" # use requested to distinguish aliases such as gpt-5.5-fast from upstream gpt-5.5
-#           protocol: "codex" # restricts the rule to a specific protocol, options: openai, gemini, claude, codex, antigravity, meta
-#       params: # JSON path (gjson/sjson syntax) -> value
-#         "reasoning.effort": "high"
-#     - models:
-#         - name: "claude-fable-5-1"
-#           protocol: "claude"
-#       params:
-#         max_tokens: 128000 # override the final Claude Messages output budget after protocol translation
-#   override-raw: # Override raw rules always set parameters using raw JSON (must be valid JSON).
-#     # Daybreak Blue injection for the oauth-model-alias "<base>-blue" recipe above.
-#     # scope: requested restricts the rule to calls that explicitly select the
-#     # virtual model, so the plain base model is never modified. If the upstream
-#     # rejects the program (403 access_program_not_enabled) the proxy rotates to
-#     # another credential without cooling the base model on this one.
-#     - models:
-#         - name: "gpt-5.6-sol-blue"
-#           protocol: codex
-#           scope: requested
-#       params:
-#         access_programs:
-#           cyber: daybreak_blue
-#     - models:
-#         - name: "gpt-*" # Supports wildcards (e.g., "gpt-*")
-#           protocol: "codex" # restricts the rule to a specific protocol, options: openai, gemini, claude, codex, antigravity, meta
-#       params: # JSON path (gjson/sjson syntax) -> raw JSON value (strings are used as-is, must be valid JSON)
-#         "response_format": "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\",\"schema\":{\"type\":\"object\"}}}"
-#   replace: # Ordered literal and Go RE2 regex replacements in existing strings; runs after overrides, before filter.
-#     - models:
-#         - name: "*"
-#           protocol: "claude"
-#           from-protocol: "openai"
-#       target:
-#         role: user # system, developer, or user
-#         positions: [1, 2] # One-based positions of the selected role in the final upstream body; missing positions are skipped.
-#         # all: true      # Select all messages of this role instead of positions (mutually exclusive).
-#       replacements: # Each entry is either {"source": "destination"} (literal) or {pattern, replacement} (Go RE2 regex; $1/${1} expand captures).
-#         - "you are hero": "you are fool"
-#         - "remove this phrase": ""
-#         - pattern: '(?i)\bhero\b'
-#           replacement: "friend"
-#         - pattern: '(?s)<debug>.*?</debug>'
-#           replacement: ""
-#       # Invalid regex entries are skipped with an index-only warning; other replacements still run.
-#       # Role targets process text blocks separately; assistant replies, images, tools, and thinking are not modified.
-#       # Supported layouts: OpenAI Chat, Claude, Responses/Codex, Gemini, and Antigravity.
-#       # system includes Claude system, Gemini systemInstruction, and Responses instructions (each counts as one message, before any system messages).
-#       # developer merged into system during translation must be selected as system.
-#       # Matching uses final upstream roles, not the original client roles.
-#     - models:
-#         - name: "*"
-#           protocol: "codex"
-#       target:
-#         paths: # Alternative to role/positions/all (mutually exclusive); paths are relative to the provider payload root.
-#           - 'tools.#(type=="function")#.description'
-#           - "metadata.description"
-#       replacements: # Same ordered literal and Go RE2 regex rules as role targets; $1/${1} expand captures.
-#         - "old name": "new name"
-#         - "remove this phrase": ""
-#         - pattern: '(?i)user-(\d+)'
-#           replacement: 'account-${1}'
-#         - pattern: '(?s)<debug>.*?</debug>'
-#           replacement: ""
-#       # Invalid regex entries are skipped with an index-only warning; other replacements still run.
-#       # Path targets edit only existing string nodes, regardless of role or field; missing/non-string nodes are skipped.
-#       # Objects/arrays are not traversed recursively; duplicate resolved paths are replaced once per rule.
-#   filter: # Filter rules remove specified parameters from the payload.
-#     - models:
-#         - name: "gemini-2.5-pro" # Supports wildcards (e.g., "gemini-*")
-#           protocol: "gemini" # restricts the rule to a specific protocol, options: openai, gemini, claude, codex, antigravity, meta
-#       params: # JSON paths (gjson/sjson syntax) to remove from the payload
-#         - "generationConfig.thinkingConfig.thinkingBudget"
-#         - "generationConfig.responseJsonSchema"
-#     - models:
-#         - name: "gpt-*" # Supports wildcards (e.g., "gpt-*")
-#           protocol: "codex"
-#       params:
-#         # Flat tools array (standard OpenAI format or Codex CLI < 0.154):
-#         - 'tools.#(name=="apply_patch")'
-#         # Nested additional_tools structure in input[] (Codex CLI >= 0.154 "Responses Lite"):
-#         - 'input.#(type=="additional_tools")#.tools.#(name=="functions")#.tools.#(name=="apply_patch")#'
 
 # Optional Flow V3: single-process conjunctive request/attempt admission.
 # All three switches default to false. This does not replace Home or provider quotas.

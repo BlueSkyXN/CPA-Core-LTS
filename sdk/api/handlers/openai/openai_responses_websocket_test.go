@@ -8914,3 +8914,44 @@ func TestForwardResponsesWebsocketDuplexErrorClassificationAfterResponseCreated(
 		}
 	})
 }
+
+func TestWebsocketTimelineRedactsCompactionResponse(t *testing.T) {
+	timeline := newInMemoryWebsocketTimelineLog()
+	payload := []byte(`{"type":"response.completed","response":{"output":[{"type":"compaction","encrypted_content":"cpa-ag-compact-v1:private-capsule"}]}}`)
+	original := bytes.Clone(payload)
+	timeline.Append("response", payload, time.Now())
+	if !bytes.Equal(original, payload) || strings.Contains(timeline.String(), "private-capsule") || !strings.Contains(timeline.String(), "REDACTED COMPACTION") {
+		t.Fatal("unexpected compaction response capture")
+	}
+}
+
+func TestWebsocketTimelineSteerEcho(t *testing.T) {
+	for _, storage := range []string{"memory", "file"} {
+		t.Run(storage, func(t *testing.T) {
+			var source *requestlogging.FileBodySource
+			if storage == "file" {
+				var err error
+				source, err = requestlogging.NewFileBodySourceInDir(t.TempDir(), "steer-echo")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer source.Cleanup()
+			}
+			timeline := newWebsocketTimelineLog(true, source)
+			// 双工后续帧由 executor 直接读取。下游时间线可能只收到上游回显，没有对应的请求帧。
+			for _, event := range []string{"accepted", "pending", "failed", "unknown"} {
+				payload := fmt.Appendf(nil, `{"type":"response.steer.%s","steer":{"input":"private-steer-echo","extra":"private-extension"},"error":{"message":"private-error"}}`, event)
+				original := bytes.Clone(payload)
+				timeline.Append("response", payload, time.Now())
+				if !bytes.Equal(original, payload) {
+					t.Fatal("wire payload mutated")
+				}
+			}
+			timeline.Append("response", []byte(`{"type":"response.completed","response":{"output":"normal-turn"}}`), time.Now())
+			logged := timeline.String()
+			if strings.Contains(logged, "private-") || !strings.Contains(logged, "response.steer.failed") || !strings.Contains(logged, "normal-turn") {
+				t.Fatal("steer echo leaked or normal timeline evidence lost")
+			}
+		})
+	}
+}

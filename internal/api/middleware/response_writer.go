@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -42,7 +43,9 @@ type RequestInfo struct {
 // It is designed to handle both standard and streaming responses, ensuring that logging operations do not block the client response.
 type ResponseWriterWrapper struct {
 	gin.ResponseWriter
-	body                *bytes.Buffer               // body is a buffer to store the response body for non-streaming responses.
+	body                *bytes.Buffer // body is a buffer to store the response body for non-streaming responses.
+	compactionScanner   helps.CompactionLogScanner
+	redactedStream      bool                        // 已写入压缩日志占位，忽略后续分片。
 	bodyTruncated       bool                        // bodyTruncated reports that the response log preview reached its limit.
 	isStreaming         bool                        // isStreaming indicates whether the response is a streaming type (e.g., text/event-stream).
 	streamWriter        logging.StreamingLogWriter  // streamWriter is a writer for handling streaming log entries.
@@ -116,11 +119,7 @@ func (w *ResponseWriterWrapper) Write(data []byte) (int, error) {
 		if w.firstChunkTimestamp.IsZero() {
 			w.firstChunkTimestamp = time.Now()
 		}
-		// For streaming responses: Send to async logging channel (non-blocking)
-		select {
-		case w.chunkChannel <- append([]byte(nil), data...): // Non-blocking send with copy
-		default: // Channel full, skip logging to avoid blocking
-		}
+		w.captureStreamingChunk(data)
 		return n, err
 	}
 
@@ -204,10 +203,7 @@ func (w *ResponseWriterWrapper) WriteString(data string) (int, error) {
 		if w.firstChunkTimestamp.IsZero() {
 			w.firstChunkTimestamp = time.Now()
 		}
-		select {
-		case w.chunkChannel <- []byte(data):
-		default:
-		}
+		w.captureStreamingChunk([]byte(data))
 		return n, err
 	}
 
@@ -275,6 +271,21 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
 
 	// Call original WriteHeader
 	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *ResponseWriterWrapper) captureStreamingChunk(data []byte) {
+	if w.redactedStream {
+		return
+	}
+	// 压缩结果可拆成多次 Write，在首片到达时就替换日志副本。
+	if (w.ginContext != nil && w.ginContext.GetString(requestBodyOverrideContextKey) == helps.RedactedCompactionBody) || w.compactionScanner.Contains(data) {
+		data = []byte(helps.RedactedCompactionBody)
+		w.redactedStream = true
+	}
+	select {
+	case w.chunkChannel <- bytes.Clone(data):
+	default:
+	}
 }
 
 func (w *ResponseWriterWrapper) captureResponseBody(data []byte) {
@@ -755,10 +766,16 @@ func (w *ResponseWriterWrapper) extractRequestBody(c *gin.Context) []byte {
 
 func (w *ResponseWriterWrapper) extractResponseBody(c *gin.Context) []byte {
 	if body := extractBodyOverride(c, responseBodyOverrideContextKey); len(body) > 0 {
+		if helps.ContainsCompactionCapsule(body) {
+			return []byte(helps.RedactedCompactionBody)
+		}
 		return body
 	}
 	if w.body == nil || (w.body.Len() == 0 && !w.bodyTruncated) {
 		return nil
+	}
+	if helps.ContainsCompactionCapsule(w.body.Bytes()) {
+		return []byte(helps.RedactedCompactionBody)
 	}
 	body := bytes.Clone(w.body.Bytes())
 	if !w.bodyTruncated {

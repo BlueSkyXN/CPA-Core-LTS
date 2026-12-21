@@ -708,10 +708,19 @@ func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.
 			return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 		}
 	}
-	if usage, ok := helps.ParseCodexUsage(data); ok && (usage.TotalTokens > 0 || usage.InputTokens > 0) {
-		reporter.Publish(ctx, usage)
-	} else if usage := helps.ParseOpenAIUsage(data); usage.TotalTokens > 0 || usage.InputTokens > 0 {
-		reporter.Publish(ctx, usage)
+	detail, ok := helps.ParseCodexUsage(data)
+	if !ok || (detail.TotalTokens == 0 && detail.InputTokens == 0) {
+		detail = helps.ParseOpenAIUsage(data)
+	}
+	if isSummaryTurn(ctx) {
+		if errSummary := helps.ValidateResponsesCompactionSummary(out); errSummary != nil {
+			err = statusErr{code: http.StatusBadGateway, msg: errSummary.Error()}
+			reporter.PublishFailureWithDetail(ctx, detail, err)
+			return resp, err
+		}
+	}
+	if detail.TotalTokens > 0 || detail.InputTokens > 0 {
+		reporter.Publish(ctx, detail)
 	}
 
 	resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
@@ -1192,7 +1201,7 @@ func (e *KimiExecutor) executeKimiResponsesCompactionWithDecision(ctx context.Co
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.CompactionHooks = nil
 
-	ctx = helps.WithSummaryExecution(ctx)
+	ctx = context.WithValue(helps.WithSummaryExecution(ctx), summaryTurnKey{}, true)
 	summaryResp, errSummary := e.executeResponses(ctx, auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary

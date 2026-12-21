@@ -2,14 +2,19 @@ package store
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-git/go-git/v6"
+	"github.com/go-git/go-git/v6/storage/filesystem/dotgit"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
@@ -19,6 +24,63 @@ import (
 type journalRoundTripper func(*http.Request) (*http.Response, error)
 
 func (r journalRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return r(req) }
+
+func TestGitMirrorWaitsForRefreshRefPublication(t *testing.T) {
+	remote, reader, writer := gitWorkspacePair(t)
+	ref := filepath.Join(remote, filepath.FromSlash(refreshGitRef("receipt", "publishing").String()))
+	tip := reader.syncBase.hash.String() + "\n"
+	starting := make(chan struct{})
+	reader.pullFn = func(context.Context, *git.Worktree, *git.PullOptions) error {
+		close(starting)
+		return git.NoErrAlreadyUpToDate
+	}
+	done := make(chan error, 1)
+	err := writer.withGitRemoteFileLock(func() error {
+		// go-git creates the loose reference before writing its target.
+		writeSeedTestFile(t, ref, "")
+		go func() { done <- reader.EnsureRepository() }()
+		select {
+		case <-starting:
+		case errSync := <-done:
+			return fmt.Errorf("sync exited before listing references: %v", errSync)
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("timed out waiting for mirror sync to start")
+		}
+		select {
+		case errSync := <-done:
+			return fmt.Errorf("mirror read an unfinished refresh ref: %v", errSync)
+		case <-time.After(100 * time.Millisecond):
+		}
+		writeSeedTestFile(t, ref, tip)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errSync := <-done; errSync != nil {
+		t.Fatal(errSync)
+	}
+
+	// An empty ref outside the publication window still signals corruption.
+	reader.pullFn = nil
+	writeSeedTestFile(t, ref, "")
+	if errSync := reader.EnsureRepository(); !errors.Is(errSync, dotgit.ErrEmptyRefFile) {
+		t.Fatalf("sync with empty ref returned %v, want ErrEmptyRefFile", errSync)
+	}
+}
+
+func TestGitMirrorReadsRemoteWithReadOnlyLockfile(t *testing.T) {
+	root := t.TempDir()
+	remote := setupGitRemoteRepository(t, root, "main", testBranchSpec{name: "main", contents: "base\n"})
+	if err := os.WriteFile(filepath.Join(remote, ".cliproxy-refresh.lock"), nil, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	reader := NewGitTokenStore(remote, "", "", "main")
+	reader.SetBaseDir(filepath.Join(root, "mirror", "auths"))
+	if err := reader.EnsureRepository(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestGitRefreshDoesNotDeadlockWithConcurrentSave(t *testing.T) {
 	root := t.TempDir()

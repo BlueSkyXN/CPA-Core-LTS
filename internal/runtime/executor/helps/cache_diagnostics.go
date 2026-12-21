@@ -106,6 +106,7 @@ func (r *UsageReporter) ObserveWebsocketDiagnosticsRequest(body []byte, endpoint
 	if r == nil {
 		return
 	}
+	r.observeExecutionWebsocket(body)
 	headers := make(http.Header)
 	if sessionID != "" {
 		headers.Set("Session-Id", sessionID)

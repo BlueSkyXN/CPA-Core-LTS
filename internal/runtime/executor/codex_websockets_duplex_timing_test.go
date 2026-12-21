@@ -22,7 +22,7 @@ func TestCodexDuplexRejectedFollowupPreservesDispatchTiming(t *testing.T) {
 		payload string
 	}{
 		{"error", `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"invalid_request","message":"synthetic rejection"}}`},
-		{"response_failed", `{"type":"response.failed","response":{"id":"rejected","status":"failed","error":{"type":"invalid_request_error","code":"invalid_request","message":"synthetic rejection"}}}`},
+		{"response_failed", `{"type":"response.failed","response":{"id":"rejected","status":"failed","usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4},"error":{"type":"invalid_request_error","code":"invalid_request","message":"synthetic rejection"}}}`},
 	} {
 		t.Run(rejection.name, func(t *testing.T) {
 			const delay = 40 * time.Millisecond
@@ -119,6 +119,9 @@ func TestCodexDuplexRejectedFollowupPreservesDispatchTiming(t *testing.T) {
 				}
 				if record.Latency < delay || record.TTFB < delay {
 					t.Errorf("attempt %d lost dispatch timing: latency=%v ttfb=%v, want >= %v", attempt, record.Latency, record.TTFB, delay)
+				}
+				if wantFailed && rejection.name == "response_failed" && record.Detail.TotalTokens != 4 {
+					t.Errorf("attempt %d lost reported tokens: got %d, want 4", attempt, record.Detail.TotalTokens)
 				}
 				if wantFailed && record.Size.UpstreamResponseBytes != int64(len(rejection.payload)) {
 					t.Errorf("attempt %d response bytes = %d, want %d", attempt, record.Size.UpstreamResponseBytes, len(rejection.payload))

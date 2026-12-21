@@ -14,8 +14,10 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	auth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	translator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -26,7 +28,7 @@ func TestCodexDuplexInitialFailure(t *testing.T) {
 		quota, headers bool
 	}{
 		{"response_failed_auth", `{"type":"response.failed","response":{"error":{"type":"authentication_error","message":"expired credential"}}}`, 401, false, false},
-		{"response_failed_quota", `{"type":"response.failed","response":{"error":{"type":"usage_limit_reached","message":"quota exhausted","resets_in_seconds":3600}}}`, 429, true, false},
+		{"response_failed_quota", `{"type":"response.failed","response":{"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4},"error":{"type":"usage_limit_reached","message":"quota exhausted","resets_in_seconds":3600}}}`, 429, true, false},
 		// The top-level status is authoritative even when the error type is generic.
 		{"error_auth", `{"type":"error","status":401,"headers":{"X-Request-Id":"initial-rejection"},"error":{"type":"server_error","message":"expired credential"}}`, 401, false, true},
 		{"error_quota", `{"type":"error","status_code":429,"headers":{"X-Request-Id":"initial-rejection"},"error":{"type":"usage_limit_reached","message":"quota exhausted","resets_in_seconds":3600}}`, 429, true, true},
@@ -82,6 +84,8 @@ func TestCodexDuplexInitialFailure(t *testing.T) {
 				req := core.Request{Model: model, Payload: []byte(`{"model":"duplex-initial-failure-model","input":[]}`)}
 				opts := core.Options{SourceFormat: translator.FromString("codex"), Metadata: map[string]any{core.ExecutionSessionMetadataKey: t.Name()}}
 				if !failover {
+					records := make(chan usage.Record, 2)
+					ctx = helps.WithExecutionUsageSink(ctx, func(record usage.Record) { records <- record })
 					result, err := exec.ExecuteStream(ctx, bad, req, opts)
 					if err != nil {
 						t.Fatal(err)
@@ -121,6 +125,14 @@ func TestCodexDuplexInitialFailure(t *testing.T) {
 						}
 					case <-ctx.Done():
 						t.Fatal("rejected stream did not terminate")
+					}
+					if len(records) != 1 {
+						t.Fatalf("expected one rejected attempt, got %d", len(records))
+					}
+					record := <-records
+					wantTokens := ojson.Get(tc.payload, "response.usage.total_tokens").Int()
+					if !record.Failed || record.Detail.TotalTokens != wantTokens {
+						t.Errorf("failed=%t, tokens=%d, want failed with %d reported tokens", record.Failed, record.Detail.TotalTokens, wantTokens)
 					}
 				} else {
 					manager := auth.NewManager(nil, &auth.FillFirstSelector{}, nil)

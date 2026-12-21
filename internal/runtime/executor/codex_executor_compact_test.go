@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -1414,6 +1416,14 @@ func TestCodexExecutor_IsCompatCompactionMatrix_Issue7406(t *testing.T) {
 }
 
 func TestCodexExecutor_IsCompatCompactionDuplexSession_Issue7406(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("request-log=%t", enabled), func(t *testing.T) {
+			testCodexCompatCompactionDuplexSession(t, enabled)
+		})
+	}
+}
+
+func testCodexCompatCompactionDuplexSession(t *testing.T, enabled bool) {
 	const marker = "DUPLEX-COMPACT-7406"
 	wsFrames := make(chan []byte, 8)
 	httpBodies := make(chan []byte, 4)
@@ -1459,6 +1469,12 @@ func TestCodexExecutor_IsCompatCompactionDuplexSession_Issue7406(t *testing.T) {
 			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_ws_4","previous_response_id":"resp_ws_3","output":[]}}`))
 			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_ws_4","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ack-4"}]}],"usage":{"input_tokens":9,"output_tokens":3,"total_tokens":12}}}`))
 
+			_, steer, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			wsFrames <- steer
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.steer.failed","steer":{"previous_response_id":"resp_ws_4","input":"private-steer-echo"}}`))
 			_, _, _ = conn.ReadMessage()
 			return
 		}
@@ -1480,6 +1496,7 @@ func TestCodexExecutor_IsCompatCompactionDuplexSession_Issue7406(t *testing.T) {
 			Models:  []config.CodexModel{{Name: "deepseek-v4.1-flash", IsCompat: true}},
 		}},
 	}
+	cfg.RequestLog = enabled
 	cfg.Codex.ResponseSteering = true
 	cfg.CodexResponseSteering = true
 
@@ -1496,9 +1513,16 @@ func TestCodexExecutor_IsCompatCompactionDuplexSession_Issue7406(t *testing.T) {
 	inputCh := make(chan cliproxyexecutor.WebsocketInput, 8)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx = context.WithValue(ctx, "gin", ginCtx)
+	deferred := logging.NewDeferredAPICapture()
+	defer deferred.Close()
+	if !enabled {
+		ctx = logging.WithDeferredAPICapture(ctx, deferred)
+	}
 	ctx = cliproxyexecutor.WithWebsocketInput(cliproxyexecutor.WithDownstreamWebsocket(ctx), inputCh)
 
-	turn1 := []byte(`{"type":"response.create","model":"client-alias","instructions":"Keep concise.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Remember ` + marker + `"}]}]}`)
+	turn1 := []byte(`{"type":"response.create","model":"client-alias","instructions":"Keep concise.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"ordinary-first-turn"}]}]}`)
 	streamRes, errStream := wsExec.ExecuteStream(ctx, auth, cliproxyexecutor.Request{
 		Model:   "deepseek-v4.1-flash",
 		Payload: turn1,
@@ -1647,6 +1671,35 @@ func TestCodexExecutor_IsCompatCompactionDuplexSession_Issue7406(t *testing.T) {
 	staleErrEv := readNextEvent("error")
 	if staleErrEv.Get("status").Int() != http.StatusConflict || staleErrEv.Get("error.code").String() != "previous_response_not_found" {
 		t.Fatalf("unexpected stale synthetic ID error: %s", staleErrEv.Raw)
+	}
+
+	// Steer 的输入会在发往上游前展开，失败帧也可能回显展开后的摘要。
+	capsule := compactCompleted.Get("response.output.0").Raw
+	inputCh <- cliproxyexecutor.WebsocketInput{Payload: []byte(`{"type":"response.steer","previous_response_id":"resp_ws_4","input":[` + capsule + `]}`)}
+	if got := readNextEvent("response.steer.failed").Get("steer.input").String(); got != "private-steer-echo" {
+		t.Fatal("steer response was modified on the wire")
+	}
+	if !bytes.Contains(<-wsFrames, []byte(marker)) {
+		t.Fatal("steer did not expand the checkpoint")
+	}
+	cancel()
+	for range streamRes.Chunks {
+	}
+	captured := string(deferred.RenderAPIRequests()) + string(deferred.RenderAPIResponse())
+	for _, key := range []string{"API_REQUEST", "API_RESPONSE", "API_WEBSOCKET_TIMELINE"} {
+		value, _ := ginCtx.Get(key)
+		data, _ := value.([]byte)
+		captured += string(data)
+	}
+	for _, private := range []string{marker, "ack-3", "private-steer-echo", "cpa-ag-compact-v1:"} {
+		if strings.Contains(captured, private) {
+			t.Errorf("sensitive duplex data captured: %s", private)
+		}
+	}
+	for _, retained := range []string{"ordinary-first-turn", "ack-4", helps.RedactedCompactionBody} {
+		if !strings.Contains(captured, retained) {
+			t.Errorf("missing duplex log evidence: %s", retained)
+		}
 	}
 }
 

@@ -2952,3 +2952,46 @@ func TestExtractMessageHashIDs_V1InternalAndThoughtParts(t *testing.T) {
 		t.Fatalf("turn2 did not stick to turn1 credential: got %q, want %q", picked2.ID, picked1.ID)
 	}
 }
+
+func TestManagerPreDispatchDuringSelectorReplacement(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	auth := &Auth{ID: "candidate"}
+	opts := cliproxyexecutor.Options{Metadata: map[string]any{}}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			manager.SetSelector(&FillFirstSelector{})
+			manager.SetSelector(&RoundRobinSelector{})
+		}
+	})
+	for range 500 {
+		manager.releasePreDispatchSelection(auth, "provider", "model", opts)
+		manager.commitPreDispatchSelection(auth, opts)
+	}
+	wg.Wait()
+}
+
+func TestSessionAffinityPreDispatchOnlyConsumesMatchingSelection(t *testing.T) {
+	s := NewSessionAffinitySelector(&FillFirstSelector{})
+	defer s.Stop()
+	other := NewSessionAffinitySelector(&FillFirstSelector{})
+	defer other.Stop()
+	m := NewManager(nil, s, nil)
+	opts := cliproxyexecutor.Options{Metadata: map[string]any{}}
+	commits := 0
+	opts.Metadata[sessionAffinitySelectionMetadataKey] = &sessionAffinitySelectionMarker{selector: s, authID: "winner", commit: func(cliproxyexecutor.Options) { commits++ }}
+	s.ReleasePreDispatchSelection("other", opts)
+	s.CommitPreDispatchSelection("other", opts)
+	other.ReleasePreDispatchSelection("winner", opts)
+	s.CommitPreDispatchSelection("winner", opts)
+	s.CommitPreDispatchSelection("winner", opts)
+	if commits != 1 {
+		t.Fatalf("commits = %d, want 1", commits)
+	}
+	opts.Metadata[sessionAffinitySelectionMetadataKey] = &sessionAffinitySelectionMarker{selector: s, authID: "winner", commit: func(cliproxyexecutor.Options) { commits++ }}
+	m.SetSelector(other)
+	m.commitPreDispatchSelection(&Auth{ID: "winner"}, opts)
+	if commits != 1 {
+		t.Fatal("committed a selection from the previous selector")
+	}
+}

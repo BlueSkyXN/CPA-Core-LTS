@@ -2211,6 +2211,8 @@ func TestKimiExecutor_ResponsesCompactionTriggerAndReplay_Issue6781(t *testing.T
 	}
 
 	returnIncomplete = true
+	auth.ID = t.Name() + "-incomplete"
+	capture := registerIssue8223UsageCapture(t, auth.ID)
 	_, errIncExec := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "kimi-k3",
 		Payload: triggerPayload,
@@ -2223,6 +2225,9 @@ func TestKimiExecutor_ResponsesCompactionTriggerAndReplay_Issue6781(t *testing.T
 		t.Fatal("expected Execute(compaction_trigger) to fail on incomplete summary, got nil")
 	}
 	assertStatusErr(t, errIncExec, http.StatusBadGateway)
+	if record := waitIssue8223UsageRecord(t, capture); !record.Failed || record.Fail.StatusCode != http.StatusBadGateway || record.Detail.TotalTokens != 18 {
+		t.Fatalf("incomplete summary usage: failed=%v status=%d tokens=%d", record.Failed, record.Fail.StatusCode, record.Detail.TotalTokens)
+	}
 
 	_, errIncStream := executor.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "kimi-k3",
@@ -2237,4 +2242,7 @@ func TestKimiExecutor_ResponsesCompactionTriggerAndReplay_Issue6781(t *testing.T
 		t.Fatal("expected ExecuteStream(compaction_trigger) to fail on incomplete summary, got nil")
 	}
 	assertStatusErr(t, errIncStream, http.StatusBadGateway)
+	if record := waitIssue8223UsageRecord(t, capture); !record.Failed || record.Fail.StatusCode != http.StatusBadGateway || record.Detail.TotalTokens != 18 {
+		t.Fatalf("incomplete summary usage: failed=%v status=%d tokens=%d", record.Failed, record.Fail.StatusCode, record.Detail.TotalTokens)
+	}
 }

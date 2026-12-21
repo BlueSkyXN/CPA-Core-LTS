@@ -823,7 +823,7 @@ unaryLegLoop:
 		return cliproxyexecutor.Response{}, err
 	}
 	if isAntigravityPublicCompaction(ctx) {
-		if errCompaction := validateAntigravityPublicCompactionSummary(converted); errCompaction != nil {
+		if errCompaction := validateAntigravityPublicCompactionSummary(converted, finishReason); errCompaction != nil {
 			err = errCompaction
 			antiDetail := helps.ParseAntigravityUsage(bodyBytes)
 			helps.ApplyGeminiRequestImageConfig(&antiDetail, canonicalTranslated)
@@ -902,15 +902,23 @@ func validateAntigravityCompactionSummaryOutput(payload []byte) error {
 	return nil
 }
 
-func validateAntigravityPublicCompactionSummary(payload []byte) error {
+func validateAntigravityPublicCompactionSummary(payload []byte, finishReason string) error {
 	if errTools := validateAntigravityCompactionSummaryOutput(payload); errTools != nil {
 		return errTools
 	}
 	if errStatus := helps.ValidateResponsesCompactionSummaryStatus(payload); errStatus != nil {
 		return statusErr{code: http.StatusBadGateway, msg: errStatus.Error()}
 	}
-	if _, errExtract := helps.ExtractAntigravitySummaryText(payload); errExtract != nil {
+	// LTS (antigravity-compaction-completion-validation): 翻译后的 completed 无法证明原始摘要完整。
+	if finishReason != "STOP" {
+		return statusErr{code: http.StatusBadGateway, msg: "antigravity compaction summary did not complete"}
+	}
+	summary, errExtract := helps.ExtractAntigravitySummaryText(payload)
+	if errExtract != nil {
 		return statusErr{code: http.StatusBadGateway, msg: fmt.Errorf("extract summary: %w", errExtract).Error()}
+	}
+	if strings.TrimSpace(summary) == "" {
+		return statusErr{code: http.StatusBadGateway, msg: "antigravity compaction summary is empty"}
 	}
 	return nil
 }
@@ -953,15 +961,6 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 	if errSummary != nil {
 		return resp, errSummary
 	}
-	if errTools := validateAntigravityCompactionSummaryOutput(summaryResp.Payload); errTools != nil {
-		return resp, errTools
-	}
-
-	// LTS (antigravity-compaction-completion-validation): a translated completed response
-	// does not prove the summary completed; validate the upstream finish reason first.
-	if _, errExtract := antigravityCompactionSummaryText(summaryResp); errExtract != nil {
-		return resp, errExtract
-	}
 	respBytes, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, e.Identifier(), req.Model, baseModel, opts, decision, summaryResp.Payload)
 	if errBuild != nil {
 		errCompaction := statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
@@ -980,18 +979,6 @@ func antigravityResponseFinishReason(payload []byte) string {
 		reason = ojson.GetBytesNoCopy(payload, "candidates.0.finishReason")
 	}
 	return reason.String()
-}
-
-func antigravityCompactionSummaryText(resp cliproxyexecutor.Response) (string, error) {
-	// 转换后的 completed 不能证明摘要完整；只信任转换前保留的上游结束原因。
-	if reason, _ := resp.Metadata[antigravityFinishReasonMetadataKey].(string); reason != "STOP" {
-		return "", statusErr{code: http.StatusBadGateway, msg: "antigravity compaction summary did not complete"}
-	}
-	summary, err := helps.ExtractAntigravitySummaryText(resp.Payload)
-	if err != nil || strings.TrimSpace(summary) == "" {
-		return "", statusErr{code: http.StatusBadGateway, msg: "antigravity compaction summary is empty"}
-	}
-	return summary, nil
 }
 
 // executeClaudeNonStream performs a claude non-streaming request to the Antigravity API.
@@ -1675,7 +1662,7 @@ claudeLegLoop:
 		return cliproxyexecutor.Response{}, err
 	}
 	if isAntigravityPublicCompaction(ctx) {
-		if errCompaction := validateAntigravityPublicCompactionSummary(converted); errCompaction != nil {
+		if errCompaction := validateAntigravityPublicCompactionSummary(converted, finishReason); errCompaction != nil {
 			err = errCompaction
 			antiDetail := helps.ParseAntigravityUsage(resp.Payload)
 			helps.ApplyGeminiRequestImageConfig(&antiDetail, canonicalTranslated)

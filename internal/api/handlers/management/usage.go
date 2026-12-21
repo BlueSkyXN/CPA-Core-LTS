@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/usage"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -301,6 +302,7 @@ func validateUsageImportRawShape(data []byte, version int) error {
 					"size_version",
 					"client_request_bytes",
 					"client_request_encoding",
+					"cache_observation",
 					"execution",
 					"upstream_transport",
 					"upstream_request_bytes",
@@ -308,6 +310,9 @@ func validateUsageImportRawShape(data []byte, version int) error {
 					"upstream_request_encoding",
 					"upstream_response_bytes",
 				); err != nil {
+					return err
+				}
+				if err := rejectUsageCacheObservationAliases(detailObject["cache_observation"]); err != nil {
 					return err
 				}
 				if err := validateUsageTokenBreakdownRawShape(detailObject, version); err != nil {
@@ -351,6 +356,28 @@ func validateUsageImportRawShape(data []byte, version int) error {
 		}
 	}
 	return nil
+}
+
+// 在解码到结构体前检查已知字段，以免大小写别名覆盖原值。未知扩展仍可导入，
+// 缺失、空值和计量状态的语义由 CacheObservation.Valid 校验。
+func rejectUsageCacheObservationAliases(raw json.RawMessage) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	var err error
+	ojson.ParseBytes(raw).ForEach(func(key, value ojson.Result) bool {
+		if err = checkFieldAliasSingle(key.Str, "version", "read", "write"); err != nil {
+			return false
+		}
+		if key.Str == "read" || key.Str == "write" {
+			value.ForEach(func(field, _ ojson.Result) bool {
+				err = checkFieldAliasSingle(field.Str, "state", "value", "source")
+				return err == nil
+			})
+		}
+		return err == nil
+	})
+	return err
 }
 
 func validateUsageExecutionShape(detail map[string]json.RawMessage, version int) error {

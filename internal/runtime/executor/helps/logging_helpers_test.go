@@ -888,10 +888,30 @@ func TestCompactionUpstreamLogRedaction(t *testing.T) {
 						captured += string(d.RenderAPIResponse())
 					}
 				}
-				if !strings.Contains(captured, "Status: 502") || strings.Contains(captured, "private-summary-fixture") != (mode == "regular") || redactCompactionBody(parent) || string(body) != "private-summary-fixture" {
+				if !strings.Contains(captured, "Status: 502") || strings.Contains(captured, "private-summary-fixture") != (mode == "regular") || CompactionLogRedacted(parent) || string(body) != "private-summary-fixture" {
 					t.Fatalf("capture did not preserve metadata or isolate the sensitive body, mode %s", mode)
 				}
 			})
+		}
+	}
+}
+
+func TestCompactionLogScannerAcrossWrites(t *testing.T) {
+	prefix := []byte(antigravityCompactionCapsulePrefix)
+	for i := 1; i < len(prefix); i++ {
+		var scan CompactionLogScanner
+		if scan.Contains(append([]byte("data: "), prefix[:i]...)) ||
+			scan.Contains(nil) || !scan.Contains(append(bytes.Clone(prefix[i:]), bytes.Repeat([]byte("x"), 128)...)) {
+			t.Fatalf("missed marker split at byte %d", i)
+		}
+	}
+	var scan CompactionLogScanner
+	if scan.Contains(prefix[:8]) || scan.Contains([]byte("unrelated")) || scan.Contains(prefix[8:]) {
+		t.Fatal("matched a discontinuous marker")
+	}
+	for i := range prefix {
+		if scan.Contains(prefix[i:i+1]) != (i == len(prefix)-1) {
+			t.Fatalf("one-byte writes detected marker at the wrong byte %d", i)
 		}
 	}
 }

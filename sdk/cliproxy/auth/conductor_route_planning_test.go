@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/flowcontrol"
 )
 
 func TestAuthSelectionModelProtocols(t *testing.T) {
@@ -129,5 +130,43 @@ func TestRoutePlanningFailureBoundary(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestRoutePlanningFailureDoesNotAdmitOrPublish(t *testing.T) {
+	for _, mode := range []string{"execute", "count", "stream"} {
+		t.Run(mode, func(t *testing.T) {
+			const provider = "route-flow"
+			model := t.Name()
+			exec := &routePlanningTestExecutor{afterAuthTestExecutor: afterAuthTestExecutor{id: provider}, routeErr: copilot.HTTPError{Code: http.StatusTooManyRequests}}
+			s := NewSessionAffinitySelector(&FillFirstSelector{})
+			defer s.Stop()
+			m := NewManager(nil, s, nil)
+			m.SetConfig(&config.Config{FlowControl: flowcontrol.Config{Version: 3, Enabled: true, Queue: flowcontrol.QueueConfig{MaxWaiting: 2, MaxWaitMS: 100}, Rules: []flowcontrol.Rule{
+				{ID: "request", Stage: "request", Scope: "global", MaxConcurrent: 1},
+				{ID: "attempt", Stage: "attempt", Scope: "global", MaxConcurrent: 1},
+			}}})
+			defer m.CloseFlowControl()
+			m.RegisterExecutor(exec)
+			for _, id := range []string{"cred-a", "cred-b"} {
+				registerTestAdvisorModel(t, id, provider, model)
+				if _, err := m.Register(t.Context(), &Auth{ID: id, Provider: provider, Status: StatusActive}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var selected []string
+			opts := cliproxyexecutor.Options{Headers: http.Header{"X-Claude-Code-Session-Id": {"route-flow"}}, Metadata: map[string]any{cliproxyexecutor.SelectedAuthCallbackMetadataKey: func(id string) { selected = append(selected, id) }}}
+			_, err := invokeAfterAuthMode(m, provider, model, mode, opts)
+			if err != nil || !slices.Equal(exec.planned, []string{"cred-a", "cred-b"}) || !slices.Equal(exec.Calls(), []string{"cred-b"}) || !slices.Equal(selected, []string{"cred-b"}) {
+				t.Errorf("err=%v planned=%v executed=%v published=%v", err, exec.planned, exec.Calls(), selected)
+			}
+			if snapshot := m.FlowControlSnapshot(); snapshot.Requests+snapshot.Attempts+snapshot.Waiting != 0 {
+				t.Fatalf("flow leaked requests=%d attempts=%d waiting=%d", snapshot.Requests, snapshot.Attempts, snapshot.Waiting)
+			}
+			primary, _ := extractSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+			if got, ok := s.cache.Get(sessionAffinityCacheKey("mixed", primary, model, "")); !ok || got != "cred-b" {
+				t.Errorf("cached %q, want dispatched credential", got)
+			}
+		})
 	}
 }
