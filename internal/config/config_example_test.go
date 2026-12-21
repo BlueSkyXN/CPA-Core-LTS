@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -84,40 +83,20 @@ func TestConfigExampleV8BlocksUncommentInPlace(t *testing.T) {
 	if len(cfg.OAuthExcludedModels["codex"]) == 0 || len(cfg.OAuthRequestScopedErrors["codex"]) == 0 {
 		t.Fatal("OAuth exclusions or request error rules were not applied")
 	}
-	blueAlias := false
+	codexAlias := false
 	for _, alias := range cfg.OAuthModelAlias["codex"] {
-		if alias.Name == "gpt-5.6-sol" && alias.Alias == "gpt-5.6-sol-blue" && alias.Fork {
-			blueAlias = true
+		if alias.Name == "gpt-5" && alias.Alias == "g5" {
+			codexAlias = true
 		}
 	}
-	if !blueAlias {
-		t.Fatal("missing Daybreak Blue OAuth alias")
+	if !codexAlias {
+		t.Fatal("missing Codex OAuth alias")
 	}
-	blueRules := 0
 	responseFormatFound := false
 	for _, rule := range cfg.Payload.OverrideRaw {
 		if _, ok := rule.Params["response_format"]; ok {
 			responseFormatFound = true
 		}
-		for _, model := range rule.Models {
-			if model.Name != "gpt-5.6-sol-blue" {
-				continue
-			}
-			blueRules++
-			if model.Protocol != "codex" || model.Scope != "requested" {
-				t.Fatalf("Blue rule must match the requested Codex alias: %+v", model)
-			}
-			program, err := json.Marshal(rule.Params["access_programs"])
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(program) != `{"cyber":"daybreak_blue"}` {
-				t.Fatalf("Blue access_programs = %s", program)
-			}
-		}
-	}
-	if blueRules != 1 {
-		t.Fatalf("Blue payload rules = %d, want 1", blueRules)
 	}
 	if !responseFormatFound {
 		t.Fatal("existing response_format override example was lost")

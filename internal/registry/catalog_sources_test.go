@@ -317,6 +317,24 @@ func TestRefreshModelCatalogsOnDemand(t *testing.T) {
 	if res.Catalog != generalSrv.URL || res.CodexCatalog != codexSrv.URL || res.DevinCatalog != devinSrv.URL {
 		t.Fatalf("unexpected sources in result: %+v", res)
 	}
+	const retired = "gpt-daybreak-blue-latest"
+	for plan, models := range map[string][]*ModelInfo{
+		"free": GetCodexFreeModels(), "team": GetCodexTeamModels(),
+		"plus": GetCodexPlusModels(), "pro": GetCodexProModels(),
+	} {
+		if findStaticModel(models, retired) != nil {
+			t.Errorf("Codex %s refresh restored retired alias %s", plan, retired)
+		}
+	}
+	var client codexClientModelsPayload
+	if err := json.Unmarshal(GetCodexClientModelsJSON(), &client); err != nil {
+		t.Fatal(err)
+	}
+	for _, model := range client.Models {
+		if model["slug"] == retired {
+			t.Errorf("client refresh restored retired alias %s", retired)
+		}
+	}
 	if !slices.Contains(res.ChangedProviders, "claude") || !slices.Contains(res.ChangedProviders, "devin") {
 		t.Fatalf("changed_providers = %v, want claude and devin", res.ChangedProviders)
 	}

@@ -18,16 +18,10 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
-// TestOAuthDaybreakBlueOfficialAlias locks the official Daybreak Blue alias
-// route: gpt-daybreak-blue-latest is selected verbatim from the catalog and
-// forwarded verbatim to the upstream; CPA adds no default access program,
-// keeps an explicit daybreak_blue selection, and relays the upstream backing
-// model and program echo without rewriting them to the alias. Catalog
-// visibility here only pins routing; it does not imply OAuth approval.
-func TestOAuthDaybreakBlueOfficialAlias(t *testing.T) {
+func TestOAuthCodexAccessProgram(t *testing.T) {
 	const (
-		officialAlias = "gpt-daybreak-blue-latest"
-		backingModel  = "synthetic-backing-model"
+		requestedModel = "gpt-6-astra"
+		backingModel   = "synthetic-backing-model"
 	)
 
 	var mu sync.Mutex
@@ -51,7 +45,7 @@ func TestOAuthDaybreakBlueOfficialAlias(t *testing.T) {
 	manager.SetConfig(cfg)
 	service := &Service{cfg: cfg, coreManager: manager}
 	auth := &coreauth.Auth{
-		ID:       "daybreak-blue-official-alias-test",
+		ID:       "codex-access-program-test",
 		Provider: "codex",
 		Status:   coreauth.StatusActive,
 		Attributes: map[string]string{
@@ -79,15 +73,15 @@ func TestOAuthDaybreakBlueOfficialAlias(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		if rec.Code != http.StatusOK || len(captures) != before+1 {
-			t.Fatalf("official alias dispatch: status=%d dispatches=%d body=%s", rec.Code, len(captures)-before, rec.Body.String())
+			t.Fatalf("Codex dispatch: status=%d dispatches=%d body=%s", rec.Code, len(captures)-before, rec.Body.String())
 		}
 		return rec, captures[before]
 	}
 
-	// Default selection: alias forwarded verbatim, no program auto-injected.
-	rec, got := post(fmt.Sprintf(`{"model":%q,"input":"OK"}`, officialAlias))
-	if model := ojson.GetBytes(got.body, "model").String(); model != officialAlias {
-		t.Fatalf("official alias reached upstream as %q, want verbatim %q (body=%s)", model, officialAlias, got.body)
+	// Default selection: model forwarded verbatim, no program auto-injected.
+	rec, got := post(fmt.Sprintf(`{"model":%q,"input":"OK"}`, requestedModel))
+	if model := ojson.GetBytes(got.body, "model").String(); model != requestedModel {
+		t.Fatalf("requested model reached upstream as %q, want verbatim %q (body=%s)", model, requestedModel, got.body)
 	}
 	if ojson.GetBytes(got.body, "access_programs").Exists() {
 		t.Fatalf("default selection must not inject access_programs: %s", got.body)
@@ -95,8 +89,8 @@ func TestOAuthDaybreakBlueOfficialAlias(t *testing.T) {
 	assertBackingModelRelayed(t, rec, backingModel)
 
 	// Explicit daybreak_blue selection must survive the outbound translation.
-	rec, got = post(fmt.Sprintf(`{"model":%q,"input":"OK","access_programs":{"cyber":"daybreak_blue"}}`, officialAlias))
-	if model := ojson.GetBytes(got.body, "model").String(); model != officialAlias {
+	rec, got = post(fmt.Sprintf(`{"model":%q,"input":"OK","access_programs":{"cyber":"daybreak_blue"}}`, requestedModel))
+	if model := ojson.GetBytes(got.body, "model").String(); model != requestedModel {
 		t.Fatalf("explicit-program selection changed upstream model: %s", got.body)
 	}
 	if program := ojson.GetBytes(got.body, "access_programs.cyber").String(); program != "daybreak_blue" {
@@ -112,12 +106,15 @@ func TestOAuthDaybreakBlueOfficialAlias(t *testing.T) {
 	}
 	listed := false
 	for _, entry := range ojson.Get(modelsRec.Body.String(), "data").Array() {
-		if entry.Get("id").String() == officialAlias {
+		switch entry.Get("id").String() {
+		case "gpt-daybreak-blue-latest":
+			t.Error("models list still includes the retired Daybreak Blue alias")
+		case requestedModel:
 			listed = true
 		}
 	}
 	if !listed {
-		t.Fatalf("models list missing official alias entry: %s", modelsRec.Body.String())
+		t.Fatalf("models list missing requested model: %s", modelsRec.Body.String())
 	}
 }
 

@@ -379,7 +379,6 @@ func validateCatalogBytes(data []byte) error {
 	if errUnmarshal := json.Unmarshal(data, &parsed); errUnmarshal != nil {
 		return errUnmarshal
 	}
-	mergeGuardModelsIntoCandidate(&parsed)
 	return validateModelsCatalog(&parsed)
 }
 
@@ -388,7 +387,6 @@ func publishCatalogBytes(data []byte) ([]string, error) {
 	if errUnmarshal := json.Unmarshal(data, &parsed); errUnmarshal != nil {
 		return nil, errUnmarshal
 	}
-	mergeGuardModelsIntoCandidate(&parsed)
 	if errValidate := validateModelsCatalog(&parsed); errValidate != nil {
 		return nil, errValidate
 	}
