@@ -2032,7 +2032,8 @@ patches:
       - TestMergeLTSCodexClientCatalogFileRestoresGuardSlug
       - TestMergeLTSCodexClientCatalogFileRemoteSlugWins
     upstream_issue_or_pr: router-for-me/CLIProxyAPI#5274
-    state: removable
+    state: retired
+    retired_in: 160259c76109c8f9308c35043303ff0f82682ee9
     retire_when: After the removable baseline is merged, remove the embedded alias and both guard paths. Verify that refresh accepts catalogs without the alias, retains Astra and rejects invalid candidates. Preserve access-program handling and historical usage.
 
   - id: daybreak-blue-access-program-errors
