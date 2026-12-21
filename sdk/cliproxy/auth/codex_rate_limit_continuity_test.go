@@ -83,122 +83,49 @@ func newCodexContinuityTestStore(clock *codexContinuityTestClock) *codexRateLimi
 	return store
 }
 
-func TestCodexRateLimitContinuityFirstFreshUsageLimitEntersFreshBlocked(t *testing.T) {
-	clock := &codexContinuityTestClock{now: time.Unix(1_700_000_000, 0)}
+func TestCodexRateLimitContinuityFirstUsageLimitConfirmsImmediately(t *testing.T) {
+	clock := &codexContinuityTestClock{now: time.Unix(1700000000, 0)}
 	store := newCodexContinuityTestStore(clock)
 	cfg := codexContinuityTestPolicy(2)
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
-	attempt, allowed := store.begin(key, "execution:fresh", cfg)
-	if !allowed {
-		t.Fatal("begin() denied healthy auth")
+	prior, _ := store.begin(key, "execution:old")
+	store.observe(prior, true, "", cfg)
+	stream, _ := store.begin(key, "execution:stream")
+	fresh, _ := store.begin(key, "execution:fresh")
+	if got := store.observe(fresh, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg); got != codexRateLimitContinuityNormal {
+		t.Fatalf("first limit was suppressed: %v", got)
 	}
-	if got := store.observe(attempt, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg); got != codexRateLimitContinuityObserveOnly {
-		t.Fatalf("observe() = %v, want observe-only", got)
+	for _, id := range []string{"execution:old", "execution:fresh", "execution:stream"} {
+		if _, ok := store.begin(key, id); ok {
+			t.Fatalf("allowed %s through confirmed quota", id)
+		}
 	}
-	if store.candidateAllowed(key, "execution:another-fresh", cfg) {
-		t.Fatal("fresh session was allowed before observation window")
+	if got := store.observe(stream, true, "", cfg); got != codexRateLimitContinuityRecordOnly {
+		t.Fatal("late completion cleared a newer cooldown")
 	}
-	store.mu.Lock()
-	state := store.states[key]
-	store.mu.Unlock()
-	if state == nil || state.phase != codexRateLimitContinuityFreshBlocked {
-		t.Fatalf("state = %+v, want FreshBlocked", state)
-	}
-}
-
-func TestCodexRateLimitContinuityEstablishedSessionObservesThenCanaryRecovers(t *testing.T) {
-	clock := &codexContinuityTestClock{now: time.Unix(1_700_000_000, 0)}
-	store := newCodexContinuityTestStore(clock)
-	cfg := codexContinuityTestPolicy(1)
-	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
-
-	established, _ := store.begin(key, "execution:established", cfg)
-	store.observe(established, true, "", cfg)
-	fresh, _ := store.begin(key, "execution:fresh", cfg)
-	store.observe(fresh, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg)
-
-	established, allowed := store.begin(key, "execution:established", cfg)
-	if !allowed || !established.established {
-		t.Fatalf("established begin = %+v allowed=%t", established, allowed)
-	}
-	store.observe(established, true, "", cfg)
-	canary, allowed := store.begin(key, "execution:canary", cfg)
-	if !allowed || canary.canaryToken == 0 {
-		t.Fatalf("canary begin = %+v allowed=%t", canary, allowed)
-	}
-	store.observe(canary, true, "", cfg)
-	if !store.candidateAllowed(key, "execution:new", cfg) {
-		t.Fatal("healthy state did not allow a new session after canary success")
+	if allowed, confirmed := store.candidateDisposition(key); allowed || !confirmed {
+		t.Fatal("first failure did not confirm")
 	}
 }
 
-func TestCodexRateLimitContinuityEstablishedFailureConfirmsButCanaryWithIncumbentObserves(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		canary bool
-	}{
-		{name: "established"},
-		{name: "canary", canary: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			clock := &codexContinuityTestClock{now: time.Unix(1_700_000_000, 0)}
-			store := newCodexContinuityTestStore(clock)
-			cfg := codexContinuityTestPolicy(2)
-			key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
-			established, _ := store.begin(key, "execution:established", cfg)
-			store.observe(established, true, "", cfg)
-			fresh, _ := store.begin(key, "execution:fresh", cfg)
-			store.observe(fresh, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg)
-
-			var probe codexRateLimitContinuityAttempt
-			if tc.canary {
-				clock.Advance(11 * time.Second)
-				probe, _ = store.begin(key, "execution:canary", cfg)
-				if probe.canaryToken == 0 {
-					t.Fatal("canary token = 0")
-				}
-			} else {
-				probe, _ = store.begin(key, "execution:established", cfg)
-			}
-			got := store.observe(probe, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg)
-			if tc.canary {
-				// A failed fresh canary cannot globally cool an auth while the
-				// established lease is still healthy.
-				if got != codexRateLimitContinuityObserveOnly {
-					t.Fatalf("canary observe() = %v, want observe-only", got)
-				}
-			} else if got != codexRateLimitContinuityNormal {
-				t.Fatalf("observe() = %v, want normal cooldown", got)
-			}
-			store.mu.Lock()
-			state := store.states[key]
-			store.mu.Unlock()
-			if tc.canary {
-				if state == nil || state.phase != codexRateLimitContinuityFreshBlocked || len(state.establishedSessions) == 0 {
-					t.Fatalf("fresh-blocked state = %+v", state)
-				}
-			} else if state == nil || !state.confirmed || state.generation <= probe.generation {
-				t.Fatalf("confirmed state = %+v, probe generation=%d", state, probe.generation)
-			}
-		})
-	}
-}
-
-func TestCodexRateLimitContinuityCanaryFailureWithIncumbentKeepsGeneration(t *testing.T) {
-	clock := &codexContinuityTestClock{now: time.Unix(1_700_000_000, 0)}
-	store := newCodexContinuityTestStore(clock)
+func TestCodexRateLimitContinuityFailedRecoveryRearmsCooldown(t *testing.T) {
+	store := newCodexRateLimitContinuityStore()
 	cfg := codexContinuityTestPolicy(2)
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
-	established, _ := store.begin(key, "execution:established", cfg)
-	store.observe(established, true, "", cfg)
-	fresh, _ := store.begin(key, "execution:fresh", cfg)
-	store.observe(fresh, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg)
-	staleEstablished, _ := store.begin(key, "execution:established", cfg)
-	clock.Advance(11 * time.Second)
-	canary, _ := store.begin(key, "execution:canary", cfg)
-	store.observe(canary, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg)
-	if got := store.observe(staleEstablished, true, "", cfg); got != codexRateLimitContinuityNormal {
-		t.Fatalf("stale observe() = %v, want normal; canary failure with incumbent must not advance generation", got)
+	for i := 0; i < 3; i++ {
+		attempt, ok := store.begin(key, "execution:old")
+		if !ok || (i > 0 && attempt.canaryToken == 0) {
+			t.Fatalf("probe %d: %+v", i, attempt)
+		}
+		if _, ok := store.begin(key, "execution:old"); i > 0 && ok {
+			t.Fatal("same session bypassed single probe")
+		}
+		if got := store.observe(attempt, false, "usage-limit", cfg); got != codexRateLimitContinuityNormal {
+			t.Fatalf("unexpected disposition %v", got)
+		}
+		if !store.reopenConfirmed(key, attempt.generation+1) {
+			t.Fatal("missing cooldown generation")
+		}
 	}
 }
 
@@ -207,11 +134,13 @@ func TestCodexRateLimitContinuityRecoveredGenerationRejectsStaleFailure(t *testi
 	store := newCodexContinuityTestStore(clock)
 	cfg := codexContinuityTestPolicy(2)
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
-	staleFresh, _ := store.begin(key, "execution:stale", cfg)
-	failingFresh, _ := store.begin(key, "execution:failing", cfg)
+	staleFresh, _ := store.begin(key, "execution:stale")
+	failingFresh, _ := store.begin(key, "execution:failing")
 	store.observe(failingFresh, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg)
-	clock.Advance(11 * time.Second)
-	canary, _ := store.begin(key, "execution:canary", cfg)
+	if !store.reopenConfirmed(key, failingFresh.generation+1) {
+		t.Fatal("cannot reopen")
+	}
+	canary, _ := store.begin(key, "execution:canary")
 	store.observe(canary, true, "", cfg)
 	if got := store.observe(staleFresh, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg); got != codexRateLimitContinuityRecordOnly {
 		t.Fatalf("stale failure observe() = %v, want record-only", got)
@@ -219,7 +148,7 @@ func TestCodexRateLimitContinuityRecoveredGenerationRejectsStaleFailure(t *testi
 	store.mu.Lock()
 	state := store.states[key]
 	store.mu.Unlock()
-	if state == nil || state.suspect || state.confirmed {
+	if state == nil || state.phase != codexRateLimitContinuityHealthy {
 		t.Fatalf("recovered state = %+v", state)
 	}
 }
@@ -227,12 +156,10 @@ func TestCodexRateLimitContinuityRecoveredGenerationRejectsStaleFailure(t *testi
 func TestCodexRateLimitContinuityOnlyOneConcurrentCanary(t *testing.T) {
 	clock := &codexContinuityTestClock{now: time.Unix(1_700_000_000, 0)}
 	store := newCodexContinuityTestStore(clock)
-	cfg := codexContinuityTestPolicy(2)
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	store.states[key] = &codexRateLimitContinuityState{
-		suspect:             true,
-		observeUntil:        clock.Now().Add(-time.Second),
-		establishedSessions: make(map[string]time.Time),
+		phase:        codexRateLimitContinuityFreshBlocked,
+		observeUntil: clock.Now().Add(-time.Second),
 	}
 
 	var allowed atomic.Int32
@@ -241,7 +168,7 @@ func TestCodexRateLimitContinuityOnlyOneConcurrentCanary(t *testing.T) {
 		wg.Add(1)
 		go func(index int) {
 			defer wg.Done()
-			attempt, ok := store.begin(key, "execution:canary-"+time.Unix(int64(index), 0).Format(time.RFC3339), cfg)
+			attempt, ok := store.begin(key, "execution:canary-"+time.Unix(int64(index), 0).Format(time.RFC3339))
 			if ok && attempt.canaryToken != 0 {
 				allowed.Add(1)
 			}
@@ -259,21 +186,20 @@ func TestCodexRateLimitContinuityAbandonedCanaryRequiresNewObservationWindow(t *
 	cfg := codexContinuityTestPolicy(2)
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	store.states[key] = &codexRateLimitContinuityState{
-		suspect:             true,
-		generation:          1,
-		observeUntil:        clock.Now().Add(-time.Second),
-		establishedSessions: make(map[string]time.Time),
+		phase:        codexRateLimitContinuityFreshBlocked,
+		generation:   1,
+		observeUntil: clock.Now().Add(-time.Second),
 	}
-	canary, allowed := store.begin(key, "execution:canary", cfg)
+	canary, allowed := store.begin(key, "execution:canary")
 	if !allowed || canary.canaryToken == 0 {
 		t.Fatalf("canary = %+v allowed=%t", canary, allowed)
 	}
 	store.abandon(canary, cfg)
-	if store.candidateAllowed(key, "execution:next", cfg) {
+	if allowed, _ := store.candidateDisposition(key); allowed {
 		t.Fatal("next canary was allowed immediately after abandonment")
 	}
 	clock.Advance(11 * time.Second)
-	if !store.candidateAllowed(key, "execution:next", cfg) {
+	if allowed, _ := store.candidateDisposition(key); !allowed {
 		t.Fatal("next canary was not allowed after the new observation window")
 	}
 }
@@ -286,7 +212,7 @@ func TestCodexRateLimitContinuityActiveAttemptsDrainAfterChurn(t *testing.T) {
 
 	for i := 0; i < 512; i++ {
 		sessionID := "execution:churn-" + time.Unix(int64(i), 0).Format(time.RFC3339Nano)
-		attempt, allowed := store.begin(key, sessionID, cfg)
+		attempt, allowed := store.begin(key, sessionID)
 		if !allowed || attempt.attemptToken == 0 {
 			t.Fatalf("begin %d = %+v allowed=%t", i, attempt, allowed)
 		}
@@ -317,121 +243,12 @@ func TestCodexRateLimitContinuitySameSessionDifferentModelIsFresh(t *testing.T) 
 	cfg := codexContinuityTestPolicy(2)
 	modelA := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-a"}
 	modelB := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-b"}
-	attemptA, _ := store.begin(modelA, "execution:same", cfg)
+	attemptA, _ := store.begin(modelA, "execution:same")
 	store.observe(attemptA, true, "", cfg)
-	attemptB, allowed := store.begin(modelB, "execution:same", cfg)
-	if !allowed || attemptB.established {
+	attemptB, allowed := store.begin(modelB, "execution:same")
+	if !allowed || attemptB.canaryToken != 0 {
 		t.Fatalf("model B attempt = %+v allowed=%t, want fresh", attemptB, allowed)
 	}
-}
-
-func TestCodexRateLimitContinuityFirstFreshFailureOnlyStartsObservation(t *testing.T) {
-	clock := &codexContinuityTestClock{now: time.Unix(1_700_000_000, 0)}
-	store := newCodexContinuityTestStore(clock)
-	cfg := codexContinuityTestPolicy(2)
-	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
-	fresh, allowed := store.begin(key, "execution:fresh", cfg)
-	if !allowed || !fresh.incumbent {
-		t.Fatalf("healthy fresh begin = %+v allowed=%t", fresh, allowed)
-	}
-	if got := store.observe(fresh, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg); got != codexRateLimitContinuityObserveOnly {
-		t.Fatalf("first fresh failure = %v, want observe-only", got)
-	}
-	store.mu.Lock()
-	state := store.states[key]
-	store.mu.Unlock()
-	if state == nil || state.phase != codexRateLimitContinuityFreshBlocked || state.confirmed {
-		t.Fatalf("state after first fresh failure = %+v, want FreshBlocked", state)
-	}
-}
-
-func TestCodexRateLimitContinuityCanaryFailureWithoutIncumbentConfirms(t *testing.T) {
-	clock := &codexContinuityTestClock{now: time.Unix(1_700_000_000, 0)}
-	store := newCodexContinuityTestStore(clock)
-	cfg := codexContinuityTestPolicy(2)
-	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
-	fresh, _ := store.begin(key, "execution:fresh", cfg)
-	store.observe(fresh, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg)
-	clock.Advance(11 * time.Second)
-	canary, allowed := store.begin(key, "execution:canary", cfg)
-	if !allowed || canary.canaryToken == 0 {
-		t.Fatalf("canary = %+v allowed=%t", canary, allowed)
-	}
-	store.observe(canary, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg)
-	store.mu.Lock()
-	state := store.states[key]
-	store.mu.Unlock()
-	if state == nil || state.phase != codexRateLimitContinuityConfirmedCooldown || !state.confirmed {
-		t.Fatalf("state after no-incumbent canary failure = %+v", state)
-	}
-	if _, allowed := store.begin(key, "execution:after-confirm", cfg); allowed {
-		t.Fatal("confirmed cooldown allowed a dispatch")
-	}
-}
-
-func TestCodexRateLimitContinuityPreBlockSuccessKeepsFreshBlocked(t *testing.T) {
-	clock := &codexContinuityTestClock{now: time.Unix(1_700_000_000, 0)}
-	store := newCodexContinuityTestStore(clock)
-	cfg := codexContinuityTestPolicy(2)
-	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
-	preBlock, _ := store.begin(key, "execution:pre-block", cfg)
-	fresh, _ := store.begin(key, "execution:fresh", cfg)
-	store.observe(fresh, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg)
-	store.observe(preBlock, true, "", cfg)
-	store.mu.Lock()
-	state := store.states[key]
-	store.mu.Unlock()
-	if state == nil || state.phase != codexRateLimitContinuityFreshBlocked {
-		t.Fatalf("pre-block success recovered Healthy: %+v", state)
-	}
-	if expiresAt := state.establishedSessions["execution:pre-block"]; !expiresAt.After(clock.Now()) {
-		t.Fatalf("pre-block success did not create lease: %+v", state)
-	}
-}
-
-func TestCodexRateLimitContinuityPreBlockUsageLimitConfirmsCooldown(t *testing.T) {
-	clock := &codexContinuityTestClock{now: time.Unix(1_700_000_000, 0)}
-	store := newCodexContinuityTestStore(clock)
-	cfg := codexContinuityTestPolicy(2)
-	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
-	preBlock, _ := store.begin(key, "execution:pre-block", cfg)
-	fresh, _ := store.begin(key, "execution:fresh", cfg)
-	store.observe(fresh, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg)
-	if got := store.observe(preBlock, false, internalconfig.CodexModelFallbackTriggerUsageLimit, cfg); got != codexRateLimitContinuityNormal {
-		t.Fatalf("pre-block usage-limit disposition = %v, want formal cooldown", got)
-	}
-	store.mu.Lock()
-	state := store.states[key]
-	store.mu.Unlock()
-	if state == nil || state.phase != codexRateLimitContinuityConfirmedCooldown {
-		t.Fatalf("pre-block usage-limit state = %+v, want ConfirmedCooldown", state)
-	}
-}
-
-func TestCodexRateLimitContinuityFreshBlockedAllowsSameSessionInFlightContinuation(t *testing.T) {
-	clock := &codexContinuityTestClock{now: time.Unix(1_700_000_000, 0)}
-	store := newCodexContinuityTestStore(clock)
-	cfg := codexContinuityTestPolicy(2)
-	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
-	store.states[key] = &codexRateLimitContinuityState{
-		phase: codexRateLimitContinuityFreshBlocked, suspect: true, generation: 1,
-		observeUntil: clock.Now().Add(time.Hour), establishedSessions: make(map[string]time.Time),
-		inFlight: map[string]int{"execution:incumbent": 1},
-	}
-	if allowed, established, _ := store.candidateDisposition(key, "execution:incumbent", cfg); !allowed || !established {
-		t.Fatalf("candidate disposition = allowed=%t incumbent=%t", allowed, established)
-	}
-	attempt, allowed := store.begin(key, "execution:incumbent", cfg)
-	if !allowed || !attempt.incumbent {
-		t.Fatalf("same-session begin = %+v allowed=%t", attempt, allowed)
-	}
-	store.mu.Lock()
-	count := store.states[key].inFlight["execution:incumbent"]
-	store.mu.Unlock()
-	if count != 2 {
-		t.Fatalf("in-flight count = %d, want 2", count)
-	}
-	store.abandon(attempt, cfg)
 }
 
 func TestCodexRateLimitStableSessionIDPrefersAllowedConversationOverRequestID(t *testing.T) {
@@ -461,29 +278,7 @@ func TestCodexRateLimitStableSessionIDMatchesSelectorClaudePriority(t *testing.T
 	}
 }
 
-func TestCodexRateLimitLeaseTTLClampsToEffectiveAffinityTTL(t *testing.T) {
-	cfg := codexContinuityTestPolicy(2)
-	cfg.EstablishedSessionTTLSeconds = 7200
-	for _, tc := range []struct {
-		name     string
-		affinity string
-		want     time.Duration
-	}{
-		{name: "empty uses selector default", want: time.Hour},
-		{name: "invalid uses selector default", affinity: "not-a-duration", want: time.Hour},
-		{name: "lower affinity", affinity: "30m", want: 30 * time.Minute},
-		{name: "sub-second preserved", affinity: "500ms", want: 500 * time.Millisecond},
-		{name: "larger affinity", affinity: "3h", want: 2 * time.Hour},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := codexRateLimitEstablishedSessionTTLWithAffinity(cfg, tc.affinity); got != tc.want {
-				t.Fatalf("lease TTL = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestCodexRateLimitContinuitySettingsChangedCoversLeaseContract(t *testing.T) {
+func TestCodexRateLimitContinuitySettingsChangedIgnoresLegacyLeases(t *testing.T) {
 	base := &internalconfig.Config{
 		Routing: internalconfig.RoutingConfig{SessionAffinity: true, SessionAffinityTTL: "1h"},
 		Codex: internalconfig.CodexConfig{RateLimitContinuity: internalconfig.CodexRateLimitContinuityConfig{
@@ -496,14 +291,18 @@ func TestCodexRateLimitContinuitySettingsChangedCoversLeaseContract(t *testing.T
 	if codexRateLimitContinuitySettingsChanged(base, base) {
 		t.Fatal("unchanged config reported a continuity contract change")
 	}
+	legacy := *base
+	legacy.Codex.RateLimitContinuity.EstablishedSessionTTLSeconds++
+	legacy.Codex.RateLimitContinuity.EstablishedSuccessThreshold++
+	if codexRateLimitContinuitySettingsChanged(base, &legacy) {
+		t.Fatal("obsolete lease controls affected admission")
+	}
 	for _, tc := range []struct {
 		name   string
 		mutate func(*internalconfig.Config)
 	}{
 		{name: "enabled", mutate: func(cfg *internalconfig.Config) { cfg.Codex.RateLimitContinuity.Enabled = false }},
 		{name: "observation window", mutate: func(cfg *internalconfig.Config) { cfg.Codex.RateLimitContinuity.ObservationWindowSeconds++ }},
-		{name: "success threshold", mutate: func(cfg *internalconfig.Config) { cfg.Codex.RateLimitContinuity.EstablishedSuccessThreshold++ }},
-		{name: "lease TTL", mutate: func(cfg *internalconfig.Config) { cfg.Codex.RateLimitContinuity.EstablishedSessionTTLSeconds++ }},
 		{name: "home mode", mutate: func(cfg *internalconfig.Config) { cfg.Home.Enabled = true }},
 		{name: "affinity enabled", mutate: func(cfg *internalconfig.Config) { cfg.Routing.SessionAffinity = false }},
 		{name: "affinity TTL", mutate: func(cfg *internalconfig.Config) { cfg.Routing.SessionAffinityTTL = "30m" }},
@@ -518,48 +317,7 @@ func TestCodexRateLimitContinuitySettingsChangedCoversLeaseContract(t *testing.T
 	}
 }
 
-func TestManagerCodexRateLimitContinuityPreservesSubSecondAffinityLeaseTTL(t *testing.T) {
-	executor := &codexContinuityTestExecutor{failures: make(map[string]error)}
-	manager := newCodexContinuityManager(t, executor, []string{"auth-a"}, []string{"gpt-5"}, 2)
-	manager.SetConfig(&internalconfig.Config{
-		Routing: internalconfig.RoutingConfig{SessionAffinity: true, SessionAffinityTTL: "500ms"},
-		Codex: internalconfig.CodexConfig{RateLimitContinuity: internalconfig.CodexRateLimitContinuityConfig{
-			Enabled: true, ObservationWindowSeconds: 10, EstablishedSuccessThreshold: 2, EstablishedSessionTTLSeconds: 3600,
-		}},
-	})
-	auth, _ := manager.GetByID("auth-a")
-	ctx, allowed := manager.beginCodexRateLimitContinuityAttempt(context.Background(), auth, "codex", "gpt-5", codexContinuityOptions("subsecond"))
-	if !allowed {
-		t.Fatal("begin rejected")
-	}
-	attempt, ok := codexRateLimitContinuityAttemptFromContext(ctx)
-	if !ok || attempt.leaseTTL != 500*time.Millisecond {
-		t.Fatalf("attempt lease TTL = %+v, want 500ms", attempt)
-	}
-	manager.abandonCodexRateLimitContinuityAttempt(ctx)
-}
-
-func TestManagerCodexRateLimitContinuityUsesActualSelectorTTL(t *testing.T) {
-	executor := &codexContinuityTestExecutor{failures: make(map[string]error)}
-	manager := newCodexContinuityManager(t, executor, []string{"auth-a"}, []string{"gpt-5"}, 2)
-	previous, _ := manager.selector.(*SessionAffinitySelector)
-	manager.SetSelector(NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &FillFirstSelector{}, TTL: 125 * time.Millisecond}))
-	if previous != nil {
-		previous.Stop()
-	}
-	auth, _ := manager.GetByID("auth-a")
-	ctx, allowed := manager.beginCodexRateLimitContinuityAttempt(context.Background(), auth, "codex", "gpt-5", codexContinuityOptions("selector-ttl"))
-	if !allowed {
-		t.Fatal("begin rejected")
-	}
-	attempt, _ := codexRateLimitContinuityAttemptFromContext(ctx)
-	if attempt.leaseTTL != 125*time.Millisecond {
-		t.Fatalf("actual selector TTL = %v, want 125ms", attempt.leaseTTL)
-	}
-	manager.abandonCodexRateLimitContinuityAttempt(ctx)
-}
-
-func TestManagerCodexRateLimitContinuityShorterSelectorReplacementClearsOldLease(t *testing.T) {
+func TestManagerCodexRateLimitContinuitySelectorReplacementClearsState(t *testing.T) {
 	executor := &codexContinuityTestExecutor{failures: make(map[string]error)}
 	manager := newCodexContinuityManager(t, executor, []string{"auth-a"}, []string{"gpt-5"}, 2)
 	sessionID := "selector-replacement"
@@ -569,12 +327,11 @@ func TestManagerCodexRateLimitContinuityShorterSelectorReplacementClearsOldLease
 
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	manager.codexRateLimitContinuity.mu.Lock()
-	leaseBefore := manager.codexRateLimitContinuity.states[key].establishedSessions["execution:"+sessionID]
+	before := manager.codexRateLimitContinuity.states[key]
 	manager.codexRateLimitContinuity.mu.Unlock()
-	if leaseBefore.IsZero() {
-		t.Fatal("expected established lease before selector replacement")
+	if before == nil {
+		t.Fatal("missing state before selector replacement")
 	}
-
 	previous, _ := manager.selector.(*SessionAffinitySelector)
 	manager.SetSelector(NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
 		Fallback: &FillFirstSelector{},
@@ -607,7 +364,7 @@ func TestCodexRateLimitContinuityLifecycleClearDoesNotResurrectFromInFlightResul
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newCodexContinuityTestStore(clock)
-			attempt, allowed := store.begin(key, "execution:in-flight", cfg)
+			attempt, allowed := store.begin(key, "execution:in-flight")
 			if !allowed || attempt.attemptToken == 0 {
 				t.Fatalf("begin = %+v allowed=%t", attempt, allowed)
 			}
@@ -617,14 +374,14 @@ func TestCodexRateLimitContinuityLifecycleClearDoesNotResurrectFromInFlightResul
 			}
 			store.mu.Lock()
 			state, exists := store.states[key]
-			leaseExists := false
+			attemptExists := false
 			if state != nil {
-				_, leaseExists = state.establishedSessions["execution:in-flight"]
+				_, attemptExists = state.inFlight["execution:in-flight"]
 			}
 			store.mu.Unlock()
 			if tc.name == "session close" {
-				if leaseExists {
-					t.Fatal("session-close stale completion recreated continuity lease")
+				if attemptExists {
+					t.Fatal("session-close stale completion recreated in-flight state")
 				}
 			} else if exists {
 				t.Fatal("stale in-flight completion recreated continuity state")
@@ -633,7 +390,7 @@ func TestCodexRateLimitContinuityLifecycleClearDoesNotResurrectFromInFlightResul
 	}
 }
 
-func TestManagerCodexRateLimitContinuityLifecycleEntrypointsDoNotResurrectInFlightLease(t *testing.T) {
+func TestManagerCodexRateLimitContinuityLifecycleEntrypointsDoNotResurrectAttempts(t *testing.T) {
 	newAttempt := func(t *testing.T) (*Manager, context.Context, codexRateLimitContinuityKey) {
 		t.Helper()
 		executor := &codexContinuityTestExecutor{failures: make(map[string]error)}
@@ -667,13 +424,13 @@ func TestManagerCodexRateLimitContinuityLifecycleEntrypointsDoNotResurrectInFlig
 			manager.MarkResult(ctx, Result{AuthID: "auth-a", Provider: "codex", Model: "gpt-5", Success: true})
 			manager.codexRateLimitContinuity.mu.Lock()
 			state := manager.codexRateLimitContinuity.states[key]
-			lease := time.Time{}
+			pending := 0
 			if state != nil {
-				lease = state.establishedSessions["execution:entrypoint"]
+				pending = state.inFlight["execution:entrypoint"]
 			}
 			manager.codexRateLimitContinuity.mu.Unlock()
-			if !lease.IsZero() {
-				t.Fatalf("%s stale completion recreated lease: %v", tc.name, lease)
+			if pending != 0 {
+				t.Fatalf("%s stale completion recreated attempt: %v", tc.name, pending)
 			}
 		})
 	}
@@ -761,16 +518,16 @@ func TestManagerCodexRateLimitContinuityLifecycleResetAfterAdmissionBlocksDispat
 			key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 			manager.codexRateLimitContinuity.mu.Lock()
 			state := manager.codexRateLimitContinuity.states[key]
-			lease := time.Time{}
+
 			inFlight := 0
 			if state != nil {
-				lease = state.establishedSessions["execution:"+sessionID]
+
 				inFlight = state.inFlight["execution:"+sessionID]
 			}
 			activeAttempts := len(manager.codexRateLimitContinuity.activeAttempts)
 			manager.codexRateLimitContinuity.mu.Unlock()
-			if !lease.IsZero() || inFlight != 0 || activeAttempts != 0 {
-				t.Fatalf("lifecycle reset resurrected continuity state: lease=%v in-flight=%d active=%d", lease, inFlight, activeAttempts)
+			if inFlight != 0 || activeAttempts != 0 {
+				t.Fatalf("lifecycle reset resurrected continuity state: in-flight=%d active=%d", inFlight, activeAttempts)
 			}
 		})
 	}
@@ -917,29 +674,26 @@ func TestManagerCodexRateLimitContinuityUnrelatedAuthRemovalDoesNotBlockDispatch
 	}
 }
 
-func TestCodexRateLimitContinuitySessionCloseRemovesLease(t *testing.T) {
+func TestCodexRateLimitContinuitySessionCloseReleasesAttempt(t *testing.T) {
 	store := newCodexRateLimitContinuityStore()
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	store.states[key] = &codexRateLimitContinuityState{
-		phase:               codexRateLimitContinuityFreshBlocked,
-		generation:          1,
-		establishedSessions: map[string]time.Time{"execution:one": time.Now().Add(time.Hour)},
-		inFlight:            map[string]int{"execution:one": 1},
-		canaryToken:         7,
+		phase:      codexRateLimitContinuityFreshBlocked,
+		generation: 1,
 	}
-	store.activeAttempts[9] = codexRateLimitContinuityAttempt{
-		key: key, sessionID: "execution:one", generation: 1, canaryToken: 7, attemptToken: 9,
+	attempt, ok := store.begin(key, "execution:one")
+	if !ok || attempt.canaryToken == 0 {
+		t.Fatal("expected a recovery attempt")
 	}
 	store.removeSession("execution:one")
 	store.mu.Lock()
 	state := store.states[key]
-	_, exists := state.establishedSessions["execution:one"]
 	inFlight := state.inFlight["execution:one"]
 	canaryToken := state.canaryToken
 	activeAttempts := len(store.activeAttempts)
 	store.mu.Unlock()
-	if exists || inFlight != 0 || canaryToken != 0 || activeAttempts != 0 {
-		t.Fatalf("CloseExecutionSession retained state: lease=%t in-flight=%d canary=%d active=%d", exists, inFlight, canaryToken, activeAttempts)
+	if inFlight != 0 || canaryToken != 0 || activeAttempts != 0 {
+		t.Fatalf("CloseExecutionSession retained state: in-flight=%d canary=%d active=%d", inFlight, canaryToken, activeAttempts)
 	}
 }
 
@@ -949,10 +703,8 @@ func TestCodexRateLimitContinuityStaleSuccessAndUsageLimitAreRecordOnly(t *testi
 	cfg := codexContinuityTestPolicy(2)
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	store.states[key] = &codexRateLimitContinuityState{
-		phase:               codexRateLimitContinuityConfirmedCooldown,
-		confirmed:           true,
-		generation:          2,
-		establishedSessions: make(map[string]time.Time),
+		phase:      codexRateLimitContinuityConfirmedCooldown,
+		generation: 2,
 	}
 	for _, result := range []struct {
 		name    string
@@ -976,10 +728,8 @@ func TestCodexRateLimitContinuityStaleNonQuotaFailureStillMutatesAvailability(t 
 	manager := newCodexContinuityManager(t, executor, []string{"auth-a"}, []string{"gpt-5"}, 2)
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{
-		phase:               codexRateLimitContinuityConfirmedCooldown,
-		confirmed:           true,
-		generation:          2,
-		establishedSessions: make(map[string]time.Time),
+		phase:      codexRateLimitContinuityConfirmedCooldown,
+		generation: 2,
 	}
 	ctx := context.WithValue(context.Background(), codexRateLimitContinuityAttemptContextKey{}, codexRateLimitContinuityAttempt{
 		key: key, sessionID: "execution:stale-401", generation: 1,
@@ -997,10 +747,8 @@ func TestCodexRateLimitContinuityStaleInvalidGrantStillMutatesAvailability(t *te
 	manager := newCodexContinuityManager(t, executor, []string{"auth-a"}, []string{"gpt-5"}, 2)
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{
-		phase:               codexRateLimitContinuityConfirmedCooldown,
-		confirmed:           true,
-		generation:          2,
-		establishedSessions: make(map[string]time.Time),
+		phase:      codexRateLimitContinuityConfirmedCooldown,
+		generation: 2,
 	}
 	ctx := context.WithValue(context.Background(), codexRateLimitContinuityAttemptContextKey{}, codexRateLimitContinuityAttempt{
 		key: key, sessionID: "execution:stale-invalid-grant", generation: 1,
@@ -1019,32 +767,26 @@ func TestCodexRateLimitContinuityStaleInvalidGrantStillMutatesAvailability(t *te
 func TestCodexRateLimitContinuityConfirmedRecoveryReopensAsSingleCanary(t *testing.T) {
 	clock := &codexContinuityTestClock{now: time.Unix(1_700_000_000, 0)}
 	store := newCodexContinuityTestStore(clock)
-	cfg := codexContinuityTestPolicy(2)
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	store.states[key] = &codexRateLimitContinuityState{
 		phase:      codexRateLimitContinuityConfirmedCooldown,
-		confirmed:  true,
 		generation: 4,
-		establishedSessions: map[string]time.Time{
-			"execution:old-one": clock.Now().Add(time.Hour),
-			"execution:old-two": clock.Now().Add(time.Hour),
-		},
-		inFlight: map[string]int{"execution:old-three": 1},
+		inFlight:   map[string]int{"execution:old-three": 1},
 	}
 	store.reopenConfirmed(key, 4)
 	store.mu.Lock()
 	state := store.states[key]
-	oldLeases := len(state.establishedSessions)
+
 	oldInflight := len(state.inFlight)
 	store.mu.Unlock()
-	if oldLeases != 0 || oldInflight != 0 {
-		t.Fatalf("confirmed recovery retained stale continuity evidence: leases=%d in-flight=%d", oldLeases, oldInflight)
+	if oldInflight != 0 {
+		t.Fatalf("confirmed recovery retained stale continuity evidence: in-flight=%d", oldInflight)
 	}
-	first, allowed := store.begin(key, "execution:recover-1", cfg)
+	first, allowed := store.begin(key, "execution:recover-1")
 	if !allowed || first.canaryToken == 0 {
 		t.Fatalf("recovery attempt = %+v allowed=%t, want one canary", first, allowed)
 	}
-	if _, allowed := store.begin(key, "execution:recover-2", cfg); allowed {
+	if _, allowed := store.begin(key, "execution:recover-2"); allowed {
 		t.Fatal("confirmed recovery admitted a second fresh request")
 	}
 }
@@ -1054,10 +796,8 @@ func TestCodexRateLimitContinuityDispatchRecheckRejectsConfirmedBarrier(t *testi
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	attempt := codexRateLimitContinuityAttempt{key: key, sessionID: "execution:barrier", generation: 1}
 	store.states[key] = &codexRateLimitContinuityState{
-		phase:               codexRateLimitContinuityConfirmedCooldown,
-		confirmed:           true,
-		generation:          2,
-		establishedSessions: make(map[string]time.Time),
+		phase:      codexRateLimitContinuityConfirmedCooldown,
+		generation: 2,
 	}
 	if allowed, _ := store.dispatchAllowed(attempt); allowed {
 		t.Fatal("dispatch recheck admitted request after confirmation")
@@ -1069,13 +809,13 @@ func TestCodexRateLimitContinuityDispatchRecheckReleasesInFlightAttempt(t *testi
 	store := newCodexContinuityTestStore(clock)
 	cfg := codexContinuityTestPolicy(2)
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
-	attempt, allowed := store.begin(key, "execution:recheck", cfg)
+	attempt, allowed := store.begin(key, "execution:recheck")
 	if !allowed {
 		t.Fatal("healthy begin rejected")
 	}
 	store.mu.Lock()
 	state := store.states[key]
-	setCodexRateLimitContinuityPhase(state, codexRateLimitContinuityConfirmedCooldown)
+	state.phase = codexRateLimitContinuityConfirmedCooldown
 	state.generation++
 	store.mu.Unlock()
 	if allowed, confirmed := store.dispatchAllowed(attempt); allowed || !confirmed {
@@ -1097,11 +837,10 @@ func TestManagerCodexRateLimitContinuityConfirmationBarrierBlocksDispatchAndStal
 	manager := newCodexContinuityManager(t, executor, []string{"auth-a"}, []string{"gpt-5"}, 2)
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{
-		phase: codexRateLimitContinuityFreshBlocked, suspect: true, generation: 1,
-		establishedSessions: map[string]time.Time{"execution:established": time.Now().Add(time.Hour)},
+		phase: codexRateLimitContinuityFreshBlocked, generation: 1,
 	}
 	confirmCtx := context.WithValue(context.Background(), codexRateLimitContinuityAttemptContextKey{}, codexRateLimitContinuityAttempt{
-		key: key, sessionID: "execution:established", generation: 1, established: true,
+		key: key, sessionID: "execution:established", generation: 1,
 	})
 	// Buffer the notification so MarkResult cannot reach the hook before the
 	// assertion goroutine begins receiving and lose the non-blocking signal.
@@ -1158,45 +897,6 @@ func TestManagerCodexRateLimitContinuityConfirmationBarrierBlocksDispatchAndStal
 	}
 }
 
-func TestCodexRateLimitContinuityPrunesOnlyAtNextLeaseExpiry(t *testing.T) {
-	clock := &codexContinuityTestClock{now: time.Unix(1_700_000_000, 0)}
-	store := newCodexContinuityTestStore(clock)
-	cfg := codexContinuityTestPolicy(2)
-	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
-	firstExpiry := clock.Now().Add(time.Hour)
-	sessions := make(map[string]time.Time, 2048)
-	for i := 0; i < 2048; i++ {
-		sessions["execution:lease-"+time.Unix(int64(i), 0).Format(time.RFC3339Nano)] = firstExpiry.Add(time.Duration(i) * time.Second)
-	}
-	store.states[key] = &codexRateLimitContinuityState{
-		establishedSessions: sessions,
-		nextLeaseExpiry:     firstExpiry,
-	}
-	for i := 0; i < 32; i++ {
-		store.candidateAllowed(key, "execution:fresh", cfg)
-	}
-	store.mu.Lock()
-	scans := store.states[key].leasePruneScans
-	store.mu.Unlock()
-	if scans != 0 {
-		t.Fatalf("lease pruning scanned before next expiry %d times", scans)
-	}
-	clock.Advance(time.Hour + 500*time.Millisecond)
-	store.candidateAllowed(key, "execution:fresh", cfg)
-	store.mu.Lock()
-	state := store.states[key]
-	scans = state.leasePruneScans
-	remaining := len(state.establishedSessions)
-	nextExpiry := state.nextLeaseExpiry
-	store.mu.Unlock()
-	if scans != 1 {
-		t.Fatalf("lease pruning scans after expiry = %d, want 1", scans)
-	}
-	if remaining != 2047 || !nextExpiry.Equal(firstExpiry.Add(time.Second)) {
-		t.Fatalf("lease pruning result: remaining=%d next=%v", remaining, nextExpiry)
-	}
-}
-
 func TestManagerCodexRateLimitContinuityCloseLoadAndAuthRemovalClearState(t *testing.T) {
 	store := &countingStore{}
 	manager := NewManager(store, NewSessionAffinitySelector(&FillFirstSelector{}), nil)
@@ -1208,16 +908,16 @@ func TestManagerCodexRateLimitContinuityCloseLoadAndAuthRemovalClearState(t *tes
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	putState := func() {
 		manager.codexRateLimitContinuity.mu.Lock()
-		manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{establishedSessions: map[string]time.Time{"execution:close": time.Now().Add(time.Hour)}}
+		manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{inFlight: map[string]int{"execution:close": 1}}
 		manager.codexRateLimitContinuity.mu.Unlock()
 	}
 	putState()
 	manager.CloseExecutionSession("close")
 	manager.codexRateLimitContinuity.mu.Lock()
-	_, leased := manager.codexRateLimitContinuity.states[key].establishedSessions["execution:close"]
+	pending := manager.codexRateLimitContinuity.states[key].inFlight["execution:close"]
 	manager.codexRateLimitContinuity.mu.Unlock()
-	if leased {
-		t.Fatal("CloseExecutionSession did not clear continuity lease")
+	if pending != 0 {
+		t.Fatal("CloseExecutionSession did not clear continuity attempt")
 	}
 	putState()
 	if err := manager.Load(context.Background()); err != nil {
@@ -1464,7 +1164,7 @@ func TestManagerConfirmSelectedAuthDispatchRejectsConfirmedBarrierAndAbandons(t 
 	}
 	manager.codexRateLimitContinuity.mu.Lock()
 	state := manager.codexRateLimitContinuity.states[attempt.key]
-	setCodexRateLimitContinuityPhase(state, codexRateLimitContinuityConfirmedCooldown)
+	state.phase = codexRateLimitContinuityConfirmedCooldown
 	manager.codexRateLimitContinuity.mu.Unlock()
 
 	err = manager.ConfirmSelectedAuthDispatch(resultCtx)
@@ -1512,7 +1212,7 @@ func TestManagerConfirmSelectedAuthDispatchRejectsLifecycleReset(t *testing.T) {
 	}
 }
 
-func TestManagerCodexRateLimitContinuityKeepsEstablishedSessionAndExcludesFresh(t *testing.T) {
+func TestManagerCodexRateLimitContinuityRechecksPreviouslySuccessfulSessions(t *testing.T) {
 	usageLimit := &codexFallbackTestError{message: "usage limit", reason: internalconfig.CodexModelFallbackTriggerUsageLimit}
 	executor := &codexContinuityTestExecutor{failures: map[string]error{
 		"auth-a|gpt-5|fresh-b": usageLimit,
@@ -1526,8 +1226,8 @@ func TestManagerCodexRateLimitContinuityKeepsEstablishedSessionAndExcludesFresh(
 		t.Fatalf("fresh-b Execute() error = %v", err)
 	}
 	authA, _ := manager.GetByID("auth-a")
-	if state := authA.ModelStates["gpt-5"]; state != nil && state.Quota.Exceeded {
-		t.Fatalf("auth-a entered formal cooldown: %+v", state)
+	if state := authA.ModelStates["gpt-5"]; state == nil || !state.Quota.Exceeded {
+		t.Fatalf("auth-a missing formal cooldown: %+v", state)
 	}
 	manager.mu.Lock()
 	manager.auths["auth-a"].Attributes = map[string]string{"priority": "0"}
@@ -1546,58 +1246,8 @@ func TestManagerCodexRateLimitContinuityKeepsEstablishedSessionAndExcludesFresh(
 		t.Fatalf("established Execute() error = %v", err)
 	}
 	calls = executor.snapshot()[before:]
-	if len(calls) != 1 || calls[0] != "auth-a|gpt-5|established-a" {
-		t.Fatalf("established calls = %#v, want sticky auth-a", calls)
-	}
-}
-
-func TestManagerCodexRateLimitContinuityRepeatedCanaryFailuresPreserveEstablishedSession(t *testing.T) {
-	usageLimit := &codexContinuityUsageLimitError{}
-	executor := &codexContinuityTestExecutor{failures: map[string]error{
-		"auth-a|gpt-5|fresh-initial": usageLimit,
-		"auth-a|gpt-5|canary-0":      usageLimit,
-		"auth-a|gpt-5|canary-1":      usageLimit,
-		"auth-a|gpt-5|canary-2":      usageLimit,
-	}}
-	manager := newCodexContinuityManager(t, executor, []string{"auth-a"}, []string{"gpt-5"}, 2)
-	clock := &codexContinuityTestClock{now: time.Unix(1_700_000_000, 0)}
-	manager.codexRateLimitContinuity.now = clock.Now
-
-	if _, err := manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5"}, codexContinuityOptions("established")); err != nil {
-		t.Fatalf("establish Execute() error = %v", err)
-	}
-	if _, err := manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5"}, codexContinuityOptions("fresh-initial")); err == nil {
-		t.Fatal("initial fresh usage-limit error = nil")
-	}
-
-	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
-	for i := 0; i < 3; i++ {
-		clock.Advance(11 * time.Second)
-		canarySession := "canary-" + string(rune('0'+i))
-		if _, err := manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5"}, codexContinuityOptions(canarySession)); err == nil {
-			t.Fatalf("canary %d usage-limit error = nil", i)
-		}
-
-		auth, _ := manager.GetByID("auth-a")
-		if modelState := auth.ModelStates["gpt-5"]; modelState != nil && (modelState.Quota.Exceeded || !modelState.NextRetryAfter.IsZero()) {
-			t.Fatalf("canary %d wrote formal cooldown: %+v", i, modelState)
-		}
-		manager.codexRateLimitContinuity.mu.Lock()
-		state := manager.codexRateLimitContinuity.states[key]
-		phase := codexRateLimitContinuityHealthy
-		lease := time.Time{}
-		if state != nil {
-			phase = state.phase
-			lease = state.establishedSessions["execution:established"]
-		}
-		manager.codexRateLimitContinuity.mu.Unlock()
-		if state == nil || phase != codexRateLimitContinuityFreshBlocked || lease.IsZero() {
-			t.Fatalf("canary %d state = %+v lease=%v, want FreshBlocked with incumbent lease", i, state, lease)
-		}
-
-		if _, err := manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5"}, codexContinuityOptions("established")); err != nil {
-			t.Fatalf("established Execute() after canary %d error = %v", i, err)
-		}
+	if len(calls) != 1 || calls[0] != "auth-b|gpt-5|established-a" {
+		t.Fatalf("established calls = %#v, want available auth-b", calls)
 	}
 }
 
@@ -1630,9 +1280,8 @@ func TestManagerCodexRateLimitContinuityCanaryFailureBacksOffOnce(t *testing.T) 
 	manager.codexRateLimitContinuity.now = clock.Now
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{
-		suspect:             true,
-		observeUntil:        clock.Now().Add(-time.Second),
-		establishedSessions: make(map[string]time.Time),
+		phase:        codexRateLimitContinuityFreshBlocked,
+		observeUntil: clock.Now().Add(-time.Second),
 	}
 	_, err := manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5"}, codexContinuityOptions("canary"))
 	if err == nil {
@@ -1667,15 +1316,13 @@ func TestManagerCodexRateLimitContinuityStaleSuccessDoesNotClearConfirmedCooldow
 	manager.mu.Unlock()
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{
-		confirmed:           true,
-		generation:          2,
-		establishedSessions: make(map[string]time.Time),
+		phase:      codexRateLimitContinuityConfirmedCooldown,
+		generation: 2,
 	}
 	staleAttempt := codexRateLimitContinuityAttempt{
-		key:         key,
-		sessionID:   "execution:established",
-		generation:  1,
-		established: true,
+		key:        key,
+		sessionID:  "execution:established",
+		generation: 1,
 	}
 	ctx := context.WithValue(context.Background(), codexRateLimitContinuityAttemptContextKey{}, staleAttempt)
 	manager.MarkResult(ctx, Result{AuthID: "auth-a", Provider: "codex", Model: "gpt-5", Success: true})
@@ -1706,16 +1353,13 @@ func TestManagerCodexRateLimitContinuityStaleUsageLimitDoesNotIncreaseBackoff(t 
 	manager.mu.Unlock()
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{
-		phase:               codexRateLimitContinuityConfirmedCooldown,
-		confirmed:           true,
-		generation:          2,
-		establishedSessions: make(map[string]time.Time),
+		phase:      codexRateLimitContinuityConfirmedCooldown,
+		generation: 2,
 	}
 	staleAttempt := codexRateLimitContinuityAttempt{
-		key:         key,
-		sessionID:   "execution:established",
-		generation:  1,
-		established: true,
+		key:        key,
+		sessionID:  "execution:established",
+		generation: 1,
 	}
 	ctx := context.WithValue(context.Background(), codexRateLimitContinuityAttemptContextKey{}, staleAttempt)
 	retryAfter := 10 * time.Minute
@@ -1736,7 +1380,7 @@ func TestManagerCodexRateLimitContinuityClearsProcessStateWhenDisabled(t *testin
 	executor := &codexContinuityTestExecutor{failures: make(map[string]error)}
 	manager := newCodexContinuityManager(t, executor, []string{"auth-a"}, []string{"gpt-5"}, 2)
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
-	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{generation: 1, establishedSessions: make(map[string]time.Time)}
+	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{generation: 1}
 	manager.SetConfig(&internalconfig.Config{})
 	manager.codexRateLimitContinuity.mu.Lock()
 	stateCount := len(manager.codexRateLimitContinuity.states)
@@ -1745,7 +1389,7 @@ func TestManagerCodexRateLimitContinuityClearsProcessStateWhenDisabled(t *testin
 		t.Fatalf("state count after config disable = %d", stateCount)
 	}
 
-	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{generation: 1, establishedSessions: make(map[string]time.Time)}
+	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{generation: 1}
 	oldSelector, _ := manager.selector.(*SessionAffinitySelector)
 	manager.SetSelector(&RoundRobinSelector{})
 	if oldSelector != nil {
@@ -1822,9 +1466,8 @@ func TestManagerCodexRateLimitContinuityPendingFreshSessionUsesModelFallback(t *
 	})
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-source"}
 	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{
-		suspect:             true,
-		observeUntil:        time.Now().Add(time.Minute),
-		establishedSessions: make(map[string]time.Time),
+		phase:        codexRateLimitContinuityFreshBlocked,
+		observeUntil: time.Now().Add(time.Minute),
 	}
 	resp, err := manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-source"}, codexContinuityConversationOptions("fresh"))
 	if err != nil {
@@ -1858,10 +1501,9 @@ func TestManagerCodexRateLimitContinuityFreshBlockedDoesNotUseGlobalFallback(t *
 	})
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-source"}
 	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{
-		suspect:             true,
-		observeUntil:        time.Now().Add(time.Minute),
-		establishedSessions: make(map[string]time.Time),
-		inFlight:            make(map[string]int),
+		phase:        codexRateLimitContinuityFreshBlocked,
+		observeUntil: time.Now().Add(time.Minute),
+		inFlight:     make(map[string]int),
 	}
 
 	_, err := manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-source"}, codexContinuityConversationOptions("fresh"))
@@ -1901,9 +1543,8 @@ func TestManagerCodexRateLimitContinuityConfirmedCooldownUsesModelFallback(t *te
 	manager.mu.Unlock()
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-source"}
 	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{
-		confirmed:           true,
-		generation:          2,
-		establishedSessions: make(map[string]time.Time),
+		phase:      codexRateLimitContinuityConfirmedCooldown,
+		generation: 2,
 	}
 	resp, err := manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-source"}, codexContinuityConversationOptions("fresh"))
 	if err != nil {
@@ -1928,9 +1569,8 @@ func TestManagerCodexRateLimitContinuityConcurrentCanaryCallsSelectorCallbackOnc
 	manager.codexRateLimitContinuity.now = clock.Now
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{
-		suspect:             true,
-		observeUntil:        clock.Now().Add(-time.Second),
-		establishedSessions: make(map[string]time.Time),
+		phase:        codexRateLimitContinuityFreshBlocked,
+		observeUntil: clock.Now().Add(-time.Second),
 	}
 	var callbackCalls atomic.Int32
 	callback := func(string) { callbackCalls.Add(1) }
@@ -1984,10 +1624,9 @@ func TestManagerCodexRateLimitContinuityCancelledBeforeDispatchReleasesCanary(t 
 	manager.codexRateLimitContinuity.now = clock.Now
 	key := codexRateLimitContinuityKey{authID: "auth-a", model: "gpt-5"}
 	manager.codexRateLimitContinuity.states[key] = &codexRateLimitContinuityState{
-		suspect:             true,
-		generation:          1,
-		observeUntil:        clock.Now().Add(-time.Second),
-		establishedSessions: make(map[string]time.Time),
+		phase:        codexRateLimitContinuityFreshBlocked,
+		generation:   1,
+		observeUntil: clock.Now().Add(-time.Second),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -2046,7 +1685,6 @@ func TestManagerCodexRateLimitContinuityEstablishedStreamTerminalUsageLimitPrese
 	retryAfter := 90 * time.Second
 	usageLimit := &codexContinuityUsageLimitError{retryAfter: retryAfter}
 	executor := &codexContinuityTestExecutor{
-		failures: map[string]error{"auth-a|gpt-5|fresh": usageLimit},
 		streamPayloads: map[string][]cliproxyexecutor.StreamChunk{
 			"auth-a|gpt-5|established": {
 				{Payload: []byte("partial")},
@@ -2058,10 +1696,6 @@ func TestManagerCodexRateLimitContinuityEstablishedStreamTerminalUsageLimitPrese
 	if _, err := manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5"}, codexContinuityOptions("established")); err != nil {
 		t.Fatalf("establish Execute() error = %v", err)
 	}
-	if _, err := manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5"}, codexContinuityOptions("fresh")); err == nil {
-		t.Fatal("fresh usage-limit error = nil")
-	}
-
 	startedAt := time.Now()
 	stream, err := manager.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5"}, codexContinuityOptions("established"))
 	if err != nil {

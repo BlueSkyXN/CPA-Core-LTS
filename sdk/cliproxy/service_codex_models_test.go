@@ -435,3 +435,57 @@ func openAIModelIDSet(models []map[string]any) map[string]struct{} {
 	}
 	return ids
 }
+
+func TestCodexLunaReserveCatalog(t *testing.T) {
+	reg := internalregistry.GetGlobalRegistry()
+	for _, tc := range []struct {
+		plan                       string
+		enabled, key, custom, want bool
+	}{
+		{"plus", false, false, false, false}, {"plus", true, false, false, true}, {"pro", true, false, false, true},
+		{"team", true, false, false, false}, {"free", true, false, false, false}, {"", true, false, false, false},
+		{"plus", true, true, false, false}, {"pro", true, false, true, false},
+	} {
+		a := &coreauth.Auth{ID: "codex-reserve-plan", Provider: "codex", Status: coreauth.StatusActive, Attributes: map[string]string{"plan_type": tc.plan},
+			Metadata: map[string]any{"access_token": "fixture", "account_id": "account"}}
+		if tc.key {
+			a.Attributes["api_key"] = "fixture"
+		}
+		if tc.custom {
+			a.Attributes["base_url"] = "https://example.invalid"
+		}
+		s := &Service{cfg: &config.Config{}}
+		s.cfg.Codex.LunaReserve.Enabled = tc.enabled
+		if err := s.registerModelsForAuth(t.Context(), a); err != nil {
+			t.Fatal(err)
+		}
+		got := reg.ClientSupportsModel(a.ID, coreauth.CodexLunaReserveModel)
+		reg.UnregisterClient(a.ID)
+		if got != tc.want {
+			t.Errorf("case %+v: registered=%t", tc, got)
+		}
+	}
+}
+
+func TestCodexLunaReserveWatcherReload(t *testing.T) {
+	m := coreauth.NewManager(nil, nil, nil)
+	s := &Service{cfg: &config.Config{}, coreManager: m}
+	a, err := m.Register(t.Context(), &coreauth.Auth{ID: "reserve-reload-catalog", Provider: "codex", Status: coreauth.StatusActive,
+		Attributes: map[string]string{"plan_type": "plus"}, Metadata: map[string]any{"account_id": "account", "access_token": "fixture"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := internalregistry.GetGlobalRegistry()
+	t.Cleanup(func() { reg.UnregisterClient(a.ID) })
+	if err := s.registerModelsForAuth(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	for _, enabled := range []bool{true, false, true} {
+		next := &config.Config{}
+		next.Codex.LunaReserve.Enabled = enabled
+		s.applyWatcherConfigUpdate(next)
+		if got := reg.ClientSupportsModel(a.ID, coreauth.CodexLunaReserveModel); got != enabled {
+			t.Fatalf("after reload enabled=%t registered=%t", enabled, got)
+		}
+	}
+}

@@ -134,10 +134,26 @@ patches:
     retire_when: Upstream provides typed usage-limit and capacity-only model fallback after same-model auth exhaustion, reselects credentials for each target model, blocks or explicitly resets cross-model reasoning state without copying encrypted_content, preserves pre-delivery stream replay safety, and all listed regressions pass after removing the downstream implementation.
 
   - id: codex-rate-limit-continuity
-    reason: A fresh Codex session can receive usage_limit_reached while previously successful sessions on the same auth/model are still allowed to finish, so Core needs a bounded observation state instead of immediately suspending the auth/model for every session.
+    reason: A previous session success cannot exempt a new request from a confirmed usage limit. Keep live streams intact, serialize recovery and verify Luna Reserve separately.
     introduced_in: 6ee281422e460ac7d5db8d69ef3fe6b49560e96a
-    affected_upstream_range: through 17a65ee5470fbaf0e22fc219381e6a4ae9e07624 (upstream main, 2026-09-01); ca601db0 adds passive quota-signal observation, 7bc16ee3 preserves round-robin successor fairness, and 12b88f3a adds auth/registry epoch projection. Those shared signals still do not add Healthy/FreshBlocked/ConfirmedCooldown phases, established lease plus incumbent evidence, single-canary confirmation, scoped lifecycle invalidation, or a continuity generation guard, so LTS keeps the patch required while composing the new projection with delayed final-auth publication and transient-rate-limit exceptions.
+    affected_upstream_range: Baseline through 17a65ee5470fbaf0e22fc219381e6a4ae9e07624. Upstream quota signals and registration fences compose with LTS admission and recovery.
     files:
+      - sdk/cliproxy/auth/conductor_lts.go
+      - sdk/cliproxy/auth/conductor_cooldown.go
+      - sdk/cliproxy/auth/conductor_lifecycle.go
+      - sdk/cliproxy/auth/conductor_home_execution.go
+      - internal/config/config_lts.go
+      - internal/config/config_types.go
+      - internal/config/config_v8.go
+      - internal/runtime/executor/codex_luna_reserve.go
+      - internal/runtime/executor/codex_luna_reserve_test.go
+      - internal/runtime/executor/codex_executor_lts.go
+      - sdk/cliproxy/auth/codex_luna_reserve.go
+      - sdk/cliproxy/auth/codex_luna_reserve_test.go
+      - sdk/cliproxy/auth/flow_control.go
+      - sdk/cliproxy/service_config.go
+      - sdk/cliproxy/service_models.go
+      - sdk/cliproxy/service_codex_models_test.go
       - config.example.yaml
       - docs/lts/codex-429-resilience.md
       - docs/lts/core-feature-contracts.yaml
@@ -161,25 +177,36 @@ patches:
       - TestLoadConfigOptionalCodexRateLimitContinuity
       - TestResultPolicySuppressionReleasesContinuityAttempt
       - TestSessionAffinitySelector_ExplicitExecutionSessionMetadata
-      - TestCodexRateLimitContinuityFirstFreshUsageLimitEntersFreshBlocked
-      - TestCodexRateLimitContinuityCanaryFailureWithoutIncumbentConfirms
-      - TestCodexRateLimitContinuityPreBlockSuccessKeepsFreshBlocked
-      - TestCodexRateLimitContinuityPreBlockUsageLimitConfirmsCooldown
+      - TestLunaReserveManualAndAuto
+      - TestLunaReserveWireAndUsage
+      - TestLunaReserveInFlightInvalidation
+      - TestLunaReserveAlreadyCoolingAndRecovery
+      - TestLunaReserveOrderAndTrigger
+      - TestCodexLunaReserveWatcherReload
+      - TestCodexLunaReserveCatalog
+      - TestLunaReserveUsageRequest
+      - TestLunaReserveConfigLayouts
+      - TestLunaReserveEligibility
+      - TestLunaReserveStreamAfterOutput
+      - TestLunaReserveStreamAndOrdinaryPriority
+      - TestLunaReserveCacheAndReload
+      - TestLunaReserveIndependentCooldown
+      - TestCodexRateLimitContinuityFirstUsageLimitConfirmsImmediately
+      - TestCodexRateLimitContinuityFailedRecoveryRearmsCooldown
+      - TestCodexRateLimitContinuityRecoveredGenerationRejectsStaleFailure
       - TestCodexRateLimitContinuityOnlyOneConcurrentCanary
-      - TestCodexRateLimitContinuityCanaryFailureWithIncumbentKeepsGeneration
       - TestCodexRateLimitContinuityActiveAttemptsDrainAfterChurn
-      - TestCodexRateLimitContinuitySettingsChangedCoversLeaseContract
+      - TestCodexRateLimitContinuitySettingsChangedIgnoresLegacyLeases
       - TestManagerCodexRateLimitContinuityLifecycleResetAfterAdmissionBlocksDispatch
       - TestManagerCodexRateLimitContinuityInactiveScopesBypassLifecycleAndCanonicalGuards
       - TestManagerCodexRateLimitContinuityHomeCodexDispatchBypassesContinuity
       - TestManagerCodexRateLimitContinuityUnrelatedSessionCloseDoesNotBlockDispatch
       - TestManagerCodexRateLimitContinuityUnrelatedAuthRemovalDoesNotBlockDispatch
-      - TestManagerCodexRateLimitContinuityShorterSelectorReplacementClearsOldLease
+      - TestManagerCodexRateLimitContinuitySelectorReplacementClearsState
       - TestCodexRateLimitContinuityStaleSuccessAndUsageLimitAreRecordOnly
       - TestCodexRateLimitContinuityStaleInvalidGrantStillMutatesAvailability
       - TestManagerCodexRateLimitContinuityStaleUsageLimitDoesNotIncreaseBackoff
-      - TestManagerCodexRateLimitContinuityKeepsEstablishedSessionAndExcludesFresh
-      - TestManagerCodexRateLimitContinuityRepeatedCanaryFailuresPreserveEstablishedSession
+      - TestManagerCodexRateLimitContinuityRechecksPreviouslySuccessfulSessions
       - TestManagerCodexRateLimitContinuityEstablishedFailureConfirmsCooldown
       - TestManagerCodexRateLimitContinuityConcurrentCanaryCallsSelectorCallbackOnce
       - TestManagerCodexRateLimitContinuityLongStreamIsNotCancelledByFresh429
@@ -192,7 +219,7 @@ patches:
       - TestManagerExecuteCount_OpenAICompatAliasPoolPublishesSelectedAuthOnce
     upstream_issue_or_pr: not-filed
     state: required
-    retire_when: Upstream distinguishes successful established and incumbent sessions from fresh sessions for typed Codex usage limits; preserves established streams across repeated fresh canary failures; reserves only one recovery canary; atomically invalidates global config/load/selector snapshots while scoping session close and auth removal to affected work; prevents stale results from clearing or double-advancing confirmed cooldown; composes with ordered context-reset model fallback; and all listed regressions pass after removing the downstream implementation.
+    retire_when: Upstream confirms typed quota errors without session exemptions, protects in-flight streams and stale generations, serializes recovery, verifies opt-in Luna Reserve eligibility and passes the listed regressions.
 
   - id: codex-interactions-service-tier-response
     reason: Codex Interactions requests can send priority service, but the shared response translator hardcodes streaming completion metadata to standard and omits the non-streaming tier instead of reporting the effective outbound or upstream tier.

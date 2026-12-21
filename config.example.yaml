@@ -524,20 +524,21 @@ upstream:
             # global-targets:
             #   - "gpt-5.4"
         rate-limit-continuity:
+            # Confirm usage_limit_reached immediately. With session affinity and
+            # a stable session ID, admit one recovery request after cooldown.
             enabled: false
-            # After this many seconds, one fresh session may act as the canary.
+            # Wait before retrying an inconclusive recovery request.
             observation-window-seconds: 30
-            # Established-session successes can open the canary gate earlier.
-            established-success-threshold: 2
-            # CPA-Core-LTS extra feature. Keep established Codex sessions on an auth/model
-            # while a fresh-session usage-limit 429 is observed. Requires
-            # routing.session-affinity and a stable session identifier. Disabled by default.
-
-
-
-            # Successful session leases are process-local. The effective TTL is capped by
-            # routing.session-affinity-ttl and the active selector cache TTL.
-            established-session-ttl-seconds: 3600
+            # Legacy keys are accepted but ignored:
+            # established-success-threshold: 2
+            # established-session-ttl-seconds: 3600
+        luna-reserve:
+            # Allow explicit gpt-reserve requests. Check the selected personal
+            # Plus/Pro OAuth account's ordinary and Reserve meters on demand.
+            enabled: false
+            # Try Reserve last after confirmed ordinary usage exhaustion.
+            # Requires enabled. Existing reasoning continuity rules still apply.
+            auto-fallback: false
         abnormal-reasoning-retry:
             enabled: false
             # Optional action overrides enabled without rewriting existing config files:

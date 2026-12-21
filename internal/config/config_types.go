@@ -455,6 +455,7 @@ type CodexConfig struct {
 	ClientMetadata         CodexClientMetadataConfig         `yaml:"client-metadata" json:"client-metadata"`
 	DesktopToolOverlay     CodexDesktopToolOverlayConfig     `yaml:"desktop-tool-overlay" json:"desktop-tool-overlay"`
 	ModelFallback          CodexModelFallbackConfig          `yaml:"model-fallback" json:"model-fallback"`
+	LunaReserve            CodexLunaReserveConfig            `yaml:"luna-reserve" json:"luna-reserve"`
 	RateLimitContinuity    CodexRateLimitContinuityConfig    `yaml:"rate-limit-continuity" json:"rate-limit-continuity"`
 	AbnormalReasoningRetry CodexAbnormalReasoningRetryConfig `yaml:"abnormal-reasoning-retry" json:"abnormal-reasoning-retry"`
 	// Outbound selects the upstream transport strategy for Codex requests that arrive over HTTP.

@@ -239,7 +239,11 @@ require_grep "codexRateLimitContinuityStore" sdk/cliproxy/auth/codex_rate_limit_
 require_grep "codexRateLimitContinuityFreshBlocked" sdk/cliproxy/auth/codex_rate_limit_continuity.go
 require_grep "codexRateLimitContinuityFreshBlocked" docs/lts/core-feature-contracts.yaml docs/lts/protected-deltas.yaml
 require_grep "codexRateLimitContinuityConfirmedCooldown" sdk/cliproxy/auth/codex_rate_limit_continuity.go
-require_grep "nextLeaseExpiry" sdk/cliproxy/auth/codex_rate_limit_continuity.go docs/lts/core-feature-contracts.yaml
+require_grep "luna-reserve" internal/config/config_types.go config.example.yaml docs/lts/core-feature-contracts.yaml docs/lts/codex-429-resilience.md
+require_grep "CodexLunaReserveModel" sdk/cliproxy/auth/codex_luna_reserve.go sdk/cliproxy/service_models.go sdk/cliproxy/auth/codex_model_fallback.go
+require_grep "x-openai-codex-luna-reserve" internal/runtime/executor/codex_luna_reserve.go
+require_grep "TestLunaReserveManualAndAuto" sdk/cliproxy/auth/codex_luna_reserve_test.go
+require_grep "codexRateLimitCanaryEligible" sdk/cliproxy/auth/codex_rate_limit_continuity.go docs/lts/core-feature-contracts.yaml
 require_grep "codexRateLimitContinuityLifecycleContextKey" sdk/cliproxy/auth/codex_rate_limit_continuity.go docs/lts/core-feature-contracts.yaml
 require_grep "removeSessionPreservingKey" sdk/cliproxy/auth/codex_rate_limit_continuity.go sdk/cliproxy/auth/conductor_lts.go docs/lts/core-feature-contracts.yaml
 require_grep "CodexModelFallbackContextResetReplayMetadataKey" sdk/cliproxy/executor/types.go sdk/api/handlers/openai/openai_responses_websocket.go

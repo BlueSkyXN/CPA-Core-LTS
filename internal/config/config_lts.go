@@ -223,9 +223,16 @@ func (c EffectiveCodexModelFallbackConfig) TargetsFor(model, trigger string) []s
 	return nil
 }
 
-// CodexRateLimitContinuityConfig controls the in-memory observation window
-// used to distinguish a fresh-session usage limit from an auth/model-wide
-// quota failure. It is effective only while routing.session-affinity is enabled.
+// CodexLunaReserveConfig enables on-demand checks for personal ChatGPT OAuth accounts.
+// Automatic fallback also requires Enabled and a confirmed ordinary usage limit.
+type CodexLunaReserveConfig struct {
+	Enabled      bool `yaml:"enabled" json:"enabled"`
+	AutoFallback bool `yaml:"auto-fallback" json:"auto-fallback"`
+}
+
+// CodexRateLimitContinuityConfig serializes recovery after a confirmed quota
+// cooldown. EstablishedSuccessThreshold and EstablishedSessionTTLSeconds are
+// retained for configuration round trips only.
 type CodexRateLimitContinuityConfig struct {
 	Enabled                      bool `yaml:"enabled" json:"enabled"`
 	ObservationWindowSeconds     int  `yaml:"observation-window-seconds" json:"observation-window-seconds"`

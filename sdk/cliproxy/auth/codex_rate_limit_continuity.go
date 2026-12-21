@@ -18,19 +18,13 @@ type codexRateLimitContinuityKey struct {
 }
 
 type codexRateLimitContinuityState struct {
-	// phase is the authoritative admission state. suspect/confirmed are kept in
-	// sync for compatibility with the initial implementation and its tests.
-	phase                codexRateLimitContinuityPhase
-	suspect              bool
-	confirmed            bool
-	generation           uint64
-	observeUntil         time.Time
-	establishedSuccesses int
-	establishedSessions  map[string]time.Time
-	inFlight             map[string]int
-	nextLeaseExpiry      time.Time
-	leasePruneScans      uint64
-	canaryToken          uint64
+	phase        codexRateLimitContinuityPhase
+	generation   uint64
+	observeUntil time.Time
+
+	inFlight map[string]int
+
+	canaryToken uint64
 }
 
 type codexRateLimitContinuityPhase uint8
@@ -51,14 +45,12 @@ type codexRateLimitContinuityStore struct {
 }
 
 type codexRateLimitContinuityAttempt struct {
-	key          codexRateLimitContinuityKey
-	sessionID    string
-	generation   uint64
-	established  bool
-	incumbent    bool
+	key        codexRateLimitContinuityKey
+	sessionID  string
+	generation uint64
+
 	canaryToken  uint64
 	attemptToken uint64
-	leaseTTL     time.Duration
 }
 
 type codexRateLimitContinuityAttemptContextKey struct{}
@@ -68,7 +60,6 @@ type codexRateLimitContinuityDisposition uint8
 
 const (
 	codexRateLimitContinuityNormal codexRateLimitContinuityDisposition = iota
-	codexRateLimitContinuityObserveOnly
 	codexRateLimitContinuityRecordOnly
 )
 
@@ -80,7 +71,7 @@ func (e codexRateLimitObservationPendingError) Error() string {
 	if e.confirmed {
 		return "codex auth/model has a confirmed usage-limit cooldown"
 	}
-	return "codex auth/model is under fresh-session rate-limit observation"
+	return "codex auth/model is under quota recovery observation"
 }
 
 func (codexRateLimitObservationPendingError) StatusCode() int { return http.StatusTooManyRequests }
@@ -181,71 +172,19 @@ func codexRateLimitObservationWindow(cfg internalconfig.EffectiveCodexRateLimitC
 	return time.Duration(cfg.ObservationWindowSeconds) * time.Second
 }
 
-func codexRateLimitEstablishedSessionTTL(cfg internalconfig.EffectiveCodexRateLimitContinuityConfig) time.Duration {
-	return time.Duration(cfg.EstablishedSessionTTLSeconds) * time.Second
-}
-
-func codexRateLimitEstablishedSessionTTLWithAffinity(cfg internalconfig.EffectiveCodexRateLimitContinuityConfig, affinityTTL string) time.Duration {
-	ttl := codexRateLimitEstablishedSessionTTL(cfg)
-	parsed, err := time.ParseDuration(strings.TrimSpace(affinityTTL))
-	if err != nil || parsed <= 0 {
-		parsed = time.Hour
-	}
-	if parsed < ttl {
-		return parsed
-	}
-	return ttl
-}
-
-func setCodexRateLimitContinuityPhase(state *codexRateLimitContinuityState, phase codexRateLimitContinuityPhase) {
-	if state == nil {
-		return
-	}
-	state.phase = phase
-	state.suspect = phase == codexRateLimitContinuityFreshBlocked
-	state.confirmed = phase == codexRateLimitContinuityConfirmedCooldown
-}
-
 func ensureCodexRateLimitContinuityState(state *codexRateLimitContinuityState) {
 	if state == nil {
 		return
 	}
-	if state.establishedSessions == nil {
-		state.establishedSessions = make(map[string]time.Time)
-	}
 	if state.inFlight == nil {
 		state.inFlight = make(map[string]int)
 	}
-	// Old in-memory states were represented by these booleans.
-	if state.confirmed {
-		setCodexRateLimitContinuityPhase(state, codexRateLimitContinuityConfirmedCooldown)
-	} else if state.suspect {
-		setCodexRateLimitContinuityPhase(state, codexRateLimitContinuityFreshBlocked)
-	}
 }
 
-func pruneCodexRateLimitContinuityState(state *codexRateLimitContinuityState, now time.Time) {
-	if state == nil || (state.nextLeaseExpiry.After(now) && !state.nextLeaseExpiry.IsZero()) {
-		return
-	}
-	state.leasePruneScans++
-	state.nextLeaseExpiry = time.Time{}
-	for sessionID, expiresAt := range state.establishedSessions {
-		if !expiresAt.After(now) {
-			delete(state.establishedSessions, sessionID)
-			continue
-		}
-		if state.nextLeaseExpiry.IsZero() || expiresAt.Before(state.nextLeaseExpiry) {
-			state.nextLeaseExpiry = expiresAt
-		}
-	}
-}
-
-func codexRateLimitCanaryEligible(state *codexRateLimitContinuityState, cfg internalconfig.EffectiveCodexRateLimitContinuityConfig, now time.Time) bool {
-	if state == nil || state.phase != codexRateLimitContinuityFreshBlocked || state.canaryToken != 0 {
-		return false
-	}
-	return !state.observeUntil.After(now) || state.establishedSuccesses >= cfg.EstablishedSuccessThreshold
+// The observation window now only bounds recovery retries after a cooldown.
+// A successful session never grants permission to start a later request.
+func codexRateLimitCanaryEligible(state *codexRateLimitContinuityState, now time.Time) bool {
+	return state.phase == codexRateLimitContinuityFreshBlocked && state.canaryToken == 0 && !state.observeUntil.After(now)
 }
 
 func advanceCodexRateLimitContinuityGeneration(state *codexRateLimitContinuityState) {
@@ -258,42 +197,30 @@ func advanceCodexRateLimitContinuityGeneration(state *codexRateLimitContinuitySt
 	}
 }
 
-func (s *codexRateLimitContinuityStore) candidateDisposition(key codexRateLimitContinuityKey, sessionID string, cfg internalconfig.EffectiveCodexRateLimitContinuityConfig) (allowed, establishedSuspect, confirmed bool) {
+func (s *codexRateLimitContinuityStore) candidateDisposition(key codexRateLimitContinuityKey) (allowed, confirmed bool) {
 	if s == nil {
-		return true, false, false
+		return true, false
 	}
 	now := s.currentTime()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.states[key]
 	if state == nil {
-		return true, false, false
+		return true, false
 	}
 	ensureCodexRateLimitContinuityState(state)
-	pruneCodexRateLimitContinuityState(state, now)
-	if state.phase == codexRateLimitContinuityConfirmedCooldown {
-		return true, false, true
+	switch state.phase {
+	case codexRateLimitContinuityConfirmedCooldown:
+		return false, true
+	case codexRateLimitContinuityFreshBlocked:
+		return codexRateLimitCanaryEligible(state, now), false
+	default:
+		return true, false
 	}
-	if state.phase == codexRateLimitContinuityHealthy {
-		return true, false, false
-	}
-	if expiresAt := state.establishedSessions[sessionID]; expiresAt.After(now) || state.inFlight[sessionID] > 0 {
-		return true, true, false
-	}
-	return codexRateLimitCanaryEligible(state, cfg, now), false, false
 }
 
-func (s *codexRateLimitContinuityStore) candidateAllowed(key codexRateLimitContinuityKey, sessionID string, cfg internalconfig.EffectiveCodexRateLimitContinuityConfig) bool {
-	allowed, _, _ := s.candidateDisposition(key, sessionID, cfg)
-	return allowed
-}
-
-func (s *codexRateLimitContinuityStore) begin(key codexRateLimitContinuityKey, sessionID string, cfg internalconfig.EffectiveCodexRateLimitContinuityConfig) (codexRateLimitContinuityAttempt, bool) {
-	return s.beginWithLeaseTTL(key, sessionID, cfg, codexRateLimitEstablishedSessionTTL(cfg))
-}
-
-func (s *codexRateLimitContinuityStore) beginWithLeaseTTL(key codexRateLimitContinuityKey, sessionID string, cfg internalconfig.EffectiveCodexRateLimitContinuityConfig, leaseTTL time.Duration) (codexRateLimitContinuityAttempt, bool) {
-	attempt := codexRateLimitContinuityAttempt{key: key, sessionID: sessionID, leaseTTL: leaseTTL}
+func (s *codexRateLimitContinuityStore) begin(key codexRateLimitContinuityKey, sessionID string) (codexRateLimitContinuityAttempt, bool) {
+	attempt := codexRateLimitContinuityAttempt{key: key, sessionID: sessionID}
 	if s == nil {
 		return attempt, true
 	}
@@ -303,9 +230,8 @@ func (s *codexRateLimitContinuityStore) beginWithLeaseTTL(key codexRateLimitCont
 	state := s.states[key]
 	if state == nil {
 		state = &codexRateLimitContinuityState{
-			generation:          1,
-			establishedSessions: make(map[string]time.Time),
-			inFlight:            make(map[string]int),
+			generation: 1,
+			inFlight:   make(map[string]int),
 		}
 		s.states[key] = state
 	}
@@ -313,9 +239,16 @@ func (s *codexRateLimitContinuityStore) beginWithLeaseTTL(key codexRateLimitCont
 	if state.generation == 0 {
 		state.generation = 1
 	}
-	pruneCodexRateLimitContinuityState(state, now)
-	if state.phase == codexRateLimitContinuityConfirmedCooldown {
-		return attempt, false
+	if state.phase != codexRateLimitContinuityHealthy {
+		if !codexRateLimitCanaryEligible(state, now) {
+			return attempt, false
+		}
+		s.nextToken++
+		if s.nextToken == 0 {
+			s.nextToken++
+		}
+		state.canaryToken = s.nextToken
+		attempt.canaryToken = state.canaryToken
 	}
 	attempt.generation = state.generation
 	s.nextAttempt++
@@ -323,35 +256,8 @@ func (s *codexRateLimitContinuityStore) beginWithLeaseTTL(key codexRateLimitCont
 		s.nextAttempt++
 	}
 	attempt.attemptToken = s.nextAttempt
+	// Closing the session must release the same recovery token as observe().
 	s.activeAttempts[attempt.attemptToken] = attempt
-	if expiresAt := state.establishedSessions[sessionID]; expiresAt.After(now) {
-		attempt.established = true
-		state.inFlight[sessionID]++
-		return attempt, true
-	}
-	if state.inFlight[sessionID] > 0 {
-		// A second request on a session that was already dispatched before the
-		// fresh-session observation is an incumbent continuation, not a canary.
-		attempt.incumbent = true
-		state.inFlight[sessionID]++
-		return attempt, true
-	}
-	if state.phase == codexRateLimitContinuityHealthy {
-		attempt.incumbent = true
-		state.inFlight[sessionID]++
-		return attempt, true
-	}
-	if !codexRateLimitCanaryEligible(state, cfg, now) {
-		delete(s.activeAttempts, attempt.attemptToken)
-		attempt.attemptToken = 0
-		return attempt, false
-	}
-	s.nextToken++
-	if s.nextToken == 0 {
-		s.nextToken++
-	}
-	state.canaryToken = s.nextToken
-	attempt.canaryToken = state.canaryToken
 	state.inFlight[sessionID]++
 	return attempt, true
 }
@@ -406,8 +312,7 @@ func (s *codexRateLimitContinuityStore) observe(attempt codexRateLimitContinuity
 			generation = 1
 		}
 		state = &codexRateLimitContinuityState{
-			generation:          generation,
-			establishedSessions: make(map[string]time.Time),
+			generation: generation,
 		}
 		s.states[attempt.key] = state
 	}
@@ -415,7 +320,7 @@ func (s *codexRateLimitContinuityStore) observe(attempt codexRateLimitContinuity
 		state.generation = 1
 	}
 	ensureCodexRateLimitContinuityState(state)
-	pruneCodexRateLimitContinuityState(state, now)
+
 	s.releaseAttemptLocked(state, attempt)
 	if attempt.generation != 0 && attempt.generation != state.generation {
 		if success || usageLimit {
@@ -426,71 +331,35 @@ func (s *codexRateLimitContinuityStore) observe(attempt codexRateLimitContinuity
 	matchingCanary := attempt.canaryToken != 0 && attempt.canaryToken == state.canaryToken
 
 	if success {
-		leaseTTL := attempt.leaseTTL
-		if leaseTTL <= 0 {
-			leaseTTL = codexRateLimitEstablishedSessionTTL(cfg)
-		}
-		expiresAt := now.Add(leaseTTL)
-		state.establishedSessions[attempt.sessionID] = expiresAt
-		if state.nextLeaseExpiry.IsZero() || expiresAt.Before(state.nextLeaseExpiry) {
-			state.nextLeaseExpiry = expiresAt
-		}
-		switch {
-		case matchingCanary:
+		if matchingCanary {
 			advanceCodexRateLimitContinuityGeneration(state)
-			setCodexRateLimitContinuityPhase(state, codexRateLimitContinuityHealthy)
+			state.phase = codexRateLimitContinuityHealthy
 			state.observeUntil = time.Time{}
-			state.establishedSuccesses = 0
 			state.canaryToken = 0
-		case state.phase == codexRateLimitContinuityFreshBlocked && (attempt.established || attempt.incumbent):
-			if state.establishedSuccesses < cfg.EstablishedSuccessThreshold {
-				state.establishedSuccesses++
-			}
 		}
 		return codexRateLimitContinuityNormal
 	}
 
 	if usageLimit {
-		// The request that first observes a healthy fresh-session 429 is not an
-		// incumbent. Only a request that started before another request moved the
-		// state into FreshBlocked may confirm the shared limit.
-		incumbentUsageLimit := attempt.established || (attempt.incumbent && state.phase == codexRateLimitContinuityFreshBlocked)
-		if incumbentUsageLimit || matchingCanary {
-			if matchingCanary && (len(state.establishedSessions) > 0 || len(state.inFlight) > 0) {
-				state.canaryToken = 0
-				state.observeUntil = now.Add(codexRateLimitObservationWindow(cfg))
-				state.establishedSuccesses = 0
-				return codexRateLimitContinuityObserveOnly
+		// Only the upstream typed usage limit reaches this branch. Publish the
+		// cooldown atomically with MarkResult and fence older completions.
+		// Already dispatched streams retain their contexts and may finish.
+		advanceCodexRateLimitContinuityGeneration(state)
+		state.phase = codexRateLimitContinuityConfirmedCooldown
+		state.observeUntil = time.Time{}
+		state.canaryToken = 0
+		clear(state.inFlight)
+		for token, active := range s.activeAttempts {
+			if active.key == attempt.key {
+				delete(s.activeAttempts, token)
 			}
-			advanceCodexRateLimitContinuityGeneration(state)
-			setCodexRateLimitContinuityPhase(state, codexRateLimitContinuityConfirmedCooldown)
-			state.observeUntil = time.Time{}
-			state.establishedSuccesses = 0
-			state.canaryToken = 0
-			// A confirmed shared limit invalidates all old continuity evidence.
-			state.establishedSessions = make(map[string]time.Time)
-			state.inFlight = make(map[string]int)
-			state.nextLeaseExpiry = time.Time{}
-			for token, activeAttempt := range s.activeAttempts {
-				if activeAttempt.key == attempt.key {
-					delete(s.activeAttempts, token)
-				}
-			}
-			return codexRateLimitContinuityNormal
 		}
-		if state.phase != codexRateLimitContinuityFreshBlocked {
-			setCodexRateLimitContinuityPhase(state, codexRateLimitContinuityFreshBlocked)
-			state.observeUntil = now.Add(codexRateLimitObservationWindow(cfg))
-			state.establishedSuccesses = 0
-			state.canaryToken = 0
-		}
-		return codexRateLimitContinuityObserveOnly
+		return codexRateLimitContinuityNormal
 	}
 
 	if matchingCanary {
 		state.canaryToken = 0
 		state.observeUntil = now.Add(codexRateLimitObservationWindow(cfg))
-		state.establishedSuccesses = 0
 	}
 	return codexRateLimitContinuityNormal
 }
@@ -516,7 +385,6 @@ func (s *codexRateLimitContinuityStore) abandon(attempt codexRateLimitContinuity
 	if attempt.canaryToken != 0 && state.canaryToken == attempt.canaryToken && (attempt.generation == 0 || attempt.generation == state.generation) {
 		state.canaryToken = 0
 		state.observeUntil = now.Add(codexRateLimitObservationWindow(cfg))
-		state.establishedSuccesses = 0
 	}
 }
 
@@ -605,8 +473,6 @@ func codexRateLimitContinuitySettingsChanged(oldCfg, newCfg *internalconfig.Conf
 	new := newCfg.Codex.RateLimitContinuity.Effective()
 	return old.Enabled != new.Enabled ||
 		old.ObservationWindowSeconds != new.ObservationWindowSeconds ||
-		old.EstablishedSuccessThreshold != new.EstablishedSuccessThreshold ||
-		old.EstablishedSessionTTLSeconds != new.EstablishedSessionTTLSeconds ||
 		oldCfg.Home.Enabled != newCfg.Home.Enabled ||
 		oldCfg.Routing.SessionAffinity != newCfg.Routing.SessionAffinity ||
 		strings.TrimSpace(oldCfg.Routing.SessionAffinityTTL) != strings.TrimSpace(newCfg.Routing.SessionAffinityTTL)
@@ -628,7 +494,6 @@ func (s *codexRateLimitContinuityStore) removeSessionPreservingKey(sessionID str
 		}
 		if state := s.states[attempt.key]; state != nil && attempt.canaryToken != 0 && state.canaryToken == attempt.canaryToken {
 			state.canaryToken = 0
-			state.establishedSuccesses = 0
 		}
 		delete(s.activeAttempts, token)
 	}
@@ -637,11 +502,10 @@ func (s *codexRateLimitContinuityStore) removeSessionPreservingKey(sessionID str
 			continue
 		}
 		ensureCodexRateLimitContinuityState(state)
-		delete(state.establishedSessions, sessionID)
+
 		if preserve == nil || key != *preserve {
 			delete(state.inFlight, sessionID)
 		}
-		state.nextLeaseExpiry = time.Time{}
 	}
 }
 
@@ -663,13 +527,10 @@ func (s *codexRateLimitContinuityStore) reopenConfirmed(key codexRateLimitContin
 		return false
 	}
 	advanceCodexRateLimitContinuityGeneration(state)
-	setCodexRateLimitContinuityPhase(state, codexRateLimitContinuityFreshBlocked)
+	state.phase = codexRateLimitContinuityFreshBlocked
 	state.observeUntil = time.Time{}
 	state.canaryToken = 0
-	state.establishedSuccesses = 0
-	state.establishedSessions = make(map[string]time.Time)
-	state.inFlight = make(map[string]int)
-	state.nextLeaseExpiry = time.Time{}
+	clear(state.inFlight)
 	return true
 }
 
@@ -701,12 +562,12 @@ func (m *Manager) codexRateLimitContinuityRequest(opts cliproxyexecutor.Options)
 }
 
 func (m *Manager) filterCodexRateLimitContinuityCandidates(candidates []*Auth, routeModel string, opts cliproxyexecutor.Options) ([]*Auth, error) {
-	effective, sessionID, ok := m.codexRateLimitContinuityRequest(opts)
+	_, _, ok := m.codexRateLimitContinuityRequest(opts)
 	if !ok || m.codexRateLimitContinuity == nil {
 		return candidates, nil
 	}
 	filtered := make([]*Auth, 0, len(candidates))
-	establishedSuspect := make([]*Auth, 0, 1)
+
 	removedCodex := false
 	removedConfirmed := false
 	now := time.Now()
@@ -717,7 +578,7 @@ func (m *Manager) filterCodexRateLimitContinuityCandidates(candidates []*Auth, r
 		}
 		modelKey := m.selectionModelKeyForAuth(auth, routeModel)
 		key := codexRateLimitContinuityKey{authID: auth.ID, model: modelKey}
-		allowed, established, confirmed := m.codexRateLimitContinuity.candidateDisposition(key, sessionID, effective)
+		allowed, confirmed := m.codexRateLimitContinuity.candidateDisposition(key)
 		if confirmed {
 			// Reopen only while holding manager -> continuity locks and only from
 			// canonical auth state. A stale candidate clone must not revive a
@@ -745,25 +606,16 @@ func (m *Manager) filterCodexRateLimitContinuityCandidates(candidates []*Auth, r
 				removedConfirmed = true
 				continue
 			}
-			allowed, established, _ = m.codexRateLimitContinuity.candidateDisposition(key, sessionID, effective)
+			allowed, _ = m.codexRateLimitContinuity.candidateDisposition(key)
 		}
 		if modelKey == "" || allowed {
 			filtered = append(filtered, auth)
-			if established {
-				checkModel := m.selectionModelForAuth(auth, routeModel)
-				if blocked, _, _ := isAuthBlockedForModel(auth, checkModel, now); !blocked {
-					establishedSuspect = append(establishedSuspect, auth)
-				}
-			}
 			continue
 		}
 		removedCodex = true
 	}
 	if len(filtered) == 0 && removedCodex {
 		return nil, codexRateLimitObservationPendingError{confirmed: removedConfirmed}
-	}
-	if len(establishedSuspect) > 0 {
-		return establishedSuspect, nil
 	}
 	return filtered, nil
 }
@@ -789,12 +641,12 @@ func (m *Manager) beginCodexRateLimitContinuityNow(ctx context.Context, auth *Au
 		return ctx, true
 	}
 	// Hold manager -> continuity locks through active-policy validation,
-	// canonical auth recheck, selector TTL, and admission. Home/default-off and
+	// canonical auth recheck, selector, and admission. Home/default-off and
 	// requests without stable identity must bypass continuity before canonical
 	// Core auth checks because their auth may not live in m.auths at all.
 	m.mu.RLock()
 	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
-	selector, selectorOK := m.selector.(*SessionAffinitySelector)
+	_, selectorOK := m.selector.(*SessionAffinitySelector)
 	if cfg == nil || cfg.Home.Enabled || !cfg.Routing.SessionAffinity || !selectorOK {
 		m.mu.RUnlock()
 		return ctx, true
@@ -815,13 +667,7 @@ func (m *Manager) beginCodexRateLimitContinuityNow(ctx context.Context, auth *Au
 		m.mu.RUnlock()
 		return ctx, true
 	}
-	affinityTTL := ""
-	affinityTTL = cfg.Routing.SessionAffinityTTL
-	leaseTTL := codexRateLimitEstablishedSessionTTLWithAffinity(effective, affinityTTL)
-	if selector != nil && selector.cache != nil && selector.cache.ttl > 0 && selector.cache.ttl < leaseTTL {
-		leaseTTL = selector.cache.ttl
-	}
-	attempt, allowed := m.codexRateLimitContinuity.beginWithLeaseTTL(codexRateLimitContinuityKey{authID: auth.ID, model: modelKey}, sessionID, effective, leaseTTL)
+	attempt, allowed := m.codexRateLimitContinuity.begin(codexRateLimitContinuityKey{authID: auth.ID, model: modelKey}, sessionID)
 	m.mu.RUnlock()
 	if !allowed {
 		return ctx, false
@@ -831,7 +677,7 @@ func (m *Manager) beginCodexRateLimitContinuityNow(ctx context.Context, auth *Au
 			WithField("auth_id", auth.ID).
 			WithField("model", modelKey).
 			WithField("session", sessionLogIdentity(sessionID)).
-			Info("codex rate-limit continuity: reserved fresh-session canary")
+			Info("codex rate-limit continuity: reserved recovery probe")
 	}
 	return context.WithValue(ctx, codexRateLimitContinuityAttemptContextKey{}, attempt), true
 }
@@ -881,13 +727,11 @@ func (m *Manager) observeCodexRateLimitContinuityResult(ctx context.Context, res
 		WithField("model", attempt.key.model).
 		WithField("session", sessionLogIdentity(attempt.sessionID))
 	switch {
-	case disposition == codexRateLimitContinuityObserveOnly:
-		entry.Info("codex rate-limit continuity: observing fresh-session usage limit")
 	case disposition == codexRateLimitContinuityRecordOnly:
 		entry.Debug("codex rate-limit continuity: ignored stale result after state generation advanced")
 	case result.Success && attempt.canaryToken != 0:
-		entry.Info("codex rate-limit continuity: fresh-session canary recovered auth/model")
-	case !result.Success && strings.EqualFold(strings.TrimSpace(result.ModelFallbackReason), internalconfig.CodexModelFallbackTriggerUsageLimit) && (attempt.established || attempt.canaryToken != 0):
+		entry.Info("codex rate-limit continuity: recovery probe succeeded")
+	case !result.Success && strings.EqualFold(strings.TrimSpace(result.ModelFallbackReason), internalconfig.CodexModelFallbackTriggerUsageLimit):
 		entry.Info("codex rate-limit continuity: confirmed auth/model usage limit")
 	case !result.Success && attempt.canaryToken != 0:
 		entry.Info("codex rate-limit continuity: canary result was inconclusive")

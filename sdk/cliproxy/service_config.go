@@ -52,8 +52,9 @@ func (s *Service) applyWatcherConfigUpdate(newCfg *config.Config) {
 }
 
 type configCommit struct {
-	cfg      *config.Config
-	sequence uint64
+	cfg            *config.Config
+	sequence       uint64
+	reserveChanged bool
 }
 
 type routingRuntimeState struct {
@@ -202,12 +203,13 @@ func (s *Service) commitConfigUpdate(newCfg *config.Config) configCommit {
 	newCfg = newCfg.CloneForRuntime()
 	helps.AdvanceProxyPoolGeneration(s.proxyPoolPublisher, newCfg)
 	s.cfgMu.Lock()
+	reserveChanged := (s.cfg != nil && s.cfg.Codex.LunaReserve.Enabled && !s.cfg.Home.Enabled) != (newCfg.Codex.LunaReserve.Enabled && !newCfg.Home.Enabled)
 	s.cfg = newCfg
 	s.cfgMu.Unlock()
 	s.cancelStaleAntigravityProbes("")
 	s.configSequence++
 	registry.UpdateModelCatalogSources(newCfg.Models, newCfg.Home.Enabled)
-	return configCommit{cfg: newCfg, sequence: s.configSequence}
+	return configCommit{cfg: newCfg, sequence: s.configSequence, reserveChanged: reserveChanged}
 }
 
 func (s *Service) configCommitCurrent(commit configCommit) bool {
@@ -292,6 +294,16 @@ func (s *Service) applyConfigRuntime(ctx context.Context, commit configCommit, s
 	}
 	if errContext := ctx.Err(); errContext != nil {
 		return false
+	}
+	// With a plugin host, syncPluginModelRuntime already re-registers all auths.
+	if commit.reserveChanged && s.pluginHost == nil && s.coreManager != nil {
+		var codexAuths []*coreauth.Auth
+		for _, a := range auths {
+			if coreauth.CodexLunaReserveCandidate(a) {
+				codexAuths = append(codexAuths, a)
+			}
+		}
+		s.registerModelsForAuthBatch(registrationCtx, codexAuths)
 	}
 	s.syncPluginModelRuntime(registrationCtx)
 	if ctx.Err() == nil && s.hooks.OnConfigApplied != nil {

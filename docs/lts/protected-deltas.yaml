@@ -271,7 +271,9 @@ lts_owned_features:
       - codexRateLimitContinuityStore
       - codexRateLimitContinuityFreshBlocked
       - codexRateLimitContinuityConfirmedCooldown
-      - nextLeaseExpiry
+      - codexRateLimitCanaryEligible
+      - luna-reserve
+      - CodexLunaReserveModel
       - removeSessionPreservingKey
       - established-success-threshold
     validation:

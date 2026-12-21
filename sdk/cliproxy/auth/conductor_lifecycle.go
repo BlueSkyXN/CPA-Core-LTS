@@ -1346,6 +1346,7 @@ func (m *Manager) invalidateSessionAffinity(authID string) {
 	if m.codexRateLimitContinuity != nil {
 		m.codexRateLimitContinuity.removeAuth(authID)
 	}
+	delete(m.lunaReserve, authID)
 	selector := m.selector
 	m.mu.Unlock()
 	if invalidator, ok := selector.(interface{ InvalidateAuth(string) }); ok && invalidator != nil {
@@ -1409,8 +1410,9 @@ func (m *Manager) Load(ctx context.Context) error {
 	now := time.Now()
 	previousAuths := m.auths
 	m.auths = make(map[string]*Auth, len(items))
+	m.lunaReserve = nil
 	if m.codexRateLimitContinuity != nil {
-		// Credentials are a new runtime snapshot; continuity leases cannot be
+		// Credentials are a new runtime snapshot; recovery attempts cannot be
 		// safely carried over a Load boundary.
 		m.advanceCodexRateLimitContinuityLifecycleLocked()
 		m.codexRateLimitContinuity.clear()

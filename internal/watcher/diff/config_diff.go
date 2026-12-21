@@ -216,6 +216,12 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		changes = append(changes, fmt.Sprintf("codex.cache-affinity.strategy: %s -> %s", oldCfg.Codex.CacheAffinity.EffectiveStrategy(), newCfg.Codex.CacheAffinity.EffectiveStrategy()))
 	}
 	changes = appendCodexClientMetadataChanges(changes, oldCfg.Codex.ClientMetadata.Effective(), newCfg.Codex.ClientMetadata.Effective())
+	if oldCfg.Codex.LunaReserve.Enabled != newCfg.Codex.LunaReserve.Enabled {
+		changes = append(changes, fmt.Sprintf("codex.luna-reserve.enabled: %t -> %t", oldCfg.Codex.LunaReserve.Enabled, newCfg.Codex.LunaReserve.Enabled))
+	}
+	if oldCfg.Codex.LunaReserve.AutoFallback != newCfg.Codex.LunaReserve.AutoFallback {
+		changes = append(changes, fmt.Sprintf("codex.luna-reserve.auto-fallback: %t -> %t", oldCfg.Codex.LunaReserve.AutoFallback, newCfg.Codex.LunaReserve.AutoFallback))
+	}
 	changes = appendCodexModelFallbackChanges(changes, oldCfg.Codex.ModelFallback.Effective(), newCfg.Codex.ModelFallback.Effective())
 	changes = appendCodexRateLimitContinuityChanges(changes, oldCfg.Codex.RateLimitContinuity.Effective(), newCfg.Codex.RateLimitContinuity.Effective())
 	changes = appendCodexAbnormalReasoningRetryChanges(changes, oldCfg.Codex.AbnormalReasoningRetry.Effective(), newCfg.Codex.AbnormalReasoningRetry.Effective())

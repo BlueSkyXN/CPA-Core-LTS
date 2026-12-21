@@ -272,6 +272,7 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 	homeAliasTTLChanged := homeSessionAliasTTL(previous) != homeSessionAliasTTL(cfg)
 	oldCooldownStore := m.cooldownStore
 	m.runtimeConfig.Store(cfg)
+	m.lunaReserve = nil
 	if settingsChanged && m.codexRateLimitContinuity != nil {
 		m.advanceCodexRateLimitContinuityLifecycleLocked()
 		m.codexRateLimitContinuity.clear()
@@ -1924,6 +1925,7 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 		cooldownRecordsBefore = m.cooldownStateRecordsForAuthLocked(auth, now)
 	}
 
+	delete(m.lunaReserve, authID)
 	ResetCredentialQuota(auth, nil, now)
 	// The management callback lists the models reconciled by the account reset,
 	// including siblings that only carried the propagated account quota.
@@ -2444,6 +2446,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	modelKey := providerModelStateKey(result.Provider, result.Model)
 
 	var authSnapshot *Auth
+	var ordinaryQuotaChanged bool
 	cooldownStateChanged := false
 	scheduleUnauthorizedRefresh := false
 	recheckRefresh := false
@@ -2524,11 +2527,21 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
-		if continuityDisposition == codexRateLimitContinuityRecordOnly || (!result.Success && continuityDisposition == codexRateLimitContinuityObserveOnly) {
+		if continuityDisposition == codexRateLimitContinuityRecordOnly {
 			auth.UpdatedAt = now
 		} else {
 			policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
+			// On eligible accounts only the ordinary inference bucket is shared.
+			// Preserve account-wide billing, sharing and authentication failures.
+			if m.splitLunaReserveQuotaLocked(auth, modelKey, result) {
+				delete(m.lunaReserve, auth.ID)
+				ordinaryQuotaChanged = result.CredentialScope && !isLunaReserveModel(modelKey)
+				result.CredentialScope = false
+			}
 			effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
+			if ordinaryQuotaChanged {
+				m.projectOrdinaryCodexQuotaLocked(auth, modelKey, now)
+			}
 			scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
 			releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
 			recheckRefresh = effect.recheckRefresh
@@ -2550,7 +2563,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		recordRemoteUpstreamSuccess(ctx, authSnapshot, result.Provider, result.startedAt, now)
 	}
 	if m.scheduler != nil && authSnapshot != nil {
-		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
+		credentialScopedResult := ordinaryQuotaChanged || result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
 		var targetModels []string
 		if !credentialScopedResult && modelKey != "" {
 			targetModels = append(targetModels, modelKey)

@@ -352,6 +352,9 @@ type Manager struct {
 	// It is initialized in NewManager; never Load() before first Store().
 	runtimeConfig atomic.Value
 
+	// Protected by mu. A pending entry coalesces quota lookups for one auth.
+	lunaReserve map[string]*lunaReserveCheck
+
 	// codexRateLimitContinuity is an in-memory, process-local observation state.
 	// It is intentionally independent from persisted cooldown state.
 	codexRateLimitContinuity *codexRateLimitContinuityStore

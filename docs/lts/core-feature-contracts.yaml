@@ -616,8 +616,10 @@ features:
     support: maintained
     owner: cpa-core-lts
     upstream_relation: downstream-only
-    reason: CPA-Core-LTS preserves established and incumbent Codex work while fresh-session usage-limit 429s are observed, only confirms shared auth/model exhaustion through an established/incumbent failure or a reserved canary failure with no incumbent evidence, and scopes auth/session lifecycle invalidation without interrupting unrelated work.
+    reason: Core confirms typed quota failures immediately, preserves in-flight streams, serializes recovery and verifies the separate Luna Reserve bucket before dispatch.
     config_keys:
+      - codex.luna-reserve.enabled
+      - codex.luna-reserve.auto-fallback
       - codex.rate-limit-continuity.enabled
       - codex.rate-limit-continuity.observation-window-seconds
       - codex.rate-limit-continuity.established-success-threshold
@@ -625,6 +627,12 @@ features:
       - routing.session-affinity
       - routing.session-affinity-ttl
     core_files:
+      - internal/config/config_types.go
+      - internal/config/config_lts.go
+      - internal/runtime/executor/codex_luna_reserve.go
+      - sdk/cliproxy/auth/codex_luna_reserve.go
+      - sdk/cliproxy/auth/conductor_cooldown.go
+      - sdk/cliproxy/service_models.go
       - internal/config/config.go
       - sdk/cliproxy/auth/codex_model_fallback.go
       - sdk/cliproxy/auth/codex_rate_limit_continuity.go
@@ -639,12 +647,16 @@ features:
       - codexRateLimitContinuityStore
       - codexRateLimitContinuityFreshBlocked
       - codexRateLimitContinuityConfirmedCooldown
-      - nextLeaseExpiry
+      - codexRateLimitCanaryEligible
+      - luna-reserve
+      - CodexLunaReserveModel
       - codexRateLimitContinuityLifecycleContextKey
       - removeSessionPreservingKey
       - codexRateLimitObservationPendingError
       - ExecutionSessionMetadataKey
     validation:
+      - go test ./sdk/cliproxy/auth ./sdk/cliproxy ./internal/config ./internal/runtime/executor -run LunaReserve
+      - go test -race ./sdk/cliproxy/auth -run LunaReserve
       - go test ./internal/config ./internal/watcher/diff
       - go test ./sdk/cliproxy/auth -run 'CodexRateLimitContinuity|SessionAffinitySelector_ExplicitExecutionSessionMetadata'
       - go test ./sdk/cliproxy/auth -run 'OpenAICompatAliasPoolPublishesSelectedAuth'
