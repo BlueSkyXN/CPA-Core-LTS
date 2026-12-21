@@ -1,6 +1,6 @@
 # Qoder / CodeBuddy / Copilot / Ollama Cloud / Coding Plan 原生插件
 
-三家保持原有 Provider 身份 `qoder`、`codebuddy`、`copilot`，通过 CPA 的账号选择、模型注册、协议转换和 usage 链路执行。CodeBuddy（`0.2.5`）已经是原生 Go HTTP Provider；Qoder（`0.3.4`）从插件 0.3.0 起只支持 PAT 认证和原生 Go HTTP，不再包含 runner、Node、Qoder CLI/SDK 或 `sdk_cli` 兼容路径。中国区默认使用 COSY 签名推理；显式配置的 OpenAI 兼容 `direct_endpoint` 保留原有 Bearer 请求格式。Copilot（`0.3.5`）支持 GitHub OAuth device 登录与自备 `github_token` 两种认证，同为纯 Go 原生动态库。
+三家保持原有 Provider 身份 `qoder`、`codebuddy`、`copilot`，通过 CPA 的账号选择、模型注册、协议转换和 usage 链路执行。CodeBuddy（`0.2.6`）已经是原生 Go HTTP Provider；Qoder（`0.3.5`）从插件 0.3.0 起只支持 PAT 认证和原生 Go HTTP，不再包含 runner、Node、Qoder CLI/SDK 或 `sdk_cli` 兼容路径。中国区默认使用 COSY 签名推理；显式配置的 OpenAI 兼容 `direct_endpoint` 保留原有 Bearer 请求格式。Copilot（`0.3.5`）支持 GitHub OAuth device 登录与自备 `github_token` 两种认证，同为纯 Go 原生动态库。
 
 [Ollama Cloud](../../examples/plugin/ollama-cloud/README.md) 使用独立账号凭据和 Core 的 OpenAI 兼容执行器。
 
@@ -26,6 +26,14 @@ CodeBuddy 按 `/v3/config` 的 `cli` / `craft` 场景获取精确模型名单。
 新的模型元数据包含可选 reasoning levels、能否关闭 thinking、默认 context tier 和原始 credits 提示；不拼接其他场景名单，不把显示名当可执行 ID，不根据 `credits` 估算真实扣费。Summary 的 `catalog` 包含来源、场景、数量、获取时间、过期状态、模型能力和提示。Core `ModelInfo` 与 ABI 不变。
 
 CodeBuddy 同时支持流式和非流式。普通 JSON 响应由同一次上游 SSE 聚合，保留文字、reasoning、工具参数分片和成功响应的最终 usage；两种模式都要求各 choice 有 finish reason 和 `[DONE]`，聚合上限 4 MiB。0.2.1 主要参考 WorkBuddy 5.8.2 随附 CLI 的协议：按完整 SSE 事件处理错误，保留 error finish 后的流式 usage 尾帧，按业务码区分限流、额度、许可和上下文错误，并按模型 `compat.maxTokensField` 选择输出上限字段。Core 将裸 Chat JSON chunk 适配为 Claude 转换器要求的 SSE data 行，保留 `/v1/messages` 的正文与 usage。详细行为和诊断范围见 [CodeBuddy 插件说明](../../examples/plugin/codebuddy/README.md#协议参考与诊断)。
+
+## CodeBuddy 和 Qoder 配额查询
+
+CodeBuddy 0.2.6 和 Qoder 0.3.5 开始支持标准只读 `QuotaProvider`。升级动态库后，在 `GET /v8/management/credentials` 中核对账号的 `supports_quota` 和 `quota_plugin_id`。使用宿主选择的插件 ID 调用 `POST /v8/management/plugins/{id}/quota`，请求体只需该账号的 `auth_index`。插件不支持重置供应商额度。
+
+标准查询返回套餐、总量、已用、剩余和可计算比例的资源包。查询失败、合计不完整、没有可用资源包与实际剩余为零分开呈现。Qoder 的历史资源包仅在详情中保留。CodeBuddy 的企业成员额度与个人资源包仅在单位一致时合计。
+
+在 Panel 的「配额管理」按供应商筛选并刷新。需要账号身份、精确小数或到期时间时，进入「认证文件」查看账号详情。详情仍通过原有 Summary 路由和 `auth-read` 权限读取，与标准查询按凭据共享一分钟缓存。使用旧插件时，选择对应供应商并关闭「简略模式」，通过「查看账号与额度」查询。
 
 ## 认证、生命周期与统计
 
@@ -73,11 +81,11 @@ Codex Remote Compaction V2 支持非流式和 SSE 的 `compaction_trigger`，以
 
 这是版本对应关系，不是发布或安装回执。先按[独立产物与发布边界](../../examples/plugin/PAT_DOCKER.md#独立产物与发布边界)核对所需文件和镜像；启用自动更新的实例还要核对实际加载的面板。
 
-| 插件 | 当前版本 | 注册 Schema | 最低 Core 宿主要求 |
+| 插件 | 当前源码版本 | 注册 Schema | 最低 Core 宿主要求 |
 | --- | --- | ---: | --- |
 | `cpa-provider-copilot` | `0.3.5` | 16 | 支持 Schema 16 的 Core |
-| `cpa-provider-qoder` | `0.3.4` | 16 | 支持 Schema 16 的 Core |
-| `cpa-provider-codebuddy` | `0.2.5` | 16 | 支持 Schema 16 的 Core |
+| `cpa-provider-qoder` | `0.3.5` | 16 | 支持 Schema 16 的 Core |
+| `cpa-provider-codebuddy` | `0.2.6` | 16 | 支持 Schema 16 的 Core |
 | `cpa-provider-ollama-cloud` | `0.1.2` | 16 | 支持 Schema 16 的 Core |
 | `zcode-coding-plan` | `0.6.4` | 6 | 支持 Schema 6 和该插件所需宿主能力的 Core |
 
@@ -176,15 +184,15 @@ Key 形态的主额度来源，`get-user-resource` 仅查个人资源包、无�
 
 - `account.scope=tenant`：catalog 提供的 enterpriseId，仅为租户线索，成员身份未验证。
 - `plan.status=unknown`：尚无可证明的订阅计划。
+- `quota.scope=enterprise_member`：企业成员的当前周期额度。并列的个人资源包可在 `quota.packages` 中查看。
 - `quota.scope=personal_resources`：本次查询的是个人资源包；空包为 `unsupported / no_personal_resources`，不是数值零。
 - 个人资源按有效状态/日期、分页读取；优先精确周期计数，缺字段、分页异常或混合单位返回 `partial`；不拿 `TotalDosage` 当消费量。
 
-已有 PAT/API Key auth 文件继续有效；不改默认账号、不自动跨企业/个人计费回退。
-本版本未实现 OAuth 登录或企业额度拉取，不能宣称已打通企业付费闭环。
+已有 PAT/API Key auth 文件继续有效。查询企业成员额度时保留所选账号和原有计费身份。原生 OAuth 登录尚未实现，真实付费扣减仍需独立验证。
 
 ### 建议的最小后续实现
 
-1. 先验证现有 CLI Key 对企业成员额度接口的实际权限；确需登录 Token 时，再在同一 `codebuddy` Provider 下新增显式 OAuth 通道，复用 Core `AuthProvider` 的 Start/Poll/Refresh、auth storage 和 host HTTP。
+1. 确需登录 Token 时，在同一 `codebuddy` Provider 下新增显式 OAuth 通道，复用 Core `AuthProvider` 的 Start/Poll/Refresh、auth storage 和 host HTTP。
 2. 把 region、credential kind、成员 UID、enterpriseId、选定 billing scope 分开保存。凭据身份必须与用户选择的企业/个人身份核对；不能只比较 enterpriseId 就认为是同一成员。
 3. 企业模式使用 `POST /billing/meter/get-enterprise-user-usage`，按验证后的接口契约携带身份，读取成员 `credit`（已用）、`limitNum`（上限）和周期。保持小数，不四舍五入成整数，不称为公司总池。个人模式继续 `get-user-resource`。
 4. 企业 401/403 显示 `needs_login` / `forbidden`；只有厂商明确表示不支持且用户配置允许，才考虑回退查询。**查询回退不能变成推理的计费账号回退**。余额查询失败也不能直接禁用可用推理凭据。

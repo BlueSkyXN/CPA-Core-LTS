@@ -74,6 +74,10 @@ $(BIN_DIR):
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
+ifeq ($(MODE),dual)
+$(BIN_DIR)/codebuddy-go.$(PLUGIN_EXT) $(BIN_DIR)/qoder-go.$(PLUGIN_EXT): $(filter-out %_test.go,$(wildcard ../../internal/patquota/*.go))
+endif
+
 $(BIN_DIR)/%-go.$(PLUGIN_EXT): %/go/main.go %/go/go.mod $$(wildcard $$*/go/*.go) $(wildcard internal/bridge/*.go ../../sdk/pluginabi/v2/*.go ../../sdk/pluginabi/v2/pb/*.go ../../sdk/pluginabi/v2/native/* ../../sdk/pluginabi/v2/*.h) | $(BIN_DIR)
 	cd $*/go && GOARCH=$(GOARCH) GOAMD64=$(GOAMD64) GOARM64=$(GOARM64) CGO_CFLAGS="$(strip $(GO_PLUGIN_CGO_CFLAGS) $(CGO_CFLAGS))" go build $(GO_FLAGS) -buildmode=c-shared -o $(abspath $@) .
 	rm -f $(BIN_DIR)/$*-go.h

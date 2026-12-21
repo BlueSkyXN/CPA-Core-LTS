@@ -27,6 +27,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -60,6 +61,12 @@ func TestCodeBuddyDynamicHelper(t *testing.T) {
 			t.Error("selected credential lost")
 		}
 		switch req.URL.Path {
+		case "/v2/billing/meter/get-enterprise-user-usage":
+			fmt.Fprint(w, `{"code":0,"data":{"limitNum":100,"credit":26.875,"cycleResetTime":"2027-01-01T00:00:00+08:00"}}`)
+		case "/v2/billing/meter/get-user-resource":
+			fmt.Fprint(w, `{"code":0,"data":{"Response":{"Data":{"TotalCount":0,"Accounts":[]}}}}`)
+		case "/v2/billing/meter/get-payment-type":
+			fmt.Fprint(w, `{"code":0,"data":{"paymentType":"fixture-plan"}}`)
 		case "/v3/config":
 			catalogCalls.Add(1)
 			if !bytes.Contains([]byte(req.Header.Get("User-Agent")), []byte("CLI/")) {
@@ -107,7 +114,19 @@ func TestCodeBuddyDynamicHelper(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
-	rawConfig := []byte(fmt.Sprintf("plugins:\n  enabled: true\n  dir: %q\n  configs:\n    cpa-provider-codebuddy:\n      enabled: true\n      endpoint: %s/v2/chat/completions\n      catalog_endpoint: %s/v3/config\n", filepath.Dir(library), upstream.URL, upstream.URL))
+	rawConfig := []byte(fmt.Sprintf(`plugins:
+  enabled: true
+  dir: %[1]q
+  configs:
+    cpa-provider-codebuddy:
+      enabled: true
+      endpoint: %[2]s/v2/chat/completions
+      catalog_endpoint: %[2]s/v3/config
+      account_endpoint: %[2]s/v2/accounts
+      billing_endpoint: %[2]s/v2/billing/meter/get-user-resource
+      enterprise_usage_endpoint: %[2]s/v2/billing/meter/get-enterprise-user-usage
+      payment_type_endpoint: %[2]s/v2/billing/meter/get-payment-type
+`, filepath.Dir(library), upstream.URL))
 	cfg, err := config.ParseConfigBytes(rawConfig)
 	if err != nil {
 		t.Fatal(err)
@@ -131,6 +150,14 @@ func TestCodeBuddyDynamicHelper(t *testing.T) {
 		t.Fatal("executor not registered")
 	}
 	auth := &coreauth.Auth{ID: "fixture-auth", Index: "fixture-index", Provider: "codebuddy", Status: coreauth.StatusActive, Metadata: map[string]any{"type": "codebuddy", "auth_mode": "pat", "pat": "fixture-key"}}
+	cfg.AuthDir = t.TempDir()
+	path := filepath.Join(cfg.AuthDir, "fixture.json")
+	rawAuth, err := json.Marshal(auth.Metadata)
+	if err != nil || os.WriteFile(path, rawAuth, 0600) != nil {
+		t.Fatal("could not prepare fixture credential")
+	}
+	auth.Attributes = map[string]string{"path": path}
+	host.SetAuthManager(manager)
 	auth, err = manager.Register(ctx, auth)
 	if err != nil {
 		t.Fatal(err)
@@ -216,10 +243,41 @@ func TestCodeBuddyDynamicHelper(t *testing.T) {
 	// plugin executor、普通 JSON / SSE 输出和正式 usage 归属。
 	responseMode.Store(0)
 	cfg.APIKeys = []string{"fixture-client-key"}
-	cfg.AuthDir = t.TempDir()
 	cfg.LoggingToFile = false
 	cfg.RequestLog = false
+	t.Setenv("MANAGEMENT_PASSWORD", "quota-fixture")
 	server := coreapi.NewServer(cfg, manager, sdkaccess.NewManager(), filepath.Join(t.TempDir(), "config.yaml"), coreapi.WithPluginHost(host))
+	t.Run("v8 discovers and queries the registered quota plugin", func(t *testing.T) {
+		request := func(method, route, body string, dst any) {
+			t.Helper()
+			req := httptest.NewRequest(method, "/v8/management/"+route, bytes.NewBufferString(body))
+			req.RemoteAddr = "127.0.0.1:9000"
+			req.Header.Set("X-Management-Key", "quota-fixture")
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			server.Handler().ServeHTTP(w, req)
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), dst) != nil || bytes.Contains(w.Body.Bytes(), []byte("fixture-key")) {
+				t.Fatalf("%s failed or exposed credential material (HTTP %d)", route, w.Code)
+			}
+		}
+		var list struct {
+			Files []struct {
+				Supports bool   `json:"supports_quota"`
+				ID       string `json:"quota_plugin_id"`
+				Index    string `json:"auth_index"`
+			} `json:"files"`
+		}
+		request("GET", "credentials", "", &list)
+		if len(list.Files) != 1 || !list.Files[0].Supports || list.Files[0].ID != "cpa-provider-codebuddy" || list.Files[0].Index == "" {
+			t.Fatal("CodeBuddy quota capability or plugin ID missing from v8 credential")
+		}
+		var q pluginapi.QuotaFetchResponse
+		request("POST", "plugins/"+list.Files[0].ID+"/quota", fmt.Sprintf(`{"auth_index":%q}`, list.Files[0].Index), &q)
+		if q.Subscription == nil || q.Subscription.Plan != "fixture-plan" || len(q.Summary) != 3 || q.Summary[2].Value != 73.125 ||
+			len(q.Groups) != 1 || len(q.Groups[0].Buckets) != 1 || q.Groups[0].Buckets[0].ResetTime != "2027-01-01T00:00:00+08:00" {
+			t.Fatal("standard CodeBuddy quota projection failed")
+		}
+	})
 	for _, tc := range []struct {
 		path, payload, end string
 	}{

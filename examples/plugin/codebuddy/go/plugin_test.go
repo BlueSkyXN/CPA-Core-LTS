@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/patquota"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -132,6 +133,53 @@ func TestCodeBuddyQuotaParsesPrecisePackagesAndEmptyResponse(t *testing.T) {
 	quota, errPackages := parseCodeBuddyQuota(packages)
 	if errPackages != nil || quota.Status != "available" || quota.TotalExact != "1002.75" || quota.UsedExact != "251.5" || quota.RemainingExact != "751.25" {
 		t.Fatalf("package quota = %#v, err=%v", quota, errPackages)
+	}
+}
+
+func TestCodeBuddyStandardQuotaSharesOnlyBillingWithDetails(t *testing.T) {
+	host := newFakeHost()
+	host.enterpriseUsageResponse.Body = []byte(`{"code":0,"data":{"credit":0.125,"limitNum":100}}`)
+	host.billingResponse.Body = []byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"PackageName":"Bonus","CapacitySize":"10","CapacityUsed":"10","CapacityRemain":"0"}],"TotalCount":1}}}}`)
+	r := newPluginRuntime(host)
+	if !pluginRegistration().Capabilities.QuotaProvider {
+		t.Fatal("quota must be advertised")
+	}
+	req := patquota.FetchRequest{QuotaFetchRequest: pluginapi.QuotaFetchRequest{
+		AuthIndex: "1", Provider: pluginIdentifier, StorageJSON: testAuthJSON(),
+	}, HostCallbackID: "quota-callback"}
+	raw, _ := json.Marshal(req)
+	q, err := r.fetchQuota(raw)
+	if err != nil || len(q.Summary) != 3 || q.Summary[2].Value != 99.875 || len(q.Groups) != 1 || len(q.Groups[0].Buckets) != 2 {
+		t.Fatalf("invalid total or package count: %v", err)
+	}
+	if len(host.httpRequests) != 3 || q.Groups[0].Buckets[0].RemainingFraction != 0 {
+		t.Fatal("quota should query billing and plan only and retain exhausted packages")
+	}
+	details, _ := json.Marshal(rpcManagementRequest{ManagementRequest: pluginapi.ManagementRequest{
+		Method: "GET", Path: "/plugins/codebuddy/summary", Query: url.Values{"auth_index": {"1"}},
+	}, HostCallbackID: "details-callback"})
+	resp, err := r.handleManagement(details)
+	if err != nil || !bytes.Contains(resp.Body, []byte(`"remaining_exact":"99.875"`)) || !bytes.Contains(resp.Body, []byte(`"cached":true`)) || len(host.httpRequests) != 5 {
+		t.Fatal("account details must reuse quota and fetch only identity and catalog")
+	}
+	if _, err := r.dispatch(pluginabi.MethodQuotaReset, nil); err == nil {
+		t.Fatal("provider quota must be read-only")
+	}
+	req.Provider = "another-provider"
+	raw, _ = json.Marshal(req)
+	if _, err := r.fetchQuota(raw); err == nil || len(host.httpRequests) != 5 {
+		t.Fatal("mismatched provider accepted")
+	}
+}
+
+func TestCodeBuddyQuotaRejectsIncompatibleUnits(t *testing.T) {
+	host := newFakeHost()
+	host.enterpriseUsageResponse.Body = []byte(`{"code":0,"data":{"credit":6,"limitNum":100}}`)
+	host.billingResponse.Body = []byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"Unit":"requests","CapacitySize":20,"CapacityUsed":1,"CapacityRemain":19}],"TotalCount":1}}}}`)
+	auth, _ := parseStoredAuth(testAuthJSON())
+	q := newPluginRuntime(host).codeBuddyQuotaSummary(auth, "fixture")
+	if q.Status != "partial" || q.Code != "mixed_units" || q.Remaining != nil || len(q.Packages) != 2 {
+		t.Fatal("mixed enterprise and personal units must not be summed")
 	}
 }
 

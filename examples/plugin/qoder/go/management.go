@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/patquota"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -38,17 +38,7 @@ func (r *pluginRuntime) handleManagement(raw []byte) (pluginapi.ManagementRespon
 		return managementJSONResponse(http.StatusBadRequest, map[string]any{"error": "invalid_auth"}), nil
 	}
 
-	cfg := r.loadedConfig()
-	cacheKey := qoderSummaryCacheKey(auth, cfg.OpenAPIEndpoint, authIndex)
-	r.mu.Lock()
-	cached, okCached := r.summaryCache[cacheKey]
-	r.mu.Unlock()
-	if okCached && time.Since(cached.FetchedAt) < qoderSummaryCacheTTL {
-		result := cloneQoderSummary(cached.Summary)
-		result.Cached = true
-		return managementJSONResponse(http.StatusOK, result), nil
-	}
-
+	result := r.loadSummary(auth, authIndex, req.HostCallbackID, true)
 	name := strings.TrimSpace(authFile.Name)
 	label := auth.Label
 	if runtimeInfo, errRuntime := callQoderHostAuthGetRuntime(r.caller, authIndex); errRuntime == nil {
@@ -66,19 +56,46 @@ func (r *pluginRuntime) handleManagement(raw []byte) (pluginapi.ManagementRespon
 		label = "Qoder PAT"
 	}
 
-	result := r.qoderSummary(auth, req.HostCallbackID)
-	result.AuthIndex = authIndex
 	result.Name = name
 	result.Label = label
-	result.UpdatedAt = time.Now().UTC()
-
-	r.mu.Lock()
-	if r.summaryCache == nil {
-		r.summaryCache = make(map[string]qoderSummaryCacheEntry)
-	}
-	r.summaryCache[cacheKey] = qoderSummaryCacheEntry{FetchedAt: time.Now(), Summary: cloneQoderSummary(result)}
-	r.mu.Unlock()
 	return managementJSONResponse(http.StatusOK, result), nil
+}
+
+func (r *pluginRuntime) loadSummary(auth qoderAuth, authIndex, callbackID string, includeDetails bool) qoderSummary {
+	r.mu.Lock()
+	cfg := r.config
+	key := qoderSummaryCacheKey(auth, cfg.OpenAPIEndpoint, authIndex)
+	entry := r.summaryCache[key]
+	if entry == nil {
+		entry = &patquota.Entry[qoderSummary]{}
+		r.summaryCache[key] = entry
+	}
+	r.mu.Unlock()
+
+	var details func(*qoderSummary)
+	if includeDetails {
+		details = func(result *qoderSummary) {
+			if result.Account.Status != "fallback" || cfg.OpenAPIEndpoint == "" || callbackID == "" || r.caller == nil {
+				return
+			}
+			state, err := r.cachedPATToken(auth, callbackID, cfg, "")
+			if err != nil {
+				result.Account = qoderAccountSummary{Status: qoderStatusForHTTP(tokenErrorStatus(err)), Code: "pat_exchange_failed"}
+				return
+			}
+			if status, raw := r.qoderJSONWithRefresh(cfg, auth, callbackID, &state, "/api/v1/userinfo"); status == http.StatusOK {
+				result.Account = parseQoderAccount(raw)
+			} else {
+				result.Account = qoderComponentError(status, "userinfo")
+			}
+		}
+	}
+	result, cached := entry.Load(func() qoderSummary {
+		return r.qoderSummary(cfg, auth, callbackID)
+	}, details)
+	result.AuthIndex = authIndex
+	result.Cached = cached
+	return result
 }
 
 func managementJSONResponse(status int, value any) pluginapi.ManagementResponse {
@@ -120,10 +137,4 @@ func callQoderHostAuthGetRuntime(caller hostCaller, authIndex string) (pluginapi
 
 func qoderSummaryCacheKey(auth qoderAuth, endpoint, authIndex string) string {
 	return qoderTokenCacheKey(auth, endpoint) + ":summary:" + strings.TrimSpace(authIndex)
-}
-
-func cloneQoderSummary(input qoderSummary) qoderSummary {
-	output := input
-	output.Quota.Packages = append([]qoderQuotaPackage(nil), input.Quota.Packages...)
-	return output
 }

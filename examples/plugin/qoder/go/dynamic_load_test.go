@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -54,6 +56,10 @@ func TestDynamicPluginLoadHelper(t *testing.T) {
 		switch req.URL.Path {
 		case "/api/v1/jobToken/exchange":
 			exchangeFixture(w)
+		case "/api/v2/user/plan":
+			fmt.Fprint(w, `{"user_type":"personal","plan_tier_name":"Pro"}`)
+		case "/api/v2/quota/usage":
+			fmt.Fprint(w, `{"userQuota":{"total":100,"used":100,"remaining":0},"dedicatedResourcePackages":[{"available":false,"total":10,"remaining":10}]}`)
 		case "/models":
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"data":[{"id":"qmodel_38max","display_name":"Qwen3.8-Max"}]}`)
@@ -104,6 +110,21 @@ func TestDynamicPluginLoadHelper(t *testing.T) {
 		t.Fatal("native Qoder executor was not registered")
 	}
 	auth := &coreauth.Auth{ID: "fixture-auth", Index: "fixture-index", Provider: pluginIdentifier, Metadata: map[string]any{"type": "qoder", "auth_mode": "pat", "pat": "pt-fixture", "transport": "direct_openai"}}
+	pluginID := host.QuotaProviderPluginIDs(ctx)[pluginIdentifier]
+	if pluginID != "qoder" {
+		t.Fatal("Qoder quota capability missing")
+	}
+	stored, err := json.Marshal(auth.Metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, handled, err := host.FetchQuotaByPlugin(ctx, pluginID, pluginapi.QuotaFetchRequest{
+		AuthIndex: auth.Index, Provider: auth.Provider, StorageJSON: stored,
+	})
+	if err != nil || !handled || q.Subscription == nil || q.Subscription.Plan != "Pro" ||
+		len(q.Summary) != 3 || q.Summary[2].Value != 0 || len(q.Groups) != 1 || len(q.Groups[0].Buckets) != 1 || q.Groups[0].Buckets[0].RemainingFraction != 0 {
+		t.Fatalf("Qoder quota did not preserve zero or exclude historical packages: %v", err)
+	}
 	models := host.ModelsForAuth(ctx, auth)
 	if models.Err != nil || len(models.Models) != 1 || models.Models[0].DisplayName != "Qwen3.8-Max" {
 		t.Fatalf("dynamic catalog failed: %v", models.Err)

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/patquota"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -20,7 +21,7 @@ type pluginRuntime struct {
 	caller         hostCaller
 	config         pluginConfig
 	accepting      bool
-	summaryCache   map[string]qoderSummaryCacheEntry
+	summaryCache   map[string]*patquota.Entry[qoderSummary]
 	tokenCache     map[string]qoderTokenCacheEntry
 	nativeActive   map[string]*nativeExecution
 	nativeSessions map[string]*nativeExecution
@@ -43,7 +44,7 @@ type executionIdentity struct {
 func newPluginRuntime(caller hostCaller) *pluginRuntime {
 	return &pluginRuntime{
 		caller: caller, config: defaultPluginConfig(), accepting: true,
-		summaryCache: make(map[string]qoderSummaryCacheEntry),
+		summaryCache: make(map[string]*patquota.Entry[qoderSummary]),
 		tokenCache:   make(map[string]qoderTokenCacheEntry),
 		nativeActive: make(map[string]*nativeExecution), nativeSessions: make(map[string]*nativeExecution),
 		tokenFlights: make(map[string]*tokenFlight), catalogFlights: make(map[string]*catalogFlight),
@@ -64,7 +65,7 @@ func (r *pluginRuntime) configure(raw []byte) error {
 	}
 	r.mu.Lock()
 	r.config = cfg
-	r.summaryCache = make(map[string]qoderSummaryCacheEntry)
+	r.summaryCache = make(map[string]*patquota.Entry[qoderSummary])
 	r.tokenCache = make(map[string]qoderTokenCacheEntry)
 	r.nativeCatalogs = make(map[string]nativeCatalogEntry)
 	r.generation++
@@ -148,7 +149,7 @@ func (r *pluginRuntime) shutdown() {
 	r.quiesce()
 	r.waitNative()
 	r.mu.Lock()
-	r.summaryCache = make(map[string]qoderSummaryCacheEntry)
+	r.summaryCache = make(map[string]*patquota.Entry[qoderSummary])
 	r.tokenCache = make(map[string]qoderTokenCacheEntry)
 	r.mu.Unlock()
 }
