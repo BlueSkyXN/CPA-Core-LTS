@@ -47,6 +47,7 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.POST("/usage/query/analytics", usageCompression(), s.mgmt.QueryUsageAnalytics)
 		mgmt.GET("/usage-queue", s.mgmt.GetUsageQueue)
 		mgmt.GET("/config", s.mgmt.GetConfig)
+		mgmt.POST("/resource-diagnostics", s.mgmt.QueryResourceDiagnostics)
 		mgmt.GET("/flow-control", s.mgmt.GetFlowControl)
 		mgmt.GET("/flow-control/events", s.mgmt.GetFlowControlEvents)
 		mgmt.GET("/flow-control/explain", s.mgmt.ExplainFlowControl)

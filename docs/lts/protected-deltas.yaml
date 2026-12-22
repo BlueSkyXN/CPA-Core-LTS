@@ -231,8 +231,9 @@ lts_owned_features:
       - upstream-api-keys
       - credential-id
       - resource_access_denied
+      - /v0/management/resource-diagnostics
     validation:
-      - go test ./internal/config ./internal/api ./sdk/cliproxy/auth -run 'ResourceAllowlists|ResourceAccess'
+      - go test ./internal/config ./internal/api ./internal/api/handlers/management ./sdk/cliproxy/auth -run 'ResourceAllowlists|ResourceAccess|ResourceRoutes|ResourceDiagnostics|ResourceCredentialIDs'
     conflict_policy: preserve_client_key_authorization_during_catalog_selection_retry_and_dispatch
 
   - id: local-flow-control

@@ -7,7 +7,15 @@ import (
 	"strings"
 
 	claudemodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/claude/models"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 )
+
+// PassesTextRouteModelChecks applies the same model-name exclusions as the
+// conversational endpoints. It does not predict payload or plugin support.
+func PassesTextRouteModelChecks(model string) bool {
+	base := strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
+	return base != "" && !isOpenAIImageOnlyModel(base) && !isXAISpeechOnlyModel(base)
+}
 
 // filterResourceModelList runs after response interceptors so renamed and
 // injected catalog entries are checked against the caller's registered routes.
