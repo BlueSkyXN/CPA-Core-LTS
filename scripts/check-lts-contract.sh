@@ -383,6 +383,8 @@ require_grep 'access[.]resource-allowlists' internal/config/config_v8.go
 require_grep 'yaml:"upstream-api-keys' internal/config/resource_allowlists.go
 require_grep 'yaml:"credential-id' internal/config/config_types.go
 require_grep 'resource_access_denied' sdk/cliproxy/auth/resource_access.go
+require_grep '"/resource-diagnostics"' internal/api/server_management.go
+require_path sdk/cliproxy/auth/resource_routes_types.go
 
 # Optional local admission surface; behavior is exercised by Flow tests.
 require_path sdk/cliproxy/flowcontrol

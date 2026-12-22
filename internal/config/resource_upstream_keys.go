@@ -106,6 +106,53 @@ func (p *ResourceAllowlists) AllowsConfiguredUpstreamAPIKey(apiKey, scope string
 	return configured && (refs == nil || (scope != "" && slices.Contains(refs, scope)))
 }
 
+// ResourceNameIsSecret snapshots client and upstream keys, including disabled
+// providers that have no runtime Auth. Keep only digests in the returned predicate.
+func (c *Config) ResourceNameIsSecret() func(string) bool {
+	if c == nil {
+		return func(string) bool { return false }
+	}
+	hidden := make(map[[sha256.Size]byte]struct{})
+	digest := func(value string) [sha256.Size]byte {
+		return sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(value))))
+	}
+	add := func(key string) {
+		if strings.TrimSpace(key) != "" {
+			hidden[digest(key)] = struct{}{}
+		}
+	}
+	for _, key := range c.APIKeys {
+		add(key)
+	}
+	_ = c.visitUpstreamAPIKeys(func(_, key string) error {
+		add(key)
+		return nil
+	})
+	return func(name string) bool {
+		_, found := hidden[digest(name)]
+		return found
+	}
+}
+
+// ResourceCredentialIDs lists the public names available to the resource
+// policy editor. Never fall back to key material for unnamed credentials.
+func (c *Config) ResourceCredentialIDs() []string {
+	ids := []string{}
+	if c == nil {
+		return ids
+	}
+	isSecret := c.ResourceNameIsSecret()
+	_ = c.visitUpstreamAPIKeys(func(id, key string) error {
+		id = strings.ToLower(strings.TrimSpace(id))
+		if strings.TrimSpace(key) != "" && resourceCredentialIDPattern.MatchString(id) && !isSecret(id) {
+			ids = append(ids, id)
+		}
+		return nil
+	})
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
 func (c *Config) visitUpstreamAPIKeys(visit func(id, key string) error) error {
 	for _, family := range [][]GeminiKey{c.GeminiKey, c.InteractionsKey} {
 		for _, entry := range family {

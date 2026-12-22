@@ -237,6 +237,31 @@ func TestGinLogrusLoggerRedactsV8OAuthQueries(t *testing.T) {
 	}
 }
 
+func TestGinLogrusLoggerOmitsResourceDiagnosticsQuery(t *testing.T) {
+	logger := log.StandardLogger()
+	previousHooks := logger.ReplaceHooks(make(log.LevelHooks))
+	previousLevel := logger.GetLevel()
+	hook := logtest.NewLocal(logger)
+	logger.SetLevel(log.InfoLevel)
+	t.Cleanup(func() { logger.ReplaceHooks(previousHooks); logger.SetLevel(previousLevel) })
+
+	const path = "/v0/management/resource-diagnostics"
+	engine := gin.New()
+	engine.Use(GinLogrusLogger())
+	for _, route := range []string{path, path + "-other"} {
+		engine.POST(route, func(c *gin.Context) { c.Status(http.StatusBadRequest) })
+	}
+	engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, path+"?key_ref=fixture-caller&model=fixture-model", nil))
+	engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, path+"-other?limit=5", nil))
+	entries := hook.AllEntries()
+	if len(entries) != 2 || !strings.HasSuffix(entries[0].Message, `"`+path+`"`) || !strings.Contains(entries[0].Message, "400") {
+		t.Fatal("expected the rejected diagnostics request without its query")
+	}
+	if !strings.HasSuffix(entries[1].Message, `"`+path+`-other?limit=5"`) {
+		t.Fatal("query filtering must not extend to neighboring routes")
+	}
+}
+
 func TestGinLogrusLoggerHealthProbeStatus(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	logger := log.StandardLogger()

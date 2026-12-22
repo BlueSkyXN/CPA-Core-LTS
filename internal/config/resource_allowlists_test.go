@@ -28,11 +28,63 @@ func TestResourceAllowlistsUpstreamKeysAcrossV8Providers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got := len(cfg.ResourceCredentialIDs()); got != len(v8KeyFamilies) {
+		t.Fatalf("credential picker lists %d families, want %d", got, len(v8KeyFamilies))
+	}
+	isSecret := cfg.ResourceNameIsSecret()
 	for _, family := range v8KeyFamilies {
 		value := "example-" + family.current
+		if !isSecret(value) {
+			t.Errorf("resource name filter missed a key for family %s", family.current)
+		}
 		if !policy.AllowsConfiguredUpstreamAPIKey(value, ref) || policy.AllowsConfiguredUpstreamAPIKey(value, "") {
 			t.Errorf("wrong authorization for family %s", family.current)
 		}
+	}
+}
+
+func TestResourceNameIsSecretSnapshotsUnregisteredKeys(t *testing.T) {
+	cfg := &Config{
+		SDKConfig: SDKConfig{APIKeys: []string{"  Example-Caller ", ""}},
+		CodexKey:  []CodexKey{{APIKey: "fixture", CredentialID: "hidden-name"}},
+		OpenAICompatibility: []OpenAICompatibility{{
+			Disabled:      true,
+			APIKeyEntries: []OpenAICompatibilityAPIKey{{APIKey: " Hidden-Name "}},
+		}},
+	}
+	isSecret := cfg.ResourceNameIsSecret()
+	if !isSecret("EXAMPLE-CALLER") || !isSecret(" hidden-name ") || isSecret("prefix-hidden-name") || isSecret("") {
+		t.Fatal("expected exact, case-insensitive credential matching")
+	}
+	if ids := cfg.ResourceCredentialIDs(); len(ids) != 0 {
+		t.Fatal("credential picker exposed a disabled provider's key")
+	}
+	cfg.APIKeys[0] = "rotated"
+	if !isSecret("example-caller") || isSecret("rotated") || (*Config)(nil).ResourceNameIsSecret()("anything") {
+		t.Fatal("resource filter must be detached from later configuration changes")
+	}
+}
+
+func TestResourceCredentialIDsOnlyListsPublicNames(t *testing.T) {
+	cfg := &Config{
+		SDKConfig: SDKConfig{APIKeys: []string{"example-caller"}},
+		GeminiKey: []GeminiKey{
+			{APIKey: "one", CredentialID: "West"},
+			{APIKey: "two", CredentialID: "example-caller"},
+			{APIKey: "three", CredentialID: "example-upstream"},
+			{APIKey: "four", CredentialID: "../invalid"},
+			{CredentialID: "empty"},
+		},
+		CodexKey: []CodexKey{
+			{APIKey: "example-upstream", CredentialID: "east"},
+			{APIKey: "example-unnamed"},
+		},
+	}
+	if !reflect.DeepEqual(cfg.ResourceCredentialIDs(), []string{"east", "west"}) {
+		t.Fatal("credential picker exposed an invalid name or missed a configured ID")
+	}
+	if cfg.GeminiKey[0].CredentialID != "West" {
+		t.Fatal("credential picker mutated configuration")
 	}
 }
 

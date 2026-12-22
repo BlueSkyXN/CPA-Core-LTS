@@ -51,11 +51,17 @@ features:
     reason: Reserved auth files, configured upstream API keys and models must stay within caller authorization across catalog listing, retries and runtime credential changes.
     config_keys:
       - access.resource-allowlists
+    routes:
+      - /v0/management/resource-diagnostics
     core_files:
       - internal/config/resource_allowlists.go
       - internal/config/resource_upstream_keys.go
       - internal/config/config_v8.go
       - sdk/cliproxy/auth/resource_access.go
+      - sdk/cliproxy/auth/resource_routes.go
+      - sdk/cliproxy/auth/resource_routes_types.go
+      - internal/api/server_management.go
+      - internal/api/handlers/management/resource_diagnostics.go
       - sdk/api/handlers/resource_model_list.go
       - docs/lts/resource-allowlists.md
     required_markers:
@@ -63,8 +69,10 @@ features:
       - upstream-api-keys
       - credential-id
       - resource_access_denied
+      - /resource-diagnostics
+      - reauth_required
     validation:
-      - go test ./internal/config ./internal/api ./sdk/cliproxy/auth -run 'ResourceAllowlists|ResourceAccess'
+      - go test ./internal/config ./internal/api ./internal/api/handlers/management ./sdk/cliproxy/auth -run 'ResourceAllowlists|ResourceAccess|ResourceRoutes|ResourceDiagnostics|ResourceCredentialIDs'
       - scripts/check-lts-contract.sh
 
   - id: cache-request-diagnostics
