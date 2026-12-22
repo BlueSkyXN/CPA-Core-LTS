@@ -139,7 +139,8 @@ func prepareCodexModelFallbackBody(ctx context.Context, from sdktranslator.Forma
 	hasContinuity := codexInputHasReasoningItem(body) || len(sourceItems) > 0
 	hasPreviousResponse := strings.TrimSpace(ojson.GetBytes(req.Payload, "previous_response_id").String()) != ""
 	hasPinnedAuth := metadataString(opts.Metadata, cliproxyexecutor.PinnedAuthMetadataKey) != ""
-	hasExecutionSession := metadataString(opts.Metadata, cliproxyexecutor.ExecutionSessionMetadataKey) != ""
+	executionID := metadataString(opts.Metadata, cliproxyexecutor.ExecutionSessionMetadataKey)
+	hasExecutionSession := executionID != "" && !internalcache.IsInitialCodexTurn(ctx, executionID)
 	hasStatefulContinuity := hasContinuity || hasPreviousResponse || hasPinnedAuth || hasExecutionSession
 	if reasoningContinuity != config.CodexModelFallbackReasoningContinuityContextReset && hasStatefulContinuity {
 		return body, codexReasoningReplayScope{}, true, &codexModelFallbackContinuityError{

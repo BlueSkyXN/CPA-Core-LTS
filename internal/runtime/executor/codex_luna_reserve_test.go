@@ -2,10 +2,12 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
@@ -38,6 +40,51 @@ func TestLunaReserveUsageRequest(t *testing.T) {
 		if calls != 1 || (err == nil) != (status == 200) || (err == nil && string(body) != "{}") {
 			t.Fatalf("status %d calls %d err %v", status, calls, err)
 		}
+		if status != 200 {
+			var typed interface{ StatusCode() int }
+			if !errors.As(err, &typed) || typed.StatusCode() != status || len(body) != 0 || strings.Contains(err.Error(), "example.invalid") {
+				t.Fatalf("missing safe status for %d", status)
+			}
+		}
+	}
+}
+
+func TestLunaReserveBoundedProbeErrors(t *testing.T) {
+	a := &cliproxyauth.Auth{ID: "probe", Provider: "codex", Attributes: map[string]string{"plan_type": "pro"},
+		Metadata: map[string]any{"access_token": "fixture", "account_id": "account"}}
+	cfg := &config.Config{}
+	cfg.Codex.LunaReserve.Enabled = true
+	e := NewCodexAutoExecutor(cfg)
+	for _, tc := range []struct {
+		name    string
+		body    io.Reader
+		err     error
+		timeout bool
+	}{
+		{"dial", nil, errors.New("private-proxy"), false},
+		{"deadline", nil, context.DeadlineExceeded, true},
+		{"body deadline", iotest.ErrReader(context.DeadlineExceeded), nil, true},
+		{"body failure", iotest.ErrReader(errors.New("private-body")), nil, false},
+		{"oversize", strings.NewReader(strings.Repeat("x", 1<<20+1)), nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if tc.err != nil {
+					return nil, tc.err
+				}
+				return &http.Response{Request: r, StatusCode: 200, Body: io.NopCloser(tc.body)}, nil
+			}))
+			body, err := e.CodexLunaReserveUsage(ctx, a)
+			if len(body) != 0 || err == nil || strings.Contains(err.Error(), "private-") || errors.Is(err, context.DeadlineExceeded) != tc.timeout {
+				t.Fatal("probe error was misclassified or carried response details")
+			}
+			if tc.name == "oversize" {
+				typed, ok := errors.AsType[*cliproxyauth.Error](err)
+				if !ok || typed.Code != "luna_reserve_oversize" {
+					t.Fatal("missing oversize classification")
+				}
+			}
+		})
 	}
 }
 

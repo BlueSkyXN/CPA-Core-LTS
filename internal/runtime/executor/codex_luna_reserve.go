@@ -19,7 +19,7 @@ func (e *CodexAutoExecutor) CodexLunaReserveUsage(ctx context.Context, a *clipro
 // inference attempt. Keep incoming client headers out of this OAuth request.
 func (e *CodexExecutor) CodexLunaReserveUsage(ctx context.Context, a *cliproxyauth.Auth) ([]byte, error) {
 	if e.cfg == nil || !e.cfg.Codex.LunaReserve.Enabled || e.cfg.Home.Enabled || !cliproxyauth.CodexLunaReserveCandidate(a) {
-		return nil, errors.New("ineligible Codex credential")
+		return nil, &cliproxyauth.Error{Code: "luna_reserve_blocked", Message: "ineligible Codex credential"}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://chatgpt.com/backend-api/wham/usage", nil)
 	if err != nil {
@@ -35,16 +35,32 @@ func (e *CodexExecutor) CodexLunaReserveUsage(ctx context.Context, a *cliproxyau
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, lunaReserveTransportError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New("Codex usage unavailable")
+		return nil, statusErr{code: resp.StatusCode, msg: "Codex usage unavailable"}
 	}
 	const maxUsageBytes = 1 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxUsageBytes+1))
-	if err != nil || len(data) > maxUsageBytes {
-		return nil, errors.New("invalid Codex usage response")
+	if err != nil {
+		return nil, lunaReserveTransportError(err)
+	}
+	if len(data) > maxUsageBytes {
+		return nil, &cliproxyauth.Error{Code: "luna_reserve_oversize", Message: "invalid Codex usage response"}
 	}
 	return data, nil
+}
+
+// Transport errors may contain proxy URLs or credential details.
+func lunaReserveTransportError(err error) error {
+	var timeout interface{ Timeout() bool }
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return context.DeadlineExceeded
+	default:
+		return errors.New("Codex usage transport failed")
+	}
 }

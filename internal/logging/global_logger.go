@@ -64,6 +64,8 @@ var logFieldOrder = []string{
 var quotedLogFields = map[string]struct{}{
 	"candidate_model":  {},
 	"effective_model":  {},
+	"source_model":     {},
+	"target_model":     {},
 	"steps":            {},
 	"credential":       {},
 	"auth_id":          {},
@@ -81,6 +83,12 @@ var quotedLogFields = map[string]struct{}{
 }
 
 var pluginPathFieldOrder = []string{"path", "active_path", "retired_path"}
+
+// 额度探测仅输出判定摘要，排除通用日志允许的原始错误、凭据名称和 auth_id。
+var lunaReserveFieldOrder = []string{
+	"provider", "operation", "mode", "auth_index", "source_model", "target_model",
+	"result", "reason", "check_source", "cache_hit", "duration_ms", "http_status", "diagnostics_id",
+}
 
 // 计数事件单独列出字段，避免放宽其他日志的字段白名单。
 var zcodeContextLogFieldOrder = []string{
@@ -128,34 +136,28 @@ func (m *LogFormatter) Format(entry *log.Entry) ([]byte, error) {
 	}
 	levelStr := fmt.Sprintf("%-5s", level)
 
-	// Build fields string (only print fields in logFieldOrder)
 	var fieldsStr string
 	if len(entry.Data) > 0 {
 		var fields []string
-		for _, k := range logFieldOrder {
-			if v, ok := entry.Data[k]; ok {
-				fields = append(fields, fmt.Sprintf("%s=%s", k, formatLogFieldValue(k, v)))
-			}
-		}
-		if message == "zcode context usage" {
-			for _, k := range zcodeContextLogFieldOrder {
+		appendFields := func(order []string) {
+			for _, k := range order {
 				if v, ok := entry.Data[k]; ok {
 					fields = append(fields, fmt.Sprintf("%s=%s", k, formatLogFieldValue(k, v)))
 				}
 			}
 		}
-		if pluginID, ok := entry.Data["plugin_id"]; ok && strings.TrimSpace(fmt.Sprint(pluginID)) != "" {
-			for _, k := range pluginPathFieldOrder {
-				if v, ok := entry.Data[k]; ok {
-					fields = append(fields, fmt.Sprintf("%s=%v", k, v))
-				}
+		if entry.Data["operation"] == "luna_reserve" {
+			appendFields(lunaReserveFieldOrder)
+		} else {
+			appendFields(logFieldOrder)
+			if message == "zcode context usage" {
+				appendFields(zcodeContextLogFieldOrder)
 			}
-		}
-		if entry.Data["operation"] == "copilot_plan" {
-			for _, k := range copilotPlanFieldOrder {
-				if v, ok := entry.Data[k]; ok {
-					fields = append(fields, fmt.Sprintf("%s=%s", k, formatLogFieldValue(k, v)))
-				}
+			if pluginID, ok := entry.Data["plugin_id"]; ok && strings.TrimSpace(fmt.Sprint(pluginID)) != "" {
+				appendFields(pluginPathFieldOrder)
+			}
+			if entry.Data["operation"] == "copilot_plan" {
+				appendFields(copilotPlanFieldOrder)
 			}
 		}
 		if len(fields) > 0 {

@@ -91,7 +91,7 @@ func codexModelFallbackRequestEligible(providers []string, opts cliproxyexecutor
 	return !strings.Contains(path, "/images/") && !strings.Contains(path, "/videos/")
 }
 
-func (m *Manager) codexModelFallbackPlan(providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, err error) (internalconfig.EffectiveCodexModelFallbackConfig, string, []string, bool) {
+func (m *Manager) codexModelFallbackPlan(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, err error) (internalconfig.EffectiveCodexModelFallbackConfig, string, []string, bool) {
 	if m == nil || !codexModelFallbackRequestEligible(providers, opts) {
 		return internalconfig.EffectiveCodexModelFallbackConfig{}, "", nil, false
 	}
@@ -104,13 +104,25 @@ func (m *Manager) codexModelFallbackPlan(providers []string, req cliproxyexecuto
 	if sourceModel == "" {
 		sourceModel = strings.TrimSpace(req.Model)
 	}
-	confirmedUsageLimit := m.codexModelHasConfirmedUsageLimitCooldown(sourceModel, opts)
+	confirmedUsageLimit := m.codexModelHasConfirmedUsageLimitCooldown(ctx, sourceModel, opts)
 	typedReason := modelFallbackReasonFromError(err)
 	reason := typedReason
 	if reason == "" && confirmedUsageLimit {
 		reason = internalconfig.CodexModelFallbackTriggerUsageLimit
 	}
-	if reason == "" || isLunaReserveModel(sourceModel) {
+	if isLunaReserveModel(sourceModel) {
+		return effective, reason, nil, false
+	}
+	auto := cfg.Codex.LunaReserve.Enabled && cfg.Codex.LunaReserve.AutoFallback && !cfg.Home.Enabled
+	usageSignal := typedReason == internalconfig.CodexModelFallbackTriggerUsageLimit || (typedReason == "" && isCodexModelFallbackZeroDispatchError(err))
+	if auto && (!confirmedUsageLimit || !usageSignal) && ctx.Err() == nil {
+		block := "trigger_not_matched"
+		if usageSignal {
+			block = "pool_not_exhausted"
+		}
+		recordLunaReserve(ctx, nil, sourceModel, "local", reserveDenied("blocked", block), nil)
+	}
+	if reason == "" {
 		return effective, reason, nil, false
 	}
 	targets := effective.TargetsFor(sourceModel, reason)
@@ -137,8 +149,7 @@ func (m *Manager) codexModelFallbackPlan(providers []string, req cliproxyexecuto
 		filtered = append(filtered, target)
 	}
 	// Reserve always runs last, even if a generic mapping names it earlier.
-	if confirmed && cfg.Codex.LunaReserve.Enabled && cfg.Codex.LunaReserve.AutoFallback &&
-		(typedReason == internalconfig.CodexModelFallbackTriggerUsageLimit || isCodexModelFallbackZeroDispatchError(err)) {
+	if confirmed && auto && usageSignal {
 		prefix := sourceModel[:strings.LastIndexByte(sourceModel, '/')+1]
 		filtered = append(filtered, prefix+CodexLunaReserveModel)
 	}
@@ -148,14 +159,14 @@ func (m *Manager) codexModelFallbackPlan(providers []string, req cliproxyexecuto
 	return effective, reason, filtered, true
 }
 
-func (m *Manager) codexModelHasConfirmedUsageLimitCooldown(routeModel string, opts cliproxyexecutor.Options) bool {
+func (m *Manager) codexModelHasConfirmedUsageLimitCooldown(ctx context.Context, routeModel string, opts cliproxyexecutor.Options) bool {
 	if m == nil || strings.TrimSpace(routeModel) == "" || m.HomeEnabled() {
 		return false
 	}
 	now := time.Now()
 	registryRef := registry.GetGlobalRegistry()
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
-	disallowFreeAuth := disallowFreeAuthFromMetadata(opts.Metadata)
+	eligibility := m.authSelectionEligibilityForModel(ctx, opts, routeModel)
 	excluded := excludedAuthIDsFromMetadata(opts.Metadata)
 	found := false
 
@@ -168,13 +179,21 @@ func (m *Manager) codexModelHasConfirmedUsageLimitCooldown(routeModel string, op
 		if pinnedAuthID != "" && auth.ID != pinnedAuthID {
 			continue
 		}
-		if disallowFreeAuth && isFreeCodexAuth(auth) {
+		if !eligibility.allows(auth, routeModel) {
 			continue
 		}
 		if _, skip := excluded[auth.ID]; skip {
 			continue
 		}
 		if !m.authSupportsRouteModel(registryRef, auth, routeModel) {
+			continue
+		}
+		// 账号级限制不是普通额度用尽的证据。临时故障和待刷新的凭据仍然阻止全池判定。
+		if hasUnauthorizedAuthFailure(auth) || (auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) {
+			continue
+		}
+		if exp, ok := auth.AccessTokenExpirationTimeForRequest(ctx, opts.Headers); ok && !exp.IsZero() && !exp.After(now) &&
+			(auth.RequiresSignIn || (auth.NextRefreshAfter.IsZero() && authRefreshToken(auth) == "" && !IsCodexUseSIWCForRequest(ctx, auth, opts.Headers))) {
 			continue
 		}
 		modelKey := m.selectionModelForAuth(auth, routeModel)
@@ -265,7 +284,7 @@ func codexModelFallbackMetadataString(metadata map[string]any, key string) strin
 	}
 }
 
-func codexModelFallbackHasStatefulContinuity(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
+func codexModelFallbackHasStatefulContinuity(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
 	if strings.TrimSpace(ojson.GetBytes(req.Payload, "previous_response_id").String()) != "" {
 		return true
 	}
@@ -278,8 +297,9 @@ func codexModelFallbackHasStatefulContinuity(req cliproxyexecutor.Request, opts 
 	if len(opts.Metadata) == 0 {
 		return false
 	}
+	executionID := codexModelFallbackMetadataString(opts.Metadata, cliproxyexecutor.ExecutionSessionMetadataKey)
 	return codexModelFallbackMetadataString(opts.Metadata, cliproxyexecutor.PinnedAuthMetadataKey) != "" ||
-		codexModelFallbackMetadataString(opts.Metadata, cliproxyexecutor.ExecutionSessionMetadataKey) != ""
+		(executionID != "" && !internalcache.IsInitialCodexTurn(ctx, executionID))
 }
 
 func codexPayloadHasStatefulReasoning(payload []byte) bool {
@@ -316,14 +336,14 @@ func codexPayloadHasStatefulReasoning(payload []byte) bool {
 	return false
 }
 
-func codexModelFallbackMayAttemptContextReset(req cliproxyexecutor.Request, opts cliproxyexecutor.Options, continuity string) bool {
+func codexModelFallbackMayAttemptContextReset(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, continuity string) bool {
 	if continuity != internalconfig.CodexModelFallbackReasoningContinuityContextReset {
-		return !codexModelFallbackHasStatefulContinuity(req, opts)
+		return !codexModelFallbackHasStatefulContinuity(ctx, req, opts)
 	}
 	// Stateless requests do not need the websocket-only attestation. Any state
 	// that would require a reset does: it prevents a bare incremental request
 	// from being mistaken for a reconstructable transcript.
-	return !codexModelFallbackHasStatefulContinuity(req, opts) || codexModelFallbackContextResetAllowed(opts.Metadata)
+	return !codexModelFallbackHasStatefulContinuity(ctx, req, opts) || codexModelFallbackContextResetAllowed(opts.Metadata)
 }
 
 // codexModelFallbackSourceReplayPreflight mirrors the source-key priority used
@@ -433,19 +453,32 @@ func codexModelFallbackSelectedAuthCollector(opts cliproxyexecutor.Options, onDi
 	}
 }
 
+func (m *Manager) codexFallbackTargets(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, initialErr error) (internalconfig.EffectiveCodexModelFallbackConfig, string, []string, bool) {
+	effective, reason, targets, ok := m.codexModelFallbackPlan(ctx, providers, req, opts, initialErr)
+	if !ok {
+		return effective, reason, nil, false
+	}
+	if !codexModelFallbackMayAttemptContextReset(ctx, req, opts, effective.ReasoningContinuity) || !codexModelFallbackSourceReplayPreflight(ctx, req, opts, effective.ReasoningContinuity, initialErr) {
+		if isLunaReserveModel(targets[len(targets)-1]) && ctx.Err() == nil {
+			recordLunaReserve(ctx, nil, req.Model, "local", reserveDenied("blocked", "reasoning_continuity"), nil)
+		}
+		return effective, reason, nil, false
+	}
+	return effective, reason, targets, true
+}
+
+// 权限限制只跳过未派发的自动目标。直接请求仍返回 403，上游实际返回的 403 也不吞掉。
+func skipCodexFallbackTarget(err error) bool {
+	return isCodexModelFallbackZeroDispatchError(err) || (errors.Is(err, ErrResourceAccessDenied) && !hasUpstreamExecutionAttempt(err))
+}
+
 func (m *Manager) executeCodexModelFallback(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, initialErr error) (cliproxyexecutor.Response, error) {
-	effective, reason, targets, ok := m.codexModelFallbackPlan(providers, req, opts, initialErr)
+	effective, reason, targets, ok := m.codexFallbackTargets(ctx, providers, req, opts, initialErr)
 	if !ok {
 		return cliproxyexecutor.Response{}, initialErr
 	}
 
 	sourceModel := req.Model
-	if !codexModelFallbackMayAttemptContextReset(req, opts, effective.ReasoningContinuity) {
-		return cliproxyexecutor.Response{}, initialErr
-	}
-	if !codexModelFallbackSourceReplayPreflight(ctx, req, opts, effective.ReasoningContinuity, initialErr) {
-		return cliproxyexecutor.Response{}, initialErr
-	}
 	lastErr := initialErr
 	var publishLastDispatched func()
 	var closeSourceOnce sync.Once
@@ -484,7 +517,7 @@ func (m *Manager) executeCodexModelFallback(ctx context.Context, providers []str
 			}).Info("codex model fallback: blocked by reasoning continuity policy")
 			return cliproxyexecutor.Response{}, initialErr
 		}
-		if isCodexModelFallbackZeroDispatchError(errFallback) {
+		if skipCodexFallbackTarget(errFallback) {
 			continue
 		}
 		publishLastDispatched = publishSelected
@@ -502,18 +535,12 @@ func (m *Manager) executeCodexModelFallback(ctx context.Context, providers []str
 }
 
 func (m *Manager) executeStreamCodexModelFallback(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, initialErr error) (*cliproxyexecutor.StreamResult, error) {
-	effective, reason, targets, ok := m.codexModelFallbackPlan(providers, req, opts, initialErr)
+	effective, reason, targets, ok := m.codexFallbackTargets(ctx, providers, req, opts, initialErr)
 	if !ok {
 		return nil, initialErr
 	}
 
 	sourceModel := req.Model
-	if !codexModelFallbackMayAttemptContextReset(req, opts, effective.ReasoningContinuity) {
-		return nil, initialErr
-	}
-	if !codexModelFallbackSourceReplayPreflight(ctx, req, opts, effective.ReasoningContinuity, initialErr) {
-		return nil, initialErr
-	}
 	lastErr := initialErr
 	var publishLastDispatched func()
 	var closeSourceOnce sync.Once
@@ -552,7 +579,7 @@ func (m *Manager) executeStreamCodexModelFallback(ctx context.Context, providers
 			}).Info("codex model fallback: blocked by reasoning continuity policy")
 			return nil, initialErr
 		}
-		if isCodexModelFallbackZeroDispatchError(errFallback) {
+		if skipCodexFallbackTarget(errFallback) {
 			continue
 		}
 		publishLastDispatched = publishSelected

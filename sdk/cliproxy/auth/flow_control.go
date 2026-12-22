@@ -327,6 +327,13 @@ func (m *Manager) admitFlowExecution(ctx context.Context, executor ProviderExecu
 	if !registered {
 		return ctx, wrapRequestStopError(&flowcontrol.Error{Code: "flow_control_target_changed"})
 	}
+	reserve := needsLunaReserveCheck(auth, req, opts)
+	if reserve {
+		if err := m.checkReserveRequest(ctx, executor, auth, req, opts); err != nil {
+			m.abandonCodexRateLimitContinuityAttempt(ctx)
+			return ctx, err
+		}
+	}
 	var p *flowcontrol.Permit
 	var err error
 	// An attempt reserved by an older/direct integration is already counted as
@@ -377,7 +384,13 @@ func (m *Manager) admitFlowExecution(ctx context.Context, executor ProviderExecu
 	if err := m.checkResourceExecution(ctx, auth, req, opts); err != nil {
 		return ctx, err
 	}
-	admitted, err := m.admitCheckedExecutor(ctx, executor, auth, req, opts)
+	if reserve {
+		if err := m.recheckReserveAfterQueue(ctx, auth, opts); err != nil {
+			m.abandonCodexRateLimitContinuityAttempt(ctx)
+			return ctx, err
+		}
+	}
+	admitted, err := admitExecutorExecution(ctx, executor, auth, req, opts)
 	if err != nil {
 		p.CancelBeforeDispatch()
 		return admitted, err

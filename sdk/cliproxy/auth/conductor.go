@@ -353,7 +353,8 @@ type Manager struct {
 	runtimeConfig atomic.Value
 
 	// Protected by mu. A pending entry coalesces quota lookups for one auth.
-	lunaReserve map[string]*lunaReserveCheck
+	lunaReserve       map[string]*lunaReserveCheck
+	lunaReserveProbes chan struct{}
 
 	// codexRateLimitContinuity is an in-memory, process-local observation state.
 	// It is intentionally independent from persisted cooldown state.

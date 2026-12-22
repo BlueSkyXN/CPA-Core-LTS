@@ -37,6 +37,12 @@ type Event struct {
 	Result       string    `json:"result"`
 	Reason       string    `json:"reason,omitempty"`
 	AuthIndex    string    `json:"auth_index,omitempty"`
+	SourceModel  string    `json:"source_model,omitempty"`
+	TargetModel  string    `json:"target_model,omitempty"`
+	Mode         string    `json:"mode,omitempty"`
+	CheckSource  string    `json:"check_source,omitempty"`
+	HTTPStatus   int       `json:"http_status,omitempty"`
+	DurationMS   *int64    `json:"duration_ms,omitempty"`
 	ObjectHash   string    `json:"object_hash,omitempty"`
 	IdentityHash string    `json:"identity_hash,omitempty"`
 	ScopeHash    string    `json:"scope_hash,omitempty"`
@@ -265,11 +271,19 @@ func (r *Ref) Record(event Event) {
 		count := *event.Examined
 		event.Examined = &count
 	}
+	if event.DurationMS != nil {
+		duration := *event.DurationMS
+		event.DurationMS = &duration
+	}
 	event.Layer = bounded(event.Layer)
 	event.Method = bounded(event.Method)
 	event.Result = bounded(event.Result)
 	event.Reason = bounded(event.Reason)
 	event.AuthIndex = bounded(event.AuthIndex)
+	event.SourceModel = bounded(event.SourceModel)
+	event.TargetModel = bounded(event.TargetModel)
+	event.Mode = bounded(event.Mode)
+	event.CheckSource = bounded(event.CheckSource)
 	event.ObjectHash = bounded(event.ObjectHash)
 	event.IdentityHash = bounded(event.IdentityHash)
 	event.ScopeHash = bounded(event.ScopeHash)

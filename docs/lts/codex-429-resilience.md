@@ -57,6 +57,8 @@ Home control-plane dispatch uses a separate credential candidate inventory, so
 `global-targets` also fail closed while Home mode is enabled rather than using
 unrelated local auth cooldown state as proof about remote candidates.
 
+The pool is scoped to the caller's resource permissions and the original request's selection rules. A disabled credential, a terminal authentication failure, an expired token with no renewal path or a separate account-wide quota hold cannot prove exhaustion and does not keep an otherwise exhausted pool open. At least one eligible source must have a confirmed ordinary usage cooldown. Temporary failures and pending renewal alone do not qualify. These rules also apply to Luna Reserve.
+
 Mapped targets keep their existing precedence. Zero-dispatch mapped targets and
 mapped targets that return another typed fallback signal allow selection to
 continue into `global-targets`; a real dispatched request-invalid, auth,
@@ -98,9 +100,27 @@ upstream:
 - The explicit route sends `gpt-reserve` as the upstream model. `normal_model_slug` never changes the request. No client catalog override or desktop banner is required for automatic fallback.
 - Automatic selection requires both switches and an active, typed ordinary quota cooldown on every eligible source credential. It runs after same-model retries, configured mappings and `global-targets`. It can run independently of `model-fallback.enabled`. Generic targets cannot opt into Reserve. Stateful reasoning, session pinning, retry budgets, flow control, resource policies and the pre-delivery boundary still apply.
 - Before inference, Core checks the selected account with a bounded `GET https://chatgpt.com/backend-api/wham/usage` and `x-openai-codex-luna-reserve: 1`. It requires a matching account, a consistent user identity, an eligible plan, blocked ordinary usage, a `luna_reserve` offer and one available `gpt-reserve` bucket for `base_model_inference`. A failed or inconclusive check skips the candidate without generating an inference usage event. The probe never follows redirects.
-- Concurrent requests share the check for one credential. Positive decisions expire within 30 seconds or at the next reported reset, whichever comes first. Negative decisions last at most five seconds. A configuration reload, changed credential or typed quota failure invalidates the cached result. Only the decision is cached. There is no background polling.
+- Concurrent requests share the check for one credential. Positive decisions expire within 30 seconds or at the earliest reset across the four ordinary and Reserve windows. A positive `reset_at` takes precedence. If absent or zero, `reset_after_seconds` is relative to receipt of the response, rounded to milliseconds. Zero seconds means expired. Negative or invalid times do not authorize dispatch. Negative decisions last at most five seconds. A configuration reload, changed credential or typed quota failure invalidates the cached result. Only the decision is cached. There is no background polling.
 - A shared ordinary usage limit cools the registered ordinary models on that credential. With model-level cooling, the reporting model alone cools. A Reserve usage limit cools Reserve independently. Account-wide billing, subscription sharing and authentication errors retain their original scope.
 - An automatic fallback records the original model in `alias`, the dispatched model as `gpt-reserve` and the provider-reported name in `upstream_model` when supplied. On the next request, Core tries the original model again. Disable `auto-fallback` to retain manual selection or disable `enabled` to turn off both paths.
+
+### Troubleshooting a skipped Reserve candidate
+
+Each credential check has a six-second timeout. Automatic fallback allows eight seconds from the first Reserve check for all probes and waits on other checks in the same logical request. A shorter caller deadline takes precedence. A valid cached decision can still be used without a new probe. This budget does not limit a dispatched inference or stream. Manual requests retain the per-credential timeout.
+
+When local flow control is enabled, up to eight independent Reserve probes per manager can run concurrently without holding inference attempt slots. Credential checks are shared. Queue time for a probe counts toward its timeout. The credential, policy and cached decision must still be valid after the inference queue. An expired decision is rejected without another network call while holding a slot. Running out of probe capacity or the automatic time budget does not cache a rejection for the account.
+
+An explicit request rejected by the Reserve eligibility check returns HTTP 429 with `Luna Reserve is not available for this Codex account`. Automatic fallback skips that candidate and preserves the previous error if no other target is dispatched. To identify the cause, look for `operation="luna_reserve"` in the server log or `method=luna_reserve` in the [request trace](cache-diagnostics.md#luna-reserve).
+
+| `result` | Interpretation |
+| --- | --- |
+| `eligible` | The check passed. Use the inference attempts to verify actual dispatch. |
+| `ineligible` | The account does not currently meet a requirement. Check `reason` to distinguish available ordinary quota from an exhausted Reserve bucket. |
+| `probe_error` | The quota service timed out, returned a non-200 status or could not be reached or read. Eligibility is unknown. |
+| `inconclusive` | The response was incomplete, invalid, inconsistent or stale. Eligibility is unknown. |
+| `blocked` | A local condition prevented selection or use of a result. No new negative decision is cached. |
+
+Fresh probe errors, malformed data and identity conflicts log at warning level. Missing optional offer or extra-limit fields remain inconclusive and log at info level, as do fresh ineligible decisions. Successful checks, local blocks and reused decisions log at debug level. Probe diagnostics do not add inference attempts or change usage totals.
 
 ## Reasoning signature boundary
 
@@ -116,7 +136,9 @@ is present:
 - the translated request already contains a reasoning item; or
 - the source model/session has cached Codex reasoning replay state.
 - `previous_response_id` or an incremental WebSocket request;
-- a pinned auth or an execution session.
+- a pinned auth or an established execution session.
+
+On the first frame only, the mediated Responses WebSocket handler can attest to a self-contained `response.create` with fresh user text and optional system or developer messages. Its connection ID alone does not block fallback. The handler checks the original and prepared input. The manager and executor still check pins, reasoning and replay state. An incremental request, an item reference, a previous turn, a tool history or a passthrough connection cannot use this exception.
 
 This still permits normal same-model auth failover, whose replay cache is scoped
 by model and session rather than auth ID.
@@ -164,6 +186,7 @@ reasoning continuity.
 - A fallback blocked locally by the reasoning gate is a zero-dispatch outcome:
   it does not cool down the target model and does not create a synthetic upstream
   failure usage record.
+- A local resource denial on an automatic fallback target skips that target without replacing the last dispatched error. A direct request for a forbidden model still returns 403. An upstream permission error after dispatch is preserved.
 - `auth_not_found`, target model cooldown, and continuity-observation-pending
   are zero-dispatch target outcomes and continue ordered target selection. A
   typed target usage-limit/capacity also continues to the next target. A local

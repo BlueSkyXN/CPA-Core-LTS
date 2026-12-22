@@ -37,6 +37,16 @@ sequenceDiagram
 
 更新超过单条字节上限时，丢弃整次更新并标记截断，保留更新前的字段和更新时间。
 
+## Luna Reserve
+
+在请求详情的 `events` 中查找 `layer=account`、`method=luna_reserve` 的事件，用 `decision_id` 对应当次凭据选择。未派发推理的候选也可以有判定事件。先看 `result` 和 `reason`，再用 `attempts` 确认实际发送。各类结果的含义见 [Reserve 排障说明](codex-429-resilience.md#troubleshooting-a-skipped-reserve-candidate)。
+
+- `mode` 区分手动请求（`manual`）和自动回退（`auto`）。`source_model` 和 `target_model` 记录模型名，去掉路由前缀和推理后缀。无法安全表示的来源模型省略。
+- `check_source` 表示判定来自本次探测（`probe`）、已缓存的结果（`cache`）、等待其他请求的探测（`shared`）或本地判定（`local`）。复用结果时，`http_status` 若存在，表示原额度探测返回的异常状态码。
+- `duration_ms` 记录当前请求在本次检查中花费的毫秒数，包含合并等待时间。尚未选出凭据就被阻止时，省略 `auth_index` 和 `duration_ms`。旧记录或未采集的事件不能用于推断账号额度。
+- 自动回退可能在选路前被阻止。此时没有凭据选择对应的 `decision_id`。`trigger_not_matched` 表示原错误不触发回退，`pool_not_exhausted` 表示尚未确认当前调用者的适用凭据全部用尽常规额度，`reasoning_continuity` 表示无法安全切换会话或推理状态。
+- 自动目标被权限规则阻止时记录 `resource_access_denied`，等待恢复检查时记录 `continuity_observation_pending`。手动请求选路失败时查看通用 `selection` 事件。`probe_budget` 和 `probe_capacity` 分别表示自动探测时间耗尽和等待探测名额超时，均不作为账号无资格的依据。
+
 ## 缓存用量
 
 原有数值字段保持兼容。新增版本化观测信息区分缓存读取/写入字段的有效数值、字段缺失和未知。零值只有在原始响应确实提供有效的零时才是明确零；协议兼容填充不可冒充上游值。旧记录缺少观测信息时保持未知。
