@@ -1735,6 +1735,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			updateInFlightScopeProvider(ctx, provider)
 		}
 		if errPick != nil {
+			if len(attempted) == 0 && lastErr == nil {
+				recordLunaReserveSelectionBlock(decisionCtx, routeModel, pickOpts, errPick)
+			}
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
 				return cliproxyexecutor.Response{}, roundPickFailureError(lastErr, upstreamErr, errPick)
 			}
@@ -1747,6 +1750,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			}
 			tried[auth.ID] = struct{}{}
 			lastErr = codexRateLimitObservationPendingError{}
+			recordLunaReserveSelectionBlock(decisionCtx, routeModel, pickOpts, lastErr)
 			continue
 		}
 		attemptCtx = contextWithAuthGeneration(attemptCtx, auth)
@@ -2662,6 +2666,10 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		}
 		recordCacheSelection(decisionCtx, auth, pickOpts, errPick)
 		if errPick != nil {
+			// 源模型的流式重试可能已经消耗轮次，仍应记录当前目标首次选路的失败。
+			if len(attempted) == 0 && lastErr == nil {
+				recordLunaReserveSelectionBlock(decisionCtx, routeModel, pickOpts, errPick)
+			}
 			preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
 			var homeCooldown *homeDispatchRetryAfterError
 			if homeMode && lastErr != nil && errors.As(errPick, &homeCooldown) && homeCooldown != nil {
@@ -2776,6 +2784,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			}
 			tried[auth.ID] = struct{}{}
 			lastErr = codexRateLimitObservationPendingError{}
+			recordLunaReserveSelectionBlock(decisionCtx, routeModel, pickOpts, lastErr)
 			continue
 		}
 		attemptCtx = contextWithAuthGeneration(attemptCtx, auth)

@@ -574,14 +574,14 @@ func TestManagerCodexGlobalFallbackRequiresEveryEligibleSourceCredentialCooldown
 	manager.auths[firstAuthID].ModelStates = map[string]*ModelState{"gpt-source": confirmedState()}
 	manager.mu.Unlock()
 
-	if manager.codexModelHasConfirmedUsageLimitCooldown("gpt-source", cliproxyexecutor.Options{}) {
+	if manager.codexModelHasConfirmedUsageLimitCooldown(t.Context(), "gpt-source", cliproxyexecutor.Options{}) {
 		t.Fatal("confirmed cooldown = true while an eligible source credential remains active")
 	}
 
 	manager.mu.Lock()
 	manager.auths[secondAuthID].ModelStates = map[string]*ModelState{"gpt-source": confirmedState()}
 	manager.mu.Unlock()
-	if !manager.codexModelHasConfirmedUsageLimitCooldown("gpt-source", cliproxyexecutor.Options{}) {
+	if !manager.codexModelHasConfirmedUsageLimitCooldown(t.Context(), "gpt-source", cliproxyexecutor.Options{}) {
 		t.Fatal("confirmed cooldown = false after every eligible source credential entered typed cooldown")
 	}
 }
@@ -609,7 +609,7 @@ func TestManagerCodexGlobalFallbackFailsClosedInHomeMode(t *testing.T) {
 	}
 	manager.mu.Unlock()
 
-	if manager.codexModelHasConfirmedUsageLimitCooldown("gpt-source", cliproxyexecutor.Options{}) {
+	if manager.codexModelHasConfirmedUsageLimitCooldown(t.Context(), "gpt-source", cliproxyexecutor.Options{}) {
 		t.Fatal("confirmed cooldown = true in Home mode without authoritative control-plane candidate state")
 	}
 }
@@ -912,7 +912,7 @@ func TestManagerExecuteCodexModelFallbackReplayPreflightUsesSharedHeaderResolver
 
 func TestCodexModelFallbackStatefulContinuityDoesNotTreatPromptWordsAsState(t *testing.T) {
 	req := cliproxyexecutor.Request{Payload: []byte(`{"input":[{"type":"message","role":"user","content":"Explain the word thinking and the JSON snippet {\\\"type\\\":\\\"reasoning\\\"}."}],"reasoning":{"effort":"high"}}`)}
-	if codexModelFallbackHasStatefulContinuity(req, cliproxyexecutor.Options{}) {
+	if codexModelFallbackHasStatefulContinuity(t.Context(), req, cliproxyexecutor.Options{}) {
 		t.Fatalf("ordinary user text/config must not be classified as reasoning continuity")
 	}
 }

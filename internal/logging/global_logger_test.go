@@ -42,6 +42,45 @@ func TestLogFormatterPrintsVersionField(t *testing.T) {
 	}
 }
 
+func TestLogFormatterLunaReserveFields(t *testing.T) {
+	entry := log.NewEntry(log.New()).WithFields(log.Fields{
+		"operation": "luna_reserve", "provider": "codex", "auth_index": "opaque-index",
+		"mode": "auto", "source_model": "gpt-source\nnext", "target_model": "gpt-reserve",
+		"result": "probe_error", "reason": "http_status", "http_status": 503,
+		"check_source": "probe", "cache_hit": false, "duration_ms": int64(0), "diagnostics_id": "trace",
+		"error": "private-error", "auth_id": "private-id", "credential": "private-file",
+		"account_id": "private-account", "user_id": "private-user", "body": "private-body",
+	})
+	formatted, err := (&LogFormatter{}).Format(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := string(formatted)
+	for _, want := range []string{
+		`operation="luna_reserve"`, "provider=codex", `auth_index="opaque-index"`, "mode=auto",
+		`source_model="gpt-source\nnext"`, `target_model="gpt-reserve"`, "result=probe_error",
+		`reason="http_status"`, "http_status=503", "check_source=probe", "cache_hit=false",
+		"duration_ms=0", "diagnostics_id=trace",
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("missing Reserve log field %s", want)
+		}
+	}
+	if strings.Contains(line, "private-") || strings.Count(line, "\n") != 1 {
+		t.Fatal("Reserve log included a private field or an unescaped newline")
+	}
+	entry.Data["operation"] = "other"
+	formatted, err = (&LogFormatter{}).Format(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"source_model", "target_model", "result", "http_status", "check_source", "cache_hit", "duration_ms", "diagnostics_id"} {
+		if bytes.Contains(formatted, []byte(key+"=")) {
+			t.Errorf("Reserve field %s escaped into an unrelated log", key)
+		}
+	}
+}
+
 func TestLogFormatterPrintsMediaForwardingFields(t *testing.T) {
 	entry := log.NewEntry(log.New())
 	entry.Time = time.Date(2026, 7, 25, 7, 36, 4, 0, time.Local)

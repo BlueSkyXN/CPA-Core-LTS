@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	internalcache "github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	multiagentv2 "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -982,6 +983,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		pinnedAuthID = ""
 	}
 	forceTranscriptReplayNextRequest := false
+	firstFrame := true
 
 	for {
 		var msgType int
@@ -1031,6 +1033,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		// )
 		wsTimelineLog.BeginRequest()
 		wsTimelineLog.Append("request", payload, time.Now())
+		initialFrame := firstFrame
+		firstFrame = false
 
 		explicitRequestModelName := strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(payload, "model").String()))
 		requestModelName := explicitRequestModelName
@@ -1435,6 +1439,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			// 仅完整重建且有上下文重置依据的请求允许跨模型重放。
 			if !useUpstreamWebsocketPassthrough && preRepairContextResetSafe && responsesWebsocketCanAttestContextReset(requestJSON) {
 				cliCtx = handlers.WithCodexModelFallbackContextResetReplay(cliCtx)
+				if initialFrame && !retriedPinnedFailover && executionAuthID == "" && pinnedAuthID == "" &&
+					websocketPayloadEventType(payload) == wsRequestTypeCreate && responsesWebsocketStandaloneInput(payload) && responsesWebsocketStandaloneInput(requestJSON) {
+					cliCtx = internalcache.WithInitialCodexTurn(cliCtx, passthroughSessionID)
+				}
 			}
 			disconnectCtx := context.WithoutCancel(cliCtx)
 			turnDisconnectState := &responsesWebsocketActiveTurnDisconnectState{

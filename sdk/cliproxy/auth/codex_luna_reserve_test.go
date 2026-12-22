@@ -2,18 +2,24 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/diagnostics"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	log "github.com/sirupsen/logrus"
 )
 
 const reserveUsageOK = `{"account_id":"account","user_id":"user","plan_type":"plus",
@@ -105,7 +111,7 @@ func TestLunaReserveManualAndAuto(t *testing.T) {
 func TestLunaReserveEligibility(t *testing.T) {
 	a := &Auth{Metadata: map[string]any{"account_id": "account", "user_id": "user"}}
 	now := time.Unix(100, 0)
-	check := func(data string) time.Time { return lunaReserveEligibleUntil(a, []byte(data), now) }
+	check := func(data string) time.Time { return assessLunaReserve(a, []byte(data), now).until }
 	if !check(reserveUsageOK).Equal(now.Add(30 * time.Second)) {
 		t.Fatal("missing positive decision")
 	}
@@ -209,7 +215,7 @@ func TestLunaReserveCacheAndReload(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 12 {
 		wg.Go(func() {
-			if err := m.checkLunaReserve(t.Context(), e, a, true); err != nil {
+			if err := m.checkLunaReserve(t.Context(), e, a, "gpt-5"); err != nil {
 				t.Errorf("check: %v", err)
 			}
 		})
@@ -217,7 +223,7 @@ func TestLunaReserveCacheAndReload(t *testing.T) {
 	<-start
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if !errors.Is(m.checkLunaReserve(ctx, e, a, true), context.Canceled) {
+	if !errors.Is(m.checkLunaReserve(ctx, e, a, "gpt-5"), context.Canceled) {
 		t.Fatal("waiter ignored cancellation")
 	}
 	close(release)
@@ -226,7 +232,7 @@ func TestLunaReserveCacheAndReload(t *testing.T) {
 		t.Fatalf("probes=%d", e.probes.Load())
 	}
 	m.SetConfig(&config.Config{})
-	if m.checkLunaReserve(t.Context(), e, a, true) == nil {
+	if m.checkLunaReserve(t.Context(), e, a, "gpt-5") == nil {
 		t.Fatal("disabled cache accepted")
 	}
 }
@@ -291,7 +297,8 @@ func TestLunaReserveInFlightInvalidation(t *testing.T) {
 				}
 			}
 			done := make(chan error, 1)
-			go func() { done <- m.checkLunaReserve(t.Context(), e, a, true) }()
+			ctx := m.cacheDiagnostics.Begin(t.Context(), "reload", "", "", "gpt-5", "", nil)
+			go func() { done <- m.checkLunaReserve(ctx, e, a, "gpt-5") }()
 			<-started
 			if tc == "config" {
 				m.SetConfig(&config.Config{})
@@ -301,6 +308,10 @@ func TestLunaReserveInFlightInvalidation(t *testing.T) {
 			close(release)
 			if err := <-done; err == nil {
 				t.Fatal("stale positive result was used")
+			}
+			trace, _ := m.CacheDiagnostics(diagnostics.FromContext(ctx).ID())
+			if len(trace.Events) != 1 || trace.Events[0].Result != "blocked" || trace.Events[0].Reason != "invalidated" || m.lunaReserve[a.ID] != nil {
+				t.Fatalf("invalidated check was attributed or cached: %+v", trace.Events)
 			}
 		})
 	}
@@ -316,7 +327,7 @@ func TestLunaReserveOrderAndTrigger(t *testing.T) {
 	limit := &codexContinuityUsageLimitError{time.Minute}
 	req := cliproxyexecutor.Request{Model: "gpt-5"}
 	targets := func(err error) string {
-		_, _, models, _ := m.codexModelFallbackPlan([]string{"codex"}, req, cliproxyexecutor.Options{}, err)
+		_, _, models, _ := m.codexModelFallbackPlan(t.Context(), []string{"codex"}, req, cliproxyexecutor.Options{}, err)
 		return strings.Join(models, ",")
 	}
 	if got := targets(limit); got != "mapped" {
@@ -334,5 +345,249 @@ func TestLunaReserveOrderAndTrigger(t *testing.T) {
 	m.SetConfig(cfg)
 	if got := targets(limit); got != "mapped,global" {
 		t.Fatalf("generic mapping bypassed opt-in: %s", got)
+	}
+}
+
+func TestLunaReserveDecisionReasons(t *testing.T) {
+	a := &Auth{Metadata: map[string]any{"account_id": "account", "user_id": "user"}}
+	for _, tc := range []struct{ from, to, result, reason string }{
+		{reserveUsageOK, "{", "inconclusive", "invalid_response"},
+		{reserveUsageOK, "{}", "inconclusive", "missing_identity"},
+		{`"account"`, `"other"`, "inconclusive", "identity_mismatch"},
+		{`"user"`, `"other"`, "inconclusive", "identity_mismatch"},
+		{`"plus"`, `"team"`, "ineligible", "plan"},
+		{`"allowed":false`, `"allowed":true`, "inconclusive", "ordinary_conflict"},
+		{`"allowed":false,"limit_reached":true`, `"allowed":true,"limit_reached":false`, "ineligible", "ordinary_available"},
+		{`"allowed":true`, `"allowed":false`, "inconclusive", "reserve_conflict"},
+		{`"allowed":true,"limit_reached":false`, `"allowed":false,"limit_reached":true`, "ineligible", "reserve_exhausted"},
+		{`"limit_reached":false`, `"unused":false`, "inconclusive", "missing_reserve_limit"},
+		{"luna_reserve", "other", "ineligible", "no_offer"},
+		{"gpt-reserve", "other", "ineligible", "no_reserve_bucket"},
+		{`"used_percent":2`, `"reset_at":100`, "inconclusive", "expired_window"},
+		{`"used_percent":2`, `"used_percent":100`, "inconclusive", "reserve_conflict"},
+		{`}]}`, `},{"limit_name":"gpt-reserve","metered_feature":"base_model_inference"}]}`, "inconclusive", "reserve_conflict"},
+	} {
+		data := strings.Replace(reserveUsageOK, tc.from, tc.to, 1)
+		got := assessLunaReserve(a, []byte(data), time.Unix(100, 0))
+		if got.result != tc.result || got.reason != tc.reason {
+			t.Errorf("%s -> %s: got %+v, want %s/%s", tc.from, tc.to, got, tc.result, tc.reason)
+		}
+	}
+}
+
+func TestLunaReserveDecisionLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name, result string
+		ttl          time.Duration
+	}{
+		{"available", "eligible", 30 * time.Second},
+		{"reset", "eligible", 3 * time.Second},
+		{"denied", "ineligible", 5 * time.Second},
+		{"invalid", "inconclusive", 5 * time.Second},
+		{"transport", "probe_error", 5 * time.Second},
+		{"timeout", "probe_error", 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, e := newReserveManager(t, true, "reserve-ttl")
+			a, _ := m.GetByID("reserve-ttl")
+			synctest.Test(t, func(t *testing.T) {
+				e.usage = func(ctx context.Context, _ *Auth) ([]byte, error) {
+					switch tc.name {
+					case "reset":
+						reset := strconv.FormatInt(time.Now().Add(tc.ttl).Unix(), 10)
+						return []byte(strings.Replace(reserveUsageOK, `"used_percent":2`, `"reset_at":`+reset, 1)), nil
+					case "denied":
+						return []byte(strings.Replace(reserveUsageOK, "plus", "team", 1)), nil
+					case "invalid":
+						return []byte("{"), nil
+					case "transport":
+						return nil, errors.New("unavailable")
+					case "timeout":
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return []byte(reserveUsageOK), nil
+				}
+				start := time.Now()
+				d, source := m.resolveLunaReserve(t.Context(), e, a, true)
+				if d.result != tc.result || source != "probe" || m.lunaReserve[a.ID].decision != d || d.until.Sub(time.Now()) != tc.ttl {
+					t.Fatalf("initial decision: %+v (%s)", d, source)
+				}
+				if tc.name == "timeout" && (d.reason != "timeout" || time.Since(start) != 6*time.Second) {
+					t.Fatalf("timeout classified as %+v after %s", d, time.Since(start))
+				}
+				time.Sleep(tc.ttl - time.Nanosecond)
+				if got, s := m.resolveLunaReserve(t.Context(), e, a, true); s != "cache" || got != d || e.probes.Load() != 1 {
+					t.Fatalf("cached decision: %+v (%s)", got, s)
+				}
+				time.Sleep(time.Nanosecond)
+				if got, s := m.resolveLunaReserve(t.Context(), e, a, true); s != "probe" || got.result != tc.result || e.probes.Load() != 2 {
+					t.Fatalf("expired decision: %+v (%s)", got, s)
+				}
+			})
+		})
+	}
+}
+
+func TestLunaReserveWaitersAndCancellation(t *testing.T) {
+	m, e := newReserveManager(t, true, "reserve-waiters")
+	a, _ := m.GetByID("reserve-waiters")
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		e.usage = func(ctx context.Context, _ *Auth) ([]byte, error) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				return nil, errors.New("unavailable")
+			}
+		}
+		start := func(ctx context.Context) <-chan string {
+			done := make(chan string, 1)
+			go func() {
+				d, source := m.resolveLunaReserve(ctx, e, a, true)
+				done <- source + "/" + d.result + "/" + d.reason
+			}()
+			synctest.Wait()
+			return done
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		first := start(ctx)
+		cancel()
+		if got := <-first; got != "local/blocked/canceled" || m.lunaReserve[a.ID] != nil {
+			t.Fatalf("canceled leader: %s", got)
+		}
+		leader := start(t.Context())
+		waiter := start(t.Context())
+		ctx, cancel = context.WithCancel(t.Context())
+		abandoned := start(ctx)
+		cancel()
+		if got := <-abandoned; got != "local/blocked/canceled" {
+			t.Fatalf("canceled waiter: %s", got)
+		}
+		close(release)
+		if got := <-leader; got != "probe/probe_error/transport" {
+			t.Fatalf("leader: %s", got)
+		}
+		if got := <-waiter; got != "shared/probe_error/transport" || e.probes.Load() != 2 {
+			t.Fatalf("waiter: %s, probes=%d", got, e.probes.Load())
+		}
+	})
+}
+
+func TestLunaReserveDiagnosticsAndLogs(t *testing.T) {
+	m, e := newReserveManager(t, true, "private-credential.json")
+	a, _ := m.GetByID("private-credential.json")
+	a.FileName = "private-file.json"
+	e.usage = func(context.Context, *Auth) ([]byte, error) {
+		return []byte("private-body"), &Error{HTTPStatus: 503, Message: "private-error-message"}
+	}
+	hook := setupTestLoggerHook(t)
+	log.SetLevel(log.DebugLevel)
+	ctx := logging.WithRequestID(t.Context(), "request-12345678")
+	ctx = m.cacheDiagnostics.Begin(ctx, "logical", "", "", "gpt-5", "", nil)
+	for range 2 {
+		err := m.checkLunaReserve(diagnostics.BeginSelection(ctx), e, a, "private-prefix/gpt-5(high)")
+		if err == nil || err.Error() != "Luna Reserve is not available for this Codex account" || statusCodeFromError(err) != 429 {
+			t.Fatal("unexpected public error")
+		}
+	}
+	id := diagnostics.FromContext(ctx).ID()
+	trace, _ := m.CacheDiagnostics(id)
+	if len(trace.Events) != 2 || len(trace.Attempts) != 0 || trace.Events[0].DecisionID == trace.Events[1].DecisionID || e.probes.Load() != 1 {
+		t.Fatalf("unexpected trace: %+v", trace)
+	}
+	var output strings.Builder
+	raw, _ := json.Marshal(trace)
+	output.Write(raw)
+	var logged int
+	for _, entry := range hook.AllEntries() {
+		if entry.Data["operation"] != "luna_reserve" {
+			continue
+		}
+		cache := logged == 1
+		if entry.Data["cache_hit"] != cache || entry.Data["diagnostics_id"] != id || entry.Data["request_id"] != "request-12345678" ||
+			(!cache && entry.Level != log.WarnLevel) || (cache && entry.Level != log.DebugLevel) {
+			t.Fatal("unexpected probe log attribution")
+		}
+		raw, _ = json.Marshal(entry.Data)
+		output.Write(raw)
+		formatted, err := (&logging.LogFormatter{}).Format(entry)
+		if err != nil || !strings.Contains(string(formatted), "http_status=503") || !strings.Contains(string(formatted), "check_source=") {
+			t.Fatal("probe details missing from formatted log")
+		}
+		output.Write(formatted)
+		logged++
+	}
+	if logged != 2 || strings.Contains(output.String(), "private-") || strings.Contains(output.String(), "fixture") {
+		t.Fatalf("unsafe or missing probe evidence, entries=%d", logged)
+	}
+	for i, source := range []string{"probe", "cache"} {
+		ev := trace.Events[i]
+		if ev.Method != "luna_reserve" || ev.Result != "probe_error" || ev.Reason != "http_status" || ev.HTTPStatus != 503 ||
+			ev.CheckSource != source || ev.Mode != "auto" || ev.SourceModel != "gpt-5" || ev.TargetModel != CodexLunaReserveModel ||
+			ev.DecisionID == "" || ev.ExecutionID != "" || ev.AuthIndex == "" || ev.AuthIndex != sessionAffinityAuthLogID(a) || ev.DurationMS == nil {
+			t.Errorf("unexpected evidence: %+v", ev)
+		}
+	}
+}
+
+func TestLunaReserveLocalPolicyNotCached(t *testing.T) {
+	m, e := newReserveManager(t, false, "reserve-policy")
+	a, _ := m.GetByID("reserve-policy")
+	if d, s := m.resolveLunaReserve(t.Context(), e, a, true); d.result != "blocked" || s != "local" || e.probes.Load() != 0 || m.lunaReserve[a.ID] != nil {
+		t.Fatalf("disabled auto check: %+v (%s)", d, s)
+	}
+	e.usage = func(context.Context, *Auth) ([]byte, error) {
+		return nil, &Error{Code: "luna_reserve_blocked"}
+	}
+	if d, s := m.resolveLunaReserve(t.Context(), e, a, false); d.result != "blocked" || s != "local" || m.lunaReserve[a.ID] != nil {
+		t.Fatalf("executor policy cached: %+v (%s)", d, s)
+	}
+	e.usage = nil
+	if err := m.checkLunaReserve(t.Context(), e, a, ""); err != nil || e.probes.Load() != 2 {
+		t.Fatalf("manual check: %v probes=%d", err, e.probes.Load())
+	}
+}
+
+func TestLunaReserveBlockedBeforeSelection(t *testing.T) {
+	m, e := newReserveManager(t, true, "reserve-blocked")
+	limit := &codexContinuityUsageLimitError{time.Minute}
+	for _, model := range []string{"gpt-5", CodexLunaReserveModel} {
+		m.MarkResult(t.Context(), Result{AuthID: "reserve-blocked", Provider: "codex", Model: model, Error: &Error{HTTPStatus: 429}, RetryAfter: limit.RetryAfter(), ModelFallbackReason: limit.ModelFallbackReason()})
+	}
+	req := cliproxyexecutor.Request{Model: "gpt-5"}
+	for _, stream := range []bool{false, true} {
+		ctx := m.cacheDiagnostics.Begin(t.Context(), strconv.FormatBool(stream), "", "", req.Model, "", nil)
+		var err error
+		if stream {
+			_, err = m.executeStreamCodexModelFallback(ctx, []string{"codex"}, req, cliproxyexecutor.Options{}, limit)
+		} else {
+			_, err = m.executeCodexModelFallback(ctx, []string{"codex"}, req, cliproxyexecutor.Options{}, limit)
+		}
+		if err != limit || e.probes.Load() != 0 || len(e.calls) != 0 {
+			t.Fatalf("stream=%t: err=%v probes=%d calls=%v", stream, err, e.probes.Load(), e.calls)
+		}
+		// Other mapped targets and ordinary selection failures do not belong to Reserve.
+		recordLunaReserveSelectionBlock(ctx, "mapped", withCodexModelFallbackMetadata(cliproxyexecutor.Options{}, req.Model, "mapped", ""), &Error{Code: "auth_not_found"})
+		recordLunaReserveSelectionBlock(ctx, CodexLunaReserveModel, cliproxyexecutor.Options{}, &Error{Code: "auth_not_found"})
+		trace, _ := m.CacheDiagnostics(diagnostics.FromContext(ctx).ID())
+		count := 0
+		var selection string
+		for _, ev := range trace.Events {
+			if ev.Method == "selection" && ev.Result == "failed" {
+				selection = ev.DecisionID
+			}
+			if ev.Method != "luna_reserve" {
+				continue
+			}
+			count++
+			if ev.AuthIndex != "" || ev.DurationMS != nil || ev.Reason != "model_cooldown" || ev.Result != "blocked" || ev.Mode != "auto" || ev.DecisionID == "" || ev.DecisionID != selection {
+				t.Fatalf("stream=%t: unexpected block: %+v", stream, ev)
+			}
+		}
+		if count != 1 {
+			t.Fatalf("stream=%t: %+v", stream, trace.Events)
+		}
 	}
 }

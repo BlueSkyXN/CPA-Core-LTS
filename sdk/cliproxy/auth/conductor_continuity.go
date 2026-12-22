@@ -180,6 +180,8 @@ type continuitySession struct {
 	immediateReadyRetries int
 	priorAttemptSeen      bool
 	codexAttemptsUsed     int
+	reserveBudgetOnce     sync.Once
+	reserveProbeDeadline  time.Time
 	streamProviderMu      sync.Mutex
 	lastStreamProvider    string
 	lastStreamProviders   []string

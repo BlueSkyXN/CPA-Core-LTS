@@ -18,6 +18,18 @@ const (
 
 var claudeCodeSessionSuffixPattern = regexp.MustCompile(`_session_([a-f0-9-]+)$`)
 
+type initialCodexTurnKey struct{}
+
+// WithInitialCodexTurn binds a handler-verified, self-contained first turn to
+// its actual socket. Neither headers nor request metadata can grant this exemption.
+func WithInitialCodexTurn(ctx context.Context, executionID string) context.Context {
+	return context.WithValue(ctx, initialCodexTurnKey{}, executionID)
+}
+
+func IsInitialCodexTurn(ctx context.Context, executionID string) bool {
+	return ctx != nil && executionID != "" && ctx.Value(initialCodexTurnKey{}) == executionID
+}
+
 // CodexReasoningReplaySessionInput contains the request identity surfaces used
 // by Codex reasoning replay. TranslatedPayload must be the final executor body
 // after request interception and payload shaping when it is available.

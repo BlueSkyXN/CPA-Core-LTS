@@ -50,3 +50,44 @@ func responsesWebsocketCanAttestContextReset(payload []byte) bool {
 	}
 	return responsesWebsocketHasCompleteToolPairs(payload)
 }
+
+// 首帧只接受自包含的新消息。历史回复、工具回放和服务端引用继续走原有连续性策略。
+func responsesWebsocketStandaloneInput(payload []byte) bool {
+	root := ojson.ParseBytes(payload)
+	if root.Get("previous_response_id").Exists() || root.Get("conversation").Exists() || root.Get("reasoning.encrypted_content").Exists() {
+		return false
+	}
+	input := root.Get("input")
+	if !input.IsArray() || inputHasCodexLocalCompactionSummary(input) {
+		return false
+	}
+	hasUser := false
+	for _, item := range input.Array() {
+		if typ := item.Get("type").String(); typ != "" && typ != "message" {
+			return false
+		}
+		if item.Get("id").Exists() || item.Get("call_id").Exists() {
+			return false
+		}
+		switch item.Get("role").String() {
+		case "user":
+			hasUser = true
+		case "system", "developer":
+		default:
+			return false
+		}
+		content := item.Get("content")
+		if content.Type == ojson.String {
+			continue
+		}
+		if !content.IsArray() || len(content.Array()) == 0 {
+			return false
+		}
+		for _, part := range content.Array() {
+			if part.Get("type").String() != "input_text" || part.Get("text").Type != ojson.String {
+				return false
+			}
+		}
+	}
+	return hasUser
+}

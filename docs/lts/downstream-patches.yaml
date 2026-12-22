@@ -90,6 +90,7 @@ patches:
       - sdk/cliproxy/auth/conductor.go
       - sdk/cliproxy/executor/types.go
       - sdk/api/handlers/openai/openai_responses_websocket.go
+      - sdk/api/handlers/openai/openai_responses_websocket_lts.go
       - sdk/api/handlers/openai/openai_responses_websocket_test.go
     regression_tests:
       - TestCodexContinuityTerminationDoesNotOpenLTSModelFallback
@@ -139,23 +140,31 @@ patches:
     affected_upstream_range: Baseline through 17a65ee5470fbaf0e22fc219381e6a4ae9e07624. Upstream quota signals and registration fences compose with LTS admission and recovery.
     files:
       - sdk/cliproxy/auth/conductor_lts.go
+      - sdk/cliproxy/auth/conductor_execution.go
       - sdk/cliproxy/auth/conductor_cooldown.go
       - sdk/cliproxy/auth/conductor_lifecycle.go
       - sdk/cliproxy/auth/conductor_home_execution.go
       - internal/config/config_lts.go
       - internal/config/config_types.go
       - internal/config/config_v8.go
+      - internal/logging/global_logger.go
+      - internal/logging/global_logger_test.go
       - internal/runtime/executor/codex_luna_reserve.go
       - internal/runtime/executor/codex_luna_reserve_test.go
       - internal/runtime/executor/codex_executor_lts.go
       - sdk/cliproxy/auth/codex_luna_reserve.go
       - sdk/cliproxy/auth/codex_luna_reserve_test.go
+      - sdk/cliproxy/auth/codex_luna_reserve_routing_test.go
+      - sdk/cliproxy/codex_luna_reserve_http_test.go
+      - sdk/cliproxy/diagnostics/store.go
+      - sdk/cliproxy/diagnostics/store_test.go
       - sdk/cliproxy/auth/flow_control.go
       - sdk/cliproxy/service_config.go
       - sdk/cliproxy/service_models.go
       - sdk/cliproxy/service_codex_models_test.go
       - config.example.yaml
       - docs/lts/codex-429-resilience.md
+      - docs/lts/cache-diagnostics.md
       - docs/lts/core-feature-contracts.yaml
       - docs/lts/protected-deltas.yaml
       - internal/config/config.go
@@ -178,6 +187,16 @@ patches:
       - TestResultPolicySuppressionReleasesContinuityAttempt
       - TestSessionAffinitySelector_ExplicitExecutionSessionMetadata
       - TestLunaReserveManualAndAuto
+      - TestLunaReserveSourceEligibility
+      - TestLunaReserveStreamSelectionAfterSourceRetry
+      - TestLunaReserveOptionalFieldsAndReset
+      - TestLunaReserveAutomaticProbeBudget
+      - TestLunaReserveFlowDoesNotHoldAttemptDuringProbe
+      - TestLunaReserveFlowRejectsExpiredQueuedDecision
+      - TestLunaReserveLocalCapacityDoesNotPoisonCache
+      - TestLunaReserveZeroDispatchBoundaries
+      - TestLunaReserveManualResourceDenial
+      - TestLunaReserveWebsocketFirstTurn
       - TestLunaReserveWireAndUsage
       - TestLunaReserveInFlightInvalidation
       - TestLunaReserveAlreadyCoolingAndRecovery
@@ -190,6 +209,15 @@ patches:
       - TestLunaReserveStreamAfterOutput
       - TestLunaReserveStreamAndOrdinaryPriority
       - TestLunaReserveCacheAndReload
+      - TestLunaReserveDecisionReasons
+      - TestLunaReserveDecisionLifetime
+      - TestLunaReserveWaitersAndCancellation
+      - TestLunaReserveLocalPolicyNotCached
+      - TestLunaReserveBoundedProbeErrors
+      - TestLunaReserveBlockedBeforeSelection
+      - TestLunaReserveDiagnosticsAndLogs
+      - TestLogFormatterLunaReserveFields
+      - TestLunaReserveProbeFailureHTTPDiagnostics
       - TestLunaReserveIndependentCooldown
       - TestCodexRateLimitContinuityFirstUsageLimitConfirmsImmediately
       - TestCodexRateLimitContinuityFailedRecoveryRearmsCooldown

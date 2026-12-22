@@ -45,11 +45,18 @@ func TestSnapshotDoesNotRenewOrAlias(t *testing.T) {
 	s.now = func() time.Time { return now }
 	ctx := s.Begin(context.Background(), "request", "scope", "", "model", "responses", []byte(`{}`))
 	ref := FromContext(ctx)
-	ref.Record(Event{Layer: "account", Result: "not_run", Reason: "explicit_identity"})
+	duration := int64(0)
+	ref.Record(Event{Layer: "account", Result: "not_run", Reason: "explicit_identity", DurationMS: &duration, SourceModel: strings.Repeat("x", 300)})
+	duration = 1
+	ref.Record(Event{Layer: "account", Result: "selected"})
 	one, _ := s.Get(ref.ID())
+	if one.Events[0].DurationMS == nil || *one.Events[0].DurationMS != 0 || len(one.Events[0].SourceModel) != 192 || one.Events[1].DurationMS != nil {
+		t.Fatal("event data was unbounded, aliased or lost explicit zero")
+	}
+	*one.Events[0].DurationMS = 2
 	one.Events[0].Reason = "mutated"
 	two, _ := s.Get(ref.ID())
-	if two.Events[0].Reason != "explicit_identity" {
+	if two.Events[0].Reason != "explicit_identity" || *two.Events[0].DurationMS != 0 {
 		t.Fatal("query aliases live state")
 	}
 	now = now.Add(Retention + time.Second)
