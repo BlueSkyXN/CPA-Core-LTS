@@ -75,6 +75,40 @@ features:
       - go test ./internal/config ./internal/api ./internal/api/handlers/management ./sdk/cliproxy/auth -run 'ResourceAllowlists|ResourceAccess|ResourceRoutes|ResourceDiagnostics|ResourceCredentialIDs'
       - scripts/check-lts-contract.sh
 
+  - id: live-requests
+    kind: lts-feature
+    support: maintained
+    owner: cpa-core-lts
+    upstream_relation: downstream-only
+    reason: The Panel needs current per-operation progress and account concurrency without exposing request content or changing the v8 in-flight counters.
+    routes:
+      - /v0/management/live-requests
+    core_files:
+      - sdk/cliproxy/auth/live_requests.go
+      - sdk/cliproxy/auth/conductor_inflight.go
+      - sdk/cliproxy/auth/conductor_execution.go
+      - sdk/cliproxy/auth/conductor_stream.go
+      - sdk/cliproxy/auth/conductor_continuity.go
+      - sdk/cliproxy/auth/conductor_cooldown.go
+      - sdk/cliproxy/auth/flow_control.go
+      - sdk/cliproxy/flowcontrol/engine.go
+      - internal/liveactivity/observation.go
+      - internal/runtime/executor/helps/usage_helpers.go
+      - internal/runtime/executor/helps/usage_timing.go
+      - internal/api/server_management.go
+      - internal/api/handlers/management/live_requests.go
+      - internal/logging/gin_logger.go
+      - docs/lts/live-requests.md
+    required_markers:
+      - /live-requests
+      - active_accounts
+      - first_byte_ms
+      - last_activity_ms
+      - model_fallback
+    validation:
+      - go test ./sdk/cliproxy/auth ./sdk/cliproxy/flowcontrol ./internal/runtime/executor/helps ./internal/api ./internal/api/handlers/management ./internal/logging
+      - scripts/check-lts-contract.sh
+
   - id: cache-request-diagnostics
     kind: lts-feature
     support: maintained

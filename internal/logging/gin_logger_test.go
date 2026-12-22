@@ -248,13 +248,16 @@ func TestGinLogrusLoggerOmitsResourceDiagnosticsQuery(t *testing.T) {
 	const path = "/v0/management/resource-diagnostics"
 	engine := gin.New()
 	engine.Use(GinLogrusLogger())
+	const live = "/v0/management/live-requests"
+	engine.GET(live, func(c *gin.Context) { c.Status(http.StatusBadRequest) })
 	for _, route := range []string{path, path + "-other"} {
 		engine.POST(route, func(c *gin.Context) { c.Status(http.StatusBadRequest) })
 	}
 	engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, path+"?key_ref=fixture-caller&model=fixture-model", nil))
 	engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, path+"-other?limit=5", nil))
+	engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, live+"?limit=fixture-caller", nil))
 	entries := hook.AllEntries()
-	if len(entries) != 2 || !strings.HasSuffix(entries[0].Message, `"`+path+`"`) || !strings.Contains(entries[0].Message, "400") {
+	if len(entries) != 3 || !strings.HasSuffix(entries[0].Message, `"`+path+`"`) || !strings.HasSuffix(entries[2].Message, `"`+live+`"`) || !strings.Contains(entries[0].Message, "400") {
 		t.Fatal("expected the rejected diagnostics request without its query")
 	}
 	if !strings.HasSuffix(entries[1].Message, `"`+path+`-other?limit=5"`) {

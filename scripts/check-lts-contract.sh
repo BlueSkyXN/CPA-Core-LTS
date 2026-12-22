@@ -400,6 +400,13 @@ require_grep 'resolved-model-options' internal/api/handlers/management/flow_cont
 require_grep 'configuration-failure' internal/api/handlers/management/flow_control.go
 require_grep 'legacy-policy' internal/api/handlers/management/flow_control.go
 
+# Live observations have a separate local endpoint. Keep v8 counts compatible.
+require_path sdk/cliproxy/auth/live_requests.go
+require_path internal/api/handlers/management/live_requests.go
+require_path docs/lts/live-requests.md
+require_grep '"/live-requests"' internal/api/server_management.go
+require_grep '"/observability/requests/in-flight"' internal/api/server_management_v8.go
+
 # Bounded cache evidence remains additive to full usage and management auth.
 require_path sdk/cliproxy/diagnostics
 require_path docs/lts/cache-diagnostics.md

@@ -46,8 +46,9 @@ func GinLogrusLogger() gin.HandlerFunc {
 		raw := util.MaskSensitiveQuery(c.Request.URL.RawQuery)
 		// OAuth state is a callback capability; authorization codes and issued
 		// client IDs must not be included in management access logs either.
-		// Resource diagnostics rejects queries, which may contain a misplaced key.
-		if strings.HasPrefix(path, "/v8/management/oauth/") || path == "/google-ultra/callback" || path == "/v0/management/resource-diagnostics" {
+		// Read-only diagnostics can also receive a misplaced key in an invalid query.
+		if strings.HasPrefix(path, "/v8/management/oauth/") || path == "/google-ultra/callback" ||
+			path == "/v0/management/resource-diagnostics" || path == "/v0/management/live-requests" {
 			raw = ""
 		}
 

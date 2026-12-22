@@ -144,6 +144,18 @@ retained_capabilities:
     conflict_policy: retain_official_availability_fix_without_freezing_future_model_instructions
 
 lts_owned_features:
+  - id: live-requests
+    registry_feature: live-requests
+    maintenance_policy: bounded-read-only-evidence
+    markers:
+      - /live-requests
+      - active_accounts
+      - first_byte_ms
+      - last_activity_ms
+    validation:
+      - go test ./sdk/cliproxy/auth ./sdk/cliproxy/flowcontrol ./internal/api ./internal/api/handlers/management ./internal/runtime/executor/helps -run 'LiveRequest|InFlight|ResponseTiming'
+    conflict_policy: preserve_local_scope_redaction_dispatch_counts_stream_progress_and_existing_v8_counters
+
   - id: cache-request-diagnostics
     registry_feature: cache-request-diagnostics
     maintenance_policy: bounded-read-only-evidence

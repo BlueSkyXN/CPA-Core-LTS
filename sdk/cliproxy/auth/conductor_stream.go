@@ -1172,10 +1172,21 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			attemptCleaned = false
 			return attemptCtx
 		}
+		// A bootstrap failure can trigger a refresh or another target. A
+		// successful attempt transfers observation to the stream wrapper.
+		var finishLiveAttempt func(bool)
+		dispatchStream := func(attemptCtx context.Context) (*cliproxyexecutor.StreamResult, error) {
+			attemptCtx, finishLiveAttempt = beginLiveAttempt(attemptCtx, auth, execReq.Model, execOpts)
+			return streamWithFlowSlot(attemptCtx, executor, auth, execReq, execOpts)
+		}
 		cancelCurrentAttempt := func() {
 			if cancelAttempt != nil {
 				cancelAttempt()
 				cancelAttempt = nil
+			}
+			if finishLiveAttempt != nil {
+				finishLiveAttempt(true)
+				finishLiveAttempt = nil
 			}
 		}
 		abandonAttempt := func(res *cliproxyexecutor.StreamResult) {
@@ -1223,7 +1234,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		var streamResult *cliproxyexecutor.StreamResult
 		errStream := errIntercept
 		if errStream == nil {
-			streamResult, errStream = streamWithFlowSlot(attemptCtx, executor, auth, execReq, execOpts)
+			streamResult, errStream = dispatchStream(attemptCtx)
 		}
 		syncActiveAuth()
 		errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
@@ -1283,7 +1294,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					startRetry := time.Now()
 					attemptStart = startRetry
 					markCodexModelFallbackDispatch(execOpts, auth.ID)
-					streamResult, errStream = streamWithFlowSlot(attemptCtx, executor, auth, execReq, execOpts)
+					streamResult, errStream = dispatchStream(attemptCtx)
 					syncActiveAuth()
 					errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
 					if !executorReportsAntigravityBusinessAttempt(executor) && (errStream == nil || hasUpstreamExecutionAttempt(errStream)) {
@@ -1421,7 +1432,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					startRetry := time.Now()
 					attemptStart = startRetry
 					markCodexModelFallbackDispatch(execOpts, auth.ID)
-					retryStream, retryErr := streamWithFlowSlot(attemptCtx, executor, auth, execReq, execOpts)
+					retryStream, retryErr := dispatchStream(attemptCtx)
 					syncActiveAuth()
 					retryErr = markUpstreamExecutionAttemptFromContext(attemptCtx, retryErr)
 					retryStream, retryErr = validateStreamResult(retryStream, retryErr)
@@ -1594,8 +1605,12 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 
 		syncActiveAuth()
 		attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, execModel, aliasResult)
-		handoffCancel := cancelAttempt
-		cancelAttempt = nil
+		cancel, finish := cancelAttempt, finishLiveAttempt
+		cancelAttempt, finishLiveAttempt = nil, nil
+		handoffCancel := func() {
+			cancel()
+			finish(false)
+		}
 		handoffAuth := auth.Clone()
 		return m.wrapStreamResultWithCancelAndAuthResolver(execCtx, handoffAuth, authResolverFor(activeAuth, handoffAuth), provider, resultModel, routeModel, streamResult.Headers, streamResult.Metadata, buffered, streamResult.Chunks, attemptAliasResult, ephemeralResult, execOpts, executionSeq, attemptStart, handoffCancel), nil
 	}
