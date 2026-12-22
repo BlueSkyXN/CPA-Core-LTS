@@ -22,6 +22,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/liveactivity"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -35,6 +36,7 @@ import (
 )
 
 type UsageReporter struct {
+	liveAttempt                *liveactivity.Attempt
 	execution                  executionObservation
 	diagnosticExecution        *diagnostics.Execution
 	diagnosticWebsocketAttempt *diagnostics.AttemptRef
@@ -164,6 +166,7 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 	}
 	requestScopedCfg := cliproxyauth.RequestScopedErrorConfigFromContext(ctx)
 	reporter := &UsageReporter{
+		liveAttempt:           liveactivity.FromContext(ctx),
 		execution:             executionObservation{data: executionFromContext(ctx)},
 		requestID:             uuid.NewString(),
 		requestScopedCfg:      requestScopedCfg,
@@ -542,6 +545,7 @@ func (r *UsageReporter) beginResponseTiming() *responseTimingTracker {
 	r.timingMu.RUnlock()
 	tracker := newResponseTimingTracker(format, enabled)
 	r.timingMu.Lock()
+	tracker.live = r.liveAttempt.Begin()
 	r.timing = tracker
 	r.timingMu.Unlock()
 	return tracker
@@ -570,6 +574,7 @@ func (r *UsageReporter) ObserveTimingPayload(format string, payload []byte) {
 	tracker := r.timing
 	if tracker == nil {
 		tracker = newResponseTimingTracker(r.timingFormat, r.timingEnabled)
+		tracker.live = r.liveAttempt.Begin()
 		r.timing = tracker
 	}
 	tracker.configure(r.timingFormat, r.timingEnabled)
@@ -591,6 +596,7 @@ func (r *UsageReporter) ObserveTimingMessage(format string, payload []byte) {
 	tracker := r.timing
 	if tracker == nil {
 		tracker = newResponseTimingTracker(r.timingFormat, r.timingEnabled)
+		tracker.live = r.liveAttempt.Begin()
 		r.timing = tracker
 	}
 	tracker.configure(r.timingFormat, r.timingEnabled)

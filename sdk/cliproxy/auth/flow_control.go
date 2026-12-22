@@ -185,7 +185,7 @@ func (m *Manager) flowIdentity(auth *Auth, req cliproxyexecutor.Request, opts cl
 	}
 	return d
 }
-func (m *Manager) flowRequest(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (context.Context, *flowcontrol.Permit, error) {
+func (m *Manager) flowRequest(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, operation string) (context.Context, *flowcontrol.Permit, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -202,7 +202,10 @@ func (m *Manager) flowRequest(ctx context.Context, req cliproxyexecutor.Request,
 		permit := m.flowControl.BeginRequest(flowRequestIdentity(req, opts))
 		return context.WithValue(ctx, flowRequestContextKey{}, permit), permit, nil
 	}
+	// Legacy request admission precedes the normal in-flight scope.
+	ctx, finishWait := m.beginLegacyLiveQueue(ctx, req, opts, operation)
 	permit, err := m.flowControl.Acquire(ctx, flowRequestIdentity(req, opts), int64(len(req.Payload)))
+	finishWait()
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -216,7 +219,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		return cliproxyexecutor.Response{}, err
 	}
 	req, opts = ensureExecutionRequestID(req, opts)
-	ctx, permit, err := m.flowRequest(ctx, req, opts)
+	ctx, permit, err := m.flowRequest(ctx, req, opts, "execute")
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
@@ -232,7 +235,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		return cliproxyexecutor.Response{}, err
 	}
 	req, opts = ensureExecutionRequestID(req, opts)
-	ctx, permit, err := m.flowRequest(ctx, req, opts)
+	ctx, permit, err := m.flowRequest(ctx, req, opts, "count")
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
@@ -244,7 +247,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		return nil, err
 	}
 	req, opts = ensureExecutionRequestID(req, opts)
-	ctx, permit, err := m.flowRequest(ctx, req, opts)
+	ctx, permit, err := m.flowRequest(ctx, req, opts, "stream")
 	if err != nil {
 		return nil, err
 	}
@@ -341,7 +344,7 @@ func (m *Manager) admitFlowExecution(ctx context.Context, executor ProviderExecu
 	// an unactivated holder and can wait before continuity registration.
 	_, reserved := codexRateLimitContinuityAttemptFromContext(ctx)
 	requestPermit, _ := ctx.Value(flowRequestContextKey{}).(*flowcontrol.Permit)
-	p, err = m.flowControl.AcquireForRequest(ctx, requestPermit, m.flowIdentity(auth, req, opts), int64(len(req.Payload)), !reserved)
+	p, err = m.flowControl.AcquireForRequest(observeLiveQueue(ctx), requestPermit, m.flowIdentity(auth, req, opts), int64(len(req.Payload)), !reserved)
 
 	if err != nil {
 		return ctx, flowAdmissionError(err)
@@ -411,12 +414,18 @@ func flowAttemptPermit(ctx context.Context) *flowcontrol.Permit {
 func executeWithFlowSlot(ctx context.Context, executor ProviderExecutor, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	defer flowAttemptPermit(ctx).Release()
 	flowAttemptPermit(ctx).CommitDispatch()
-	return executor.Execute(ctx, auth, req, opts)
+	ctx, done := beginLiveAttempt(ctx, auth, req.Model, opts)
+	resp, err := executor.Execute(ctx, auth, req, opts)
+	done(err != nil)
+	return resp, err
 }
 func countWithFlowSlot(ctx context.Context, executor ProviderExecutor, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	defer flowAttemptPermit(ctx).Release()
 	flowAttemptPermit(ctx).CommitDispatch()
-	return executor.CountTokens(ctx, auth, req, opts)
+	ctx, done := beginLiveAttempt(ctx, auth, req.Model, opts)
+	resp, err := executor.CountTokens(ctx, auth, req, opts)
+	done(err != nil)
+	return resp, err
 }
 func streamWithFlowSlot(ctx context.Context, executor ProviderExecutor, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
 	p := flowAttemptPermit(ctx)

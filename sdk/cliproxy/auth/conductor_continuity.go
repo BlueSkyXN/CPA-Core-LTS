@@ -91,6 +91,7 @@ func (m *Manager) continuityDeadlineExceeded(session *continuitySession) bool {
 }
 
 func (m *Manager) waitForContinuityBoundedCooldown(ctx context.Context, session *continuitySession, wait, maxWait time.Duration) (bool, error) {
+	markLiveRetry(ctx)
 	if session != nil && !session.deadline.IsZero() {
 		clock := m.getContinuityClock()
 		remaining := session.deadline.Sub(clock.Now())

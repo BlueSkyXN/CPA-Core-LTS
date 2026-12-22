@@ -3,6 +3,7 @@ package helps
 import (
 	"bytes"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/liveactivity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"strings"
 	"sync"
@@ -35,7 +36,8 @@ type ResponseTimingSnapshot struct {
 // only timestamps and a bounded parser buffer; response content is discarded
 // after classification.
 type responseTimingTracker struct {
-	mu sync.Mutex
+	mu   sync.Mutex
+	live *liveactivity.Timing
 
 	format           sdktranslator.Format
 	semanticEnabled  bool
@@ -129,11 +131,13 @@ func (t *responseTimingTracker) mark(now time.Time, mark timingMark) {
 		if !t.ttftSet {
 			t.ttft = elapsed
 			t.ttftSet = true
+			t.live.Reasoning(elapsed)
 		}
 	case timingMarkTTFA:
 		if !t.ttfaSet {
 			t.ttfa = elapsed
 			t.ttfaSet = true
+			t.live.Answer(elapsed)
 		}
 	}
 }
@@ -332,6 +336,7 @@ func (t *responseTimingTracker) classifyLocked(payload []byte) {
 		}
 		t.ttft = elapsed
 		t.ttftSet = true
+		t.live.Reasoning(elapsed)
 	}
 	if assistant && !t.ttfaSet {
 		elapsed := now.Sub(t.started)
@@ -340,6 +345,7 @@ func (t *responseTimingTracker) classifyLocked(payload []byte) {
 		}
 		t.ttfa = elapsed
 		t.ttfaSet = true
+		t.live.Answer(elapsed)
 	}
 	if t.ttftSet && t.ttfaSet {
 		t.semanticDisabled = true

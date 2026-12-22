@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -24,6 +25,8 @@ type inFlightTracker struct {
 	oldestStarted  time.Time
 	byProvider     map[string]int64
 	inflightScopes map[*inFlightScope]time.Time
+	pending        map[*inFlightScope]struct{} // legacy Flow admission before the v8 scope
+	secrets        atomic.Value                // func(string) bool, replaced only on config reload
 }
 
 func newInFlightTracker() *inFlightTracker {
@@ -38,6 +41,7 @@ type inFlightScope struct {
 	tracker  *inFlightTracker
 	provider string
 	done     sync.Once
+	live     liveState
 }
 
 // setProvider updates the provider attribution of an in-flight scope without
@@ -99,18 +103,14 @@ func (t *inFlightTracker) recomputeOldestLocked() {
 	t.oldestStarted = oldest
 }
 
-// begin tracks a new execution. The returned scope must be ended exactly once.
-func (t *inFlightTracker) begin(provider string) *inFlightScope {
-	if t == nil {
-		return nil
-	}
-	scope := &inFlightScope{tracker: t, provider: provider}
+// begin publishes a fully initialized scope at the original v8 accounting boundary.
+func (t *inFlightTracker) begin(scope *inFlightScope) *inFlightScope {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
 	t.inflightScopes[scope] = now
 	t.count++
-	t.byProvider[provider]++
+	t.byProvider[scope.provider]++
 	if t.oldestStarted.IsZero() || now.Before(t.oldestStarted) {
 		t.oldestStarted = now
 	}
@@ -145,13 +145,13 @@ func (m *Manager) InFlightSnapshot() InFlightSnapshot {
 	return m.inFlightTracker.snapshot()
 }
 
-// beginInFlight starts tracking one local execution. The returned scope must be
-// ended exactly once; it is nil-safe and ends as a no-op in Home mode.
-func (m *Manager) beginInFlight(provider string) *inFlightScope {
+// beginLiveOperation starts one standalone operation. Home uses its own registry.
+func (m *Manager) beginLiveOperation(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, operation string) *inFlightScope {
 	if m == nil || m.inFlightTracker == nil || m.HomeEnabled() {
 		return nil
 	}
-	return m.inFlightTracker.begin(provider)
+	t := m.inFlightTracker
+	return t.begin(t.newLiveScope(ctx, req, opts, operation))
 }
 
 // wrapInFlightStreamResult extends an in-flight scope until the returned
@@ -188,6 +188,7 @@ func wrapInFlightStreamResult(result *cliproxyexecutor.StreamResult, scope *inFl
 				case <-ctx.Done():
 					forward = false
 				case out <- chunk:
+					scope.forwarded(len(chunk.Payload))
 				}
 			}
 		}

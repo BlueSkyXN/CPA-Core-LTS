@@ -33,6 +33,7 @@ func (s *Server) registerManagementRoutes() {
 	mgmt.Use(s.managementAvailabilityMiddleware(), s.mgmt.Middleware(), logging.SkipSuccessfulGetAccessLog())
 	{
 		mgmt.GET("/usage", usageCompression(), s.mgmt.GetUsageStatistics)
+		mgmt.GET("/live-requests", s.mgmt.GetLiveRequests)
 		mgmt.GET("/cache-diagnostics/capabilities", s.mgmt.GetCacheDiagnosticsCapabilities)
 		mgmt.GET("/cache-diagnostics/traces", s.mgmt.QueryCacheTraces)
 		mgmt.GET("/cache-diagnostics/requests/:id", s.mgmt.GetCacheDiagnostics)

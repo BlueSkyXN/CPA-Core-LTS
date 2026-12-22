@@ -264,6 +264,8 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 	}
 	cfg.ResourceAllowlists = rules
 	m.configureFlowControl(cfg)
+	// Build the live-view redaction index once per accepted configuration.
+	liveSecrets := cfg.ResourceNameIsSecret()
 	// Publish policy and invalidate old absolute deadlines atomically with
 	// respect to begin/MarkResult, preserving manager -> continuity lock order.
 	m.mu.Lock()
@@ -271,6 +273,9 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 	settingsChanged := codexRateLimitContinuitySettingsChanged(previous, cfg)
 	homeAliasTTLChanged := homeSessionAliasTTL(previous) != homeSessionAliasTTL(cfg)
 	oldCooldownStore := m.cooldownStore
+	if m.inFlightTracker != nil {
+		m.inFlightTracker.secrets.Store(liveSecrets)
+	}
 	m.runtimeConfig.Store(cfg)
 	m.lunaReserve = nil
 	if settingsChanged && m.codexRateLimitContinuity != nil {

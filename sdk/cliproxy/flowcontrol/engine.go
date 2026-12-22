@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/liveactivity"
 )
 
 // Error is deliberately request-scoped: local backpressure is not an upstream
@@ -203,6 +205,7 @@ func (e *Engine) acquireWork(ctx context.Context, request *Permit, d Identity, p
 	if (d.Stage != Request && d.Stage != Attempt) || len(d.Key) > 256 || len(d.Account) > 256 || len(d.Model) > 4096 || len(d.Provider) > 256 || len(d.Credential) > 256 || len(d.RequestID) > 128 {
 		return nil, &Error{Code: "flow_control_configuration"}
 	}
+	observed := liveactivity.QueueCounter(ctx)
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -278,6 +281,11 @@ func (e *Engine) acquireWork(ctx context.Context, request *Permit, d Identity, p
 		request.operation.waiting = true
 	}
 	e.queue = append(e.queue, w)
+	// Only an actual enqueue counts. Immediate grants and rejections skip it.
+	if observed != nil {
+		observed.Add(1)
+		defer observed.Add(-1)
+	}
 	e.queueBytes += payloadBytes
 	e.waited++
 	e.scheduleLocked(now)

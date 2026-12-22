@@ -531,7 +531,7 @@ func (m *Manager) withCodexClientRequest(ctx context.Context, isImage bool, chec
 // Manager.Execute wrapper in flow_control.go; upstream's plain Execute entry
 // is replaced by that flow-aware wrapper.
 func (m *Manager) executeRequestUncontrolled(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	scope := m.beginInFlight("")
+	scope := m.beginLiveOperation(ctx, req, opts, "execute")
 	defer func() { scope.end() }()
 	var errPreflight error
 	opts, errPreflight = m.preflightCodexClientMetadata(providers, req, opts)
@@ -547,6 +547,7 @@ func (m *Manager) executeRequestUncontrolled(ctx context.Context, providers []st
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = withPreDispatchSelection(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
+	scope.attachLiveDiagnostics(ctx)
 	ctx = m.withCodexRateLimitContinuityLifecycle(ctx)
 	ctx = withRequestRefusedAuths(ctx)
 	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
@@ -572,7 +573,7 @@ func (m *Manager) executeRequestUncontrolled(ctx context.Context, providers []st
 
 // It supports multiple providers for the same model and round-robins the starting provider per model.
 func (m *Manager) executeCountRequestUncontrolled(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	scope := m.beginInFlight("")
+	scope := m.beginLiveOperation(ctx, req, opts, "count")
 	defer func() { scope.end() }()
 	var errPreflight error
 	opts, errPreflight = m.preflightCodexClientMetadata(providers, req, opts)
@@ -589,6 +590,7 @@ func (m *Manager) executeCountRequestUncontrolled(ctx context.Context, providers
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = withPreDispatchSelection(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
+	scope.attachLiveDiagnostics(ctx)
 	ctx = withRequestRefusedAuths(ctx)
 	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
 	ctx = withAntigravityAttemptedModels(ctx)
@@ -669,6 +671,7 @@ func (m *Manager) executeCountRequestUncontrolled(ctx context.Context, providers
 		if !shouldRetry {
 			break
 		}
+		markLiveRetry(ctx)
 		if errWait := waitForCooldown(ctx, wait, maxWait); errWait != nil {
 			return cliproxyexecutor.Response{}, errWait
 		}
@@ -694,7 +697,7 @@ func (m *Manager) executeCountRequestUncontrolled(ctx context.Context, providers
 // ExecuteStream performs a streaming execution using the configured selector and executor.
 // It supports multiple providers for the same model and round-robins the starting provider per model.
 func (m *Manager) executeStreamRequestUncontrolled(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
-	scope := m.beginInFlight("")
+	scope := m.beginLiveOperation(ctx, req, opts, "stream")
 	defer func() {
 		if scope != nil {
 			result = wrapInFlightStreamResult(result, scope, ctx)
@@ -715,6 +718,7 @@ func (m *Manager) executeStreamRequestUncontrolled(ctx context.Context, provider
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = withPreDispatchSelection(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
+	scope.attachLiveDiagnostics(ctx)
 	ctx = withRequestRefusedAuths(ctx)
 	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
 	ctx = withAntigravityAttemptedModels(ctx)
