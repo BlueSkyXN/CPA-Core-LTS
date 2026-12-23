@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -18,13 +19,16 @@ PLUGIN = Path(__file__).resolve().parent
 ROOT = PLUGIN.parents[2]
 PLUGIN_ID = "cpa-provider-ollama-cloud"
 MODEL = "fixture:chat"
+ALIAS = "ollama-chat"
 OPENER = build_opener(ProxyHandler({}))
 
 
-def call(base, path, key, payload=None):
+def call(base, path, key, payload=None, *, method=None, revision=None):
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    if revision:
+        headers["If-Match"] = revision
     body = json.dumps(payload).encode() if payload is not None else None
-    with OPENER.open(Request(base + path, data=body, headers=headers), timeout=8) as response:
+    with OPENER.open(Request(base + path, data=body, headers=headers, method=method), timeout=8) as response:
         return response.read()
 
 
@@ -63,7 +67,7 @@ class Ollama(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/api/tags":
-            self.respond({"models": [{"name": MODEL, "model": MODEL}]})
+            self.respond({"models": [{"model": MODEL}, {"name": "fixture:default"}, {"model": "fixture:force"}]})
         elif not self.authorized():
             return
         elif self.path == "/api/balance":
@@ -89,7 +93,7 @@ class Ollama(BaseHTTPRequestHandler):
         use_tool = bool(body.get("tools"))
         message = {"role": "assistant", **({"tool_calls": [tool]} if use_tool else {"content": "hello"})}
         finish = "tool_calls" if use_tool else "stop"
-        base = {"id": "chatcmpl-fixture", "model": MODEL, "created": 1700000000}
+        base = {"id": "chatcmpl-fixture", "model": body["model"], "created": 1700000000}
         if body.get("stream"):
             if use_tool:
                 tool["index"] = 0
@@ -103,30 +107,74 @@ class Ollama(BaseHTTPRequestHandler):
                 "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}})
 
 
-def compare_chat(origin, proxy, upstream, client_key):
+def compare_chat(origin, proxy, upstream, client_key, proxy_model=MODEL, *, force_mapping=False):
     tool = {"type": "function", "function": {"name": "lookup",
             "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}
     for stream in (False, True):
         for with_tool in (False, True):
-            request = {"model": MODEL, "messages": [{"role": "user", "content": "fixture"}], "stream": stream}
+            request = {"messages": [{"role": "user", "content": "fixture"}], "stream": stream}
             if with_tool:
                 request["tools"] = [tool]
             results = []
-            for url, key in ((origin, upstream.account_key), (proxy, client_key)):
-                raw = call(url, "/v1/chat/completions", key, request)
+            for url, key, model in ((origin, upstream.account_key, MODEL), (proxy, client_key, proxy_model)):
+                raw = call(url, "/v1/chat/completions", key, {**request, "model": model})
+                expected_model = model if force_mapping else MODEL
                 if stream:
                     events = [line[5:].strip() for line in raw.splitlines() if line.startswith(b"data:")]
                     assert events[-1] == b"[DONE]"
                     chunks = [json.loads(event) for event in events[:-1]]
-                    results.append([(chunk["model"], chunk["choices"]) for chunk in chunks])
+                    assert chunks and all(chunk["model"] == expected_model for chunk in chunks)
+                    results.append([chunk["choices"] for chunk in chunks])
                 else:
                     completion = json.loads(raw)
+                    assert completion["model"] == expected_model
                     counts = [completion["usage"][name] for name in ("prompt_tokens", "completion_tokens", "total_tokens")]
-                    results.append((completion["model"], completion["choices"], counts))
+                    results.append((completion["choices"], counts))
             assert results[0] == results[1], "client-visible chat result differs"
             direct, proxied = upstream.received[-2:]
             for field in ("model", "messages", "tools"):
                 assert direct.get(field) == proxied.get(field), f"upstream {field} differs"
+
+
+def check_efforts(proxy, upstream, client, manager, replacement, local_alias, process):
+    expected = Counter()
+
+    def check(model, want, path="/v1/chat/completions", **fields):
+        payload = {"model": model, **fields}
+        if path == "/v1/responses":
+            payload["input"] = "fixture"
+        else:
+            payload["messages"] = [{"role": "user", "content": "fixture"}]
+        before = len(upstream.received)
+        call(proxy, path, client, payload)
+        assert len(upstream.received) == before + 1
+        sent = upstream.received[-1]
+        name = model.split("(")[0]
+        assert sent["model"] == (MODEL if name in (replacement, local_alias) else name)
+        levels = [value for value in (sent.get("reasoning_effort"), sent.get("reasoning", {}).get("effort"))
+                  if value is not None]
+        assert levels == [want], (path, model, levels, want)
+        expected[want] += 1
+
+    for effort in ("xhigh", "max"):
+        check(replacement, effort, reasoning_effort=effort)
+        check(local_alias, effort, reasoning_effort=effort, stream=True)
+        check(f"{replacement}({effort})", effort)
+        check(replacement, effort, "/v1/responses", reasoning={"effort": effort})
+        check(replacement, effort, "/v1/messages", max_tokens=256, output_config={"effort": effort})
+    check(replacement, "none", reasoning_effort="none")
+    check(replacement, "max", reasoning={"effort": "max"}, reasoning_effort="low")
+    check("fixture:default", "xhigh", stream=True)
+    check("fixture:default", "max", reasoning_effort="max")
+    check("fixture:force(xhigh)", "max", reasoning_effort="low")
+    check("fixture:force", "max", "/v1/responses", reasoning={"effort": "low"})
+
+    def recorded():
+        snapshot = json.loads(call(proxy, "/v0/management/usage", manager))["usage"]
+        actual = Counter(d["reasoning_effort"] for api in snapshot["apis"].values()
+                         for model in api["models"].values() for d in model["details"] if d.get("reasoning_effort"))
+        return actual == expected
+    until(recorded, process)
 
 
 def run(work, upstream):
@@ -153,6 +201,16 @@ remote-management:
   disable-control-panel: true
 api-keys: ["{client}"]
 usage-statistics-enabled: true
+reasoning-effort:
+  - {{models: ["fixture:default"], mode: default, effort: xhigh}}
+  - {{models: ["fixture:force"], mode: force, effort: max}}
+  - {{models: ["ollama-account"], mode: follow}}
+oauth-model-alias:
+  ollama-cloud:
+    - name: "{MODEL}"
+      alias: "{ALIAS}"
+      fork: true
+      force-mapping: true
 plugins:
   enabled: true
   dir: {json.dumps(str(plugins))}
@@ -175,27 +233,67 @@ plugins:
             assert plugin["logo"] == "data:image/svg+xml;base64," + logo
             call(proxy, "/v8/management/credentials?name=ollama-fixture.json", manager,
                  {"type": "ollama-cloud", "label": "Fixture", "api_key": upstream.account_key})
-            def model_visible():
-                return MODEL in [m["id"] for m in json.loads(call(proxy, "/v1/models", client))["data"]]
-            until(model_visible, process)
+
+            def model_ids():
+                return {m["id"] for m in json.loads(call(proxy, "/v1/models", client))["data"]}
+
+            until(lambda: MODEL in model_ids(), process)
+            assert ALIAS in model_ids(), "OAuth alias missing from the Ollama Cloud catalog"
             files = json.loads(call(proxy, "/v8/management/credentials", manager))["files"]
             account = next(f for f in files if f["name"] == "ollama-fixture.json")
             assert account["quota_plugin_id"] == PLUGIN_ID
+            assert account["account_type"] == "oauth"
             assert upstream.account_key not in json.dumps(account)
+            # The imported key has no refresh token. Bulk refresh should skip it.
+            refresh = json.loads(call(proxy, "/v8/management/credentials/refresh", manager, {"all": True}))
+            assert refresh["ok"] and not refresh["results"]
             quota = json.loads(call(proxy, f"/v8/management/plugins/{PLUGIN_ID}/quota", manager,
                                     {"auth_index": account["auth_index"]}))
             values = {metric["key"]: metric["value"] for metric in quota["summary"]}
             assert values["ollama_purchased_balance"] == 8 and values["ollama_requests_7d"] == 4
             assert quota["groups"][0]["buckets"][0]["remainingFraction"] == 0.5
             compare_chat(origin, proxy, upstream, client)
+            compare_chat(origin, proxy, upstream, client, ALIAS, force_mapping=True)
+
+            # Save a replacement alias through the same conditional PUT as the panel.
+            path = "/v8/management/config/oauth/model-alias"
+            headers = {"Authorization": f"Bearer {manager}"}
+            with OPENER.open(Request(proxy + path, headers=headers), timeout=8) as response:
+                revision = response.headers["ETag"]
+                aliases = json.load(response)
+            replacement = "ollama-replacement"
+            aliases["ollama-cloud"] = [{"name": MODEL, "alias": replacement}]
+            call(proxy, path, manager, aliases, method="PUT", revision=revision)
+            until(lambda: replacement in model_ids(), process)
+            assert {MODEL, ALIAS}.isdisjoint(model_ids())
+            compare_chat(origin, proxy, upstream, client, replacement)
+
+            local_alias = "ollama-account"
+            call(proxy, "/v8/management/credentials/fields", manager, {
+                "name": account["name"],
+                "model_aliases": [{"name": MODEL, "alias": local_alias, "force-mapping": True}],
+            }, method="PATCH")
+            until(lambda: local_alias in model_ids(), process)
+            compare_chat(origin, proxy, upstream, client, local_alias, force_mapping=True)
+
             def attributed_usage():
                 raw = call(proxy, "/v0/management/usage", manager)
                 assert upstream.account_key.encode() not in raw
-                return account["auth_index"].encode() in raw
+                details = [d for api in json.loads(raw)["usage"]["apis"].values()
+                           for model in api["models"].values() for d in model["details"]]
+                # Each name was used with and without tools, in both stream modes.
+                expected = {name: 4 for name in (MODEL, ALIAS, replacement, local_alias)}
+                if len(details) < sum(expected.values()):
+                    return False
+                assert Counter(d.get("alias") for d in details) == expected
+                assert all(d["auth_index"] == account["auth_index"] and d["source"] == account["name"]
+                           and d["upstream_model"] == MODEL and not d["failed"] for d in details)
+                return True
             until(attributed_usage, process)
+            check_efforts(proxy, upstream, client, manager, replacement, local_alias, process)
         finally:
             process.terminate()
-    print("PASS: credential upload, catalog, quota, account attribution and direct/CPA Chat with text, tools and SSE")
+    print("PASS: credentials, aliases, effort policies, quota, attribution, Chat, Responses, Messages, tools and SSE")
 
 
 if __name__ == "__main__":

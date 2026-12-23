@@ -2,7 +2,7 @@
 
 三家保持原有 Provider 身份 `qoder`、`codebuddy`、`copilot`，通过 CPA 的账号选择、模型注册、协议转换和 usage 链路执行。CodeBuddy（`0.2.6`）已经是原生 Go HTTP Provider；Qoder（`0.3.5`）从插件 0.3.0 起只支持 PAT 认证和原生 Go HTTP，不再包含 runner、Node、Qoder CLI/SDK 或 `sdk_cli` 兼容路径。中国区默认使用 COSY 签名推理；显式配置的 OpenAI 兼容 `direct_endpoint` 保留原有 Bearer 请求格式。Copilot（`0.3.5`）支持 GitHub OAuth device 登录与自备 `github_token` 两种认证，同为纯 Go 原生动态库。
 
-[Ollama Cloud](../../examples/plugin/ollama-cloud/README.md) 使用独立账号凭据和 Core 的 OpenAI 兼容执行器。
+[Ollama Cloud](../../examples/plugin/ollama-cloud/README.md) 使用独立账号凭据和 Core 的 OpenAI 兼容执行器。插件从 `0.1.3` 起按 `oauth` 参与路由，支持渠道别名 `oauth.model-alias.ollama-cloud` 和账号别名 `model_aliases`。已有账号继续使用原文件中的 `api_key`。升级时请检查按 `auth-kind: apikey` 筛选该渠道的流控和 Payload 规则。
 
 ## 配置与兼容
 
@@ -86,7 +86,7 @@ Codex Remote Compaction V2 支持非流式和 SSE 的 `compaction_trigger`，以
 | `cpa-provider-copilot` | `0.3.5` | 16 | 支持 Schema 16 的 Core |
 | `cpa-provider-qoder` | `0.3.5` | 16 | 支持 Schema 16 的 Core |
 | `cpa-provider-codebuddy` | `0.2.6` | 16 | 支持 Schema 16 的 Core |
-| `cpa-provider-ollama-cloud` | `0.1.2` | 16 | 支持 Schema 16 的 Core |
+| `cpa-provider-ollama-cloud` | `0.1.3` | 16 | 支持 Schema 16 的 Core |
 | `zcode-coding-plan` | `0.6.4` | 6 | 支持 Schema 6 和该插件所需宿主能力的 Core |
 
 支持动态库的 64 位宿主可加载 ABI 1 与 ABI 2，双入口插件优先使用 ABI 2。仅在入口不存在时选择 ABI 1。上述五个发行插件仍使用 ABI 1。四个随 SDK 构建的插件注册时声明 RPC Schema 16，分别更新补丁版本。ZCode 独立声明 Schema 6，沿用原版本。

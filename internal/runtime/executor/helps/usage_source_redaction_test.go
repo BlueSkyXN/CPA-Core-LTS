@@ -9,6 +9,32 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
+func TestUsageSourceForPluginWithOAuthRoutingAndStaticKey(t *testing.T) {
+	const file = "account.json"
+	for _, tc := range []struct{ backend, plugin, mode, want string }{
+		{cliproxyauth.AuthSourceFile, "true", "api_key", file},
+		{cliproxyauth.AuthSourceGit, "true", "api_key", file},
+		{cliproxyauth.AuthSourceObjectStore, "true", "api_key", file},
+		{cliproxyauth.AuthSourcePostgres, "true", "api_key", file},
+		{cliproxyauth.AuthSourceConfig, "true", "api_key", "client"},
+		{cliproxyauth.AuthSourceFile, "", "api_key", "client"},
+		{cliproxyauth.AuthSourceFile, "true", "oauth", "client"},
+	} {
+		auth := &cliproxyauth.Auth{
+			FileName: file,
+			Attributes: map[string]string{
+				cliproxyauth.AttributeAuthKind:      cliproxyauth.AuthKindOAuth,
+				cliproxyauth.AttributePluginOwned:   tc.plugin,
+				cliproxyauth.AttributeSourceBackend: tc.backend,
+				"auth_mode":                         tc.mode,
+			},
+		}
+		if got := resolveUsageSource(auth, "client"); got != tc.want {
+			t.Errorf("wrong source for backend=%s plugin=%s mode=%s", tc.backend, tc.plugin, tc.mode)
+		}
+	}
+}
+
 func TestResolveUsageSourceRedactsFileBackedAPIKey(t *testing.T) {
 	const secret = "sk-plugin-file-plaintext-secret"
 
