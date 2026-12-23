@@ -14,6 +14,12 @@ Starting with plugin `0.1.3`, select `ollama-cloud` under **Auth Files → OAuth
 
 Upgrade Core and the plugin together to keep usage attributed to the same credential file. Existing accounts still use the imported `api_key` without a browser login. CPA classifies these accounts as `oauth` for routing, so review any flow control or payload rules filtered by `auth-kind: apikey`.
 
+## Reasoning effort
+
+All models discovered from Ollama Cloud accept effort requests through CPA, including `xhigh` and `max`. Chat Completions accepts `reasoning_effort` or `reasoning.effort`. Responses uses `reasoning.effort` and Messages uses `output_config.effort`. A model suffix such as `(max)` takes precedence over request fields. [CPA effort rules](../../../docs/lts/reasoning-effort-policy.md) match the client-visible name, including aliases. A `force` rule overrides the suffix.
+
+Without an explicit setting or matching default, Ollama chooses the effort. Usage shows the outbound setting. [Ollama may map that setting to a different level](https://docs.ollama.com/api/openai-compatibility) depending on the model.
+
 ## Check the account
 
 Refresh the quota card to query the included and purchased balances and seven-day personal usage. Plans with session and weekly limits show their remaining percentages and reset times. Older plans may report only request counts. When the usage report is unavailable, the balance is still shown. Ollama aggregates personal usage across the user's keys. Team members share their balance. Detailed request events for this CPA instance remain available on the Usage page. [Ollama Cloud usage](https://docs.ollama.com/cloud/usage)

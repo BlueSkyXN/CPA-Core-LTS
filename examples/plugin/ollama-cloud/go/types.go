@@ -179,7 +179,12 @@ func cloudModels(call hostCall, callback string) (pluginapi.ModelResponse, error
 			continue
 		}
 		seen[name] = true
-		result.Models = append(result.Models, pluginapi.ModelInfo{ID: name, Name: name, DisplayName: name, Object: "model", OwnedBy: "ollama", Type: providerID})
+		// /api/tags does not describe effort levels. Let Ollama resolve them
+		// instead of treating missing metadata as a non-thinking model.
+		result.Models = append(result.Models, pluginapi.ModelInfo{
+			ID: name, Name: name, DisplayName: name, Object: "model",
+			OwnedBy: "ollama", Type: providerID, UserDefined: true,
+		})
 	}
 	return result, nil
 }

@@ -67,7 +67,7 @@ class Ollama(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/api/tags":
-            self.respond({"models": [{"name": MODEL, "model": MODEL}]})
+            self.respond({"models": [{"model": MODEL}, {"name": "fixture:default"}, {"model": "fixture:force"}]})
         elif not self.authorized():
             return
         elif self.path == "/api/balance":
@@ -93,7 +93,7 @@ class Ollama(BaseHTTPRequestHandler):
         use_tool = bool(body.get("tools"))
         message = {"role": "assistant", **({"tool_calls": [tool]} if use_tool else {"content": "hello"})}
         finish = "tool_calls" if use_tool else "stop"
-        base = {"id": "chatcmpl-fixture", "model": MODEL, "created": 1700000000}
+        base = {"id": "chatcmpl-fixture", "model": body["model"], "created": 1700000000}
         if body.get("stream"):
             if use_tool:
                 tool["index"] = 0
@@ -136,6 +136,47 @@ def compare_chat(origin, proxy, upstream, client_key, proxy_model=MODEL, *, forc
                 assert direct.get(field) == proxied.get(field), f"upstream {field} differs"
 
 
+def check_efforts(proxy, upstream, client, manager, replacement, local_alias, process):
+    expected = Counter()
+
+    def check(model, want, path="/v1/chat/completions", **fields):
+        payload = {"model": model, **fields}
+        if path == "/v1/responses":
+            payload["input"] = "fixture"
+        else:
+            payload["messages"] = [{"role": "user", "content": "fixture"}]
+        before = len(upstream.received)
+        call(proxy, path, client, payload)
+        assert len(upstream.received) == before + 1
+        sent = upstream.received[-1]
+        name = model.split("(")[0]
+        assert sent["model"] == (MODEL if name in (replacement, local_alias) else name)
+        levels = [value for value in (sent.get("reasoning_effort"), sent.get("reasoning", {}).get("effort"))
+                  if value is not None]
+        assert levels == [want], (path, model, levels, want)
+        expected[want] += 1
+
+    for effort in ("xhigh", "max"):
+        check(replacement, effort, reasoning_effort=effort)
+        check(local_alias, effort, reasoning_effort=effort, stream=True)
+        check(f"{replacement}({effort})", effort)
+        check(replacement, effort, "/v1/responses", reasoning={"effort": effort})
+        check(replacement, effort, "/v1/messages", max_tokens=256, output_config={"effort": effort})
+    check(replacement, "none", reasoning_effort="none")
+    check(replacement, "max", reasoning={"effort": "max"}, reasoning_effort="low")
+    check("fixture:default", "xhigh", stream=True)
+    check("fixture:default", "max", reasoning_effort="max")
+    check("fixture:force(xhigh)", "max", reasoning_effort="low")
+    check("fixture:force", "max", "/v1/responses", reasoning={"effort": "low"})
+
+    def recorded():
+        snapshot = json.loads(call(proxy, "/v0/management/usage", manager))["usage"]
+        actual = Counter(d["reasoning_effort"] for api in snapshot["apis"].values()
+                         for model in api["models"].values() for d in model["details"] if d.get("reasoning_effort"))
+        return actual == expected
+    until(recorded, process)
+
+
 def run(work, upstream):
     origin = f"http://127.0.0.1:{upstream.server_port}"
     ext = {"darwin": "dylib", "linux": "so"}[sys.platform]
@@ -160,6 +201,10 @@ remote-management:
   disable-control-panel: true
 api-keys: ["{client}"]
 usage-statistics-enabled: true
+reasoning-effort:
+  - {{models: ["fixture:default"], mode: default, effort: xhigh}}
+  - {{models: ["fixture:force"], mode: force, effort: max}}
+  - {{models: ["ollama-account"], mode: follow}}
 oauth-model-alias:
   ollama-cloud:
     - name: "{MODEL}"
@@ -245,9 +290,10 @@ plugins:
                            and d["upstream_model"] == MODEL and not d["failed"] for d in details)
                 return True
             until(attributed_usage, process)
+            check_efforts(proxy, upstream, client, manager, replacement, local_alias, process)
         finally:
             process.terminate()
-    print("PASS: credential upload, channel and account aliases, refresh, quota, usage and direct/CPA Chat with text, tools and SSE")
+    print("PASS: credentials, aliases, effort policies, quota, attribution, Chat, Responses, Messages, tools and SSE")
 
 
 if __name__ == "__main__":

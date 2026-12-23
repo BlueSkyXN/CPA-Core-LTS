@@ -1,14 +1,15 @@
 package helps
 
 import (
-	"github.com/MoeForge/moego/ojson"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 // RequestEffortPolicy selects by the client-requested, suffix-free model name.
@@ -99,6 +100,44 @@ func ApplyConfiguredRequestThinkingWithModelInfo(cfg *config.Config, body []byte
 	}
 	summary := translatedRequestSummaryConfig(body, req.Payload, original, req.Model, from, to)
 	return thinking.ApplyEffortPolicy(body, req.Payload, req.Model, from, to, provider, policy.Effort, policyModelInfo(req, provider, fallback), summary)
+}
+
+// ApplyOpenAICompatThinkingDoc keeps native compatibility providers on their
+// existing path. Ollama Cloud delegates effort support to its upstream catalog.
+func ApplyOpenAICompatThinkingDoc(cfg *config.Config, auth *coreauth.Auth, doc *ojson.Doc, req coreexecutor.Request, opts coreexecutor.Options, from, to, provider string, updatesChanged bool) error {
+	if provider != "ollama-cloud" || auth == nil || auth.Attributes[coreauth.AttributePluginOwned] != "true" || to != "openai" {
+		return ApplyRequestThinkingDoc(doc, req, opts, from, to, provider, updatesChanged)
+	}
+
+	// A replacement alias can hide the original ID from the registry. Never
+	// borrow a different provider's static limits for that upstream name.
+	info := &registry.ModelInfo{ID: thinking.ParseSuffix(req.Model).ModelName, UserDefined: true}
+	source := req.Payload
+	if len(source) == 0 {
+		source = opts.OriginalRequest
+	}
+	summary := translatedRequestSummaryConfigDoc(sdktranslator.Default(), doc, source, opts.OriginalRequest, req.Model, from, to)
+	if policy, active := RequestEffortOverride(cfg, req, opts); active {
+		out, err := thinking.ApplyEffortPolicy(doc.Bytes(), source, req.Model, from, to, provider, policy.Effort, info, summary)
+		if err != nil {
+			return err
+		}
+		*doc = *ojson.NewDoc(out)
+	} else {
+		// Ollama gives a nested Chat effort precedence over the flat spelling.
+		if effort := doc.Get("reasoning.effort"); from == "openai" && effort.Type == ojson.String && effort.Str != "" {
+			_ = doc.Set("reasoning_effort", effort.Str)
+		}
+		if err := thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, source, req.Model, from, to, provider, info, summary, updatesChanged); err != nil {
+			return err
+		}
+	}
+	if effort := doc.Get("reasoning_effort"); effort.Type == ojson.String && doc.Get("reasoning").IsObject() {
+		// Keep summary and any other nested fields without competing efforts.
+		_ = doc.Set("reasoning.effort", effort.Str)
+		_ = doc.Delete("reasoning_effort")
+	}
+	return nil
 }
 
 // ProtectConfiguredEffort is the final boundary shared by legacy executors and
