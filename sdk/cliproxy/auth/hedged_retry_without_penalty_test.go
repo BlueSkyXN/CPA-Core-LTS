@@ -1011,14 +1011,18 @@ func TestManagerExecute_HedgedRetryQualityPassThroughReturnsLongestAbnormal(t *t
 }
 
 func TestManagerExecute_HedgedRetryPassThroughIgnoresOrdinaryErrors(t *testing.T) {
+	// 本例比较同一轮的两个候选。零延迟定时器仍可能晚于第一路响应。
+	barrier := newHedgedRetryBarrier(2)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	executor := &hedgedRetryTestExecutor{
 		behaviors: map[string][]hedgedRetryBehavior{
 			"auth-a": {
 				{kind: "retry", payload: "trigger", usage: coreusage.Detail{InputTokens: 1, OutputTokens: 5, ReasoningTokens: 516, TotalTokens: 6}},
-				{kind: "rate_limit"},
+				{kind: "rate_limit", barrier: barrier},
 			},
 			"auth-b": {
-				{kind: "retry", payload: "abnormal", usage: coreusage.Detail{InputTokens: 1, OutputTokens: 50, ReasoningTokens: 516, TotalTokens: 51}},
+				{kind: "retry", barrier: barrier, payload: "abnormal", usage: coreusage.Detail{InputTokens: 1, OutputTokens: 50, ReasoningTokens: 516, TotalTokens: 51}},
 			},
 		},
 		maxRetries:        2,
@@ -1030,7 +1034,7 @@ func TestManagerExecute_HedgedRetryPassThroughIgnoresOrdinaryErrors(t *testing.T
 	manager, _ := newHedgedRetryTestManager(t, executor, "auth-a", "auth-b")
 	manager.SetRetryConfig(0, 0, 1)
 
-	resp, err := manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5.5"}, cliproxyexecutor.Options{})
+	resp, err := manager.Execute(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5.5"}, cliproxyexecutor.Options{})
 	if err != nil {
 		t.Fatalf("Execute error = %v, want abnormal pass-through", err)
 	}
