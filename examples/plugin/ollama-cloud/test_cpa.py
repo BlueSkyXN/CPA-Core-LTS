@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -18,13 +19,16 @@ PLUGIN = Path(__file__).resolve().parent
 ROOT = PLUGIN.parents[2]
 PLUGIN_ID = "cpa-provider-ollama-cloud"
 MODEL = "fixture:chat"
+ALIAS = "ollama-chat"
 OPENER = build_opener(ProxyHandler({}))
 
 
-def call(base, path, key, payload=None):
+def call(base, path, key, payload=None, *, method=None, revision=None):
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    if revision:
+        headers["If-Match"] = revision
     body = json.dumps(payload).encode() if payload is not None else None
-    with OPENER.open(Request(base + path, data=body, headers=headers), timeout=8) as response:
+    with OPENER.open(Request(base + path, data=body, headers=headers, method=method), timeout=8) as response:
         return response.read()
 
 
@@ -103,26 +107,29 @@ class Ollama(BaseHTTPRequestHandler):
                 "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}})
 
 
-def compare_chat(origin, proxy, upstream, client_key):
+def compare_chat(origin, proxy, upstream, client_key, proxy_model=MODEL, *, force_mapping=False):
     tool = {"type": "function", "function": {"name": "lookup",
             "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}
     for stream in (False, True):
         for with_tool in (False, True):
-            request = {"model": MODEL, "messages": [{"role": "user", "content": "fixture"}], "stream": stream}
+            request = {"messages": [{"role": "user", "content": "fixture"}], "stream": stream}
             if with_tool:
                 request["tools"] = [tool]
             results = []
-            for url, key in ((origin, upstream.account_key), (proxy, client_key)):
-                raw = call(url, "/v1/chat/completions", key, request)
+            for url, key, model in ((origin, upstream.account_key, MODEL), (proxy, client_key, proxy_model)):
+                raw = call(url, "/v1/chat/completions", key, {**request, "model": model})
+                expected_model = model if force_mapping else MODEL
                 if stream:
                     events = [line[5:].strip() for line in raw.splitlines() if line.startswith(b"data:")]
                     assert events[-1] == b"[DONE]"
                     chunks = [json.loads(event) for event in events[:-1]]
-                    results.append([(chunk["model"], chunk["choices"]) for chunk in chunks])
+                    assert chunks and all(chunk["model"] == expected_model for chunk in chunks)
+                    results.append([chunk["choices"] for chunk in chunks])
                 else:
                     completion = json.loads(raw)
+                    assert completion["model"] == expected_model
                     counts = [completion["usage"][name] for name in ("prompt_tokens", "completion_tokens", "total_tokens")]
-                    results.append((completion["model"], completion["choices"], counts))
+                    results.append((completion["choices"], counts))
             assert results[0] == results[1], "client-visible chat result differs"
             direct, proxied = upstream.received[-2:]
             for field in ("model", "messages", "tools"):
@@ -153,6 +160,12 @@ remote-management:
   disable-control-panel: true
 api-keys: ["{client}"]
 usage-statistics-enabled: true
+oauth-model-alias:
+  ollama-cloud:
+    - name: "{MODEL}"
+      alias: "{ALIAS}"
+      fork: true
+      force-mapping: true
 plugins:
   enabled: true
   dir: {json.dumps(str(plugins))}
@@ -175,27 +188,66 @@ plugins:
             assert plugin["logo"] == "data:image/svg+xml;base64," + logo
             call(proxy, "/v8/management/credentials?name=ollama-fixture.json", manager,
                  {"type": "ollama-cloud", "label": "Fixture", "api_key": upstream.account_key})
-            def model_visible():
-                return MODEL in [m["id"] for m in json.loads(call(proxy, "/v1/models", client))["data"]]
-            until(model_visible, process)
+
+            def model_ids():
+                return {m["id"] for m in json.loads(call(proxy, "/v1/models", client))["data"]}
+
+            until(lambda: MODEL in model_ids(), process)
+            assert ALIAS in model_ids(), "OAuth alias missing from the Ollama Cloud catalog"
             files = json.loads(call(proxy, "/v8/management/credentials", manager))["files"]
             account = next(f for f in files if f["name"] == "ollama-fixture.json")
             assert account["quota_plugin_id"] == PLUGIN_ID
+            assert account["account_type"] == "oauth"
             assert upstream.account_key not in json.dumps(account)
+            # The imported key has no refresh token. Bulk refresh should skip it.
+            refresh = json.loads(call(proxy, "/v8/management/credentials/refresh", manager, {"all": True}))
+            assert refresh["ok"] and not refresh["results"]
             quota = json.loads(call(proxy, f"/v8/management/plugins/{PLUGIN_ID}/quota", manager,
                                     {"auth_index": account["auth_index"]}))
             values = {metric["key"]: metric["value"] for metric in quota["summary"]}
             assert values["ollama_purchased_balance"] == 8 and values["ollama_requests_7d"] == 4
             assert quota["groups"][0]["buckets"][0]["remainingFraction"] == 0.5
             compare_chat(origin, proxy, upstream, client)
+            compare_chat(origin, proxy, upstream, client, ALIAS, force_mapping=True)
+
+            # Save a replacement alias through the same conditional PUT as the panel.
+            path = "/v8/management/config/oauth/model-alias"
+            headers = {"Authorization": f"Bearer {manager}"}
+            with OPENER.open(Request(proxy + path, headers=headers), timeout=8) as response:
+                revision = response.headers["ETag"]
+                aliases = json.load(response)
+            replacement = "ollama-replacement"
+            aliases["ollama-cloud"] = [{"name": MODEL, "alias": replacement}]
+            call(proxy, path, manager, aliases, method="PUT", revision=revision)
+            until(lambda: replacement in model_ids(), process)
+            assert {MODEL, ALIAS}.isdisjoint(model_ids())
+            compare_chat(origin, proxy, upstream, client, replacement)
+
+            local_alias = "ollama-account"
+            call(proxy, "/v8/management/credentials/fields", manager, {
+                "name": account["name"],
+                "model_aliases": [{"name": MODEL, "alias": local_alias, "force-mapping": True}],
+            }, method="PATCH")
+            until(lambda: local_alias in model_ids(), process)
+            compare_chat(origin, proxy, upstream, client, local_alias, force_mapping=True)
+
             def attributed_usage():
                 raw = call(proxy, "/v0/management/usage", manager)
                 assert upstream.account_key.encode() not in raw
-                return account["auth_index"].encode() in raw
+                details = [d for api in json.loads(raw)["usage"]["apis"].values()
+                           for model in api["models"].values() for d in model["details"]]
+                # Each name was used with and without tools, in both stream modes.
+                expected = {name: 4 for name in (MODEL, ALIAS, replacement, local_alias)}
+                if len(details) < sum(expected.values()):
+                    return False
+                assert Counter(d.get("alias") for d in details) == expected
+                assert all(d["auth_index"] == account["auth_index"] and d["source"] == account["name"]
+                           and d["upstream_model"] == MODEL and not d["failed"] for d in details)
+                return True
             until(attributed_usage, process)
         finally:
             process.terminate()
-    print("PASS: credential upload, catalog, quota, account attribution and direct/CPA Chat with text, tools and SSE")
+    print("PASS: credential upload, channel and account aliases, refresh, quota, usage and direct/CPA Chat with text, tools and SSE")
 
 
 if __name__ == "__main__":

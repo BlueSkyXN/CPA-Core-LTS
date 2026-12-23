@@ -8,6 +8,12 @@ Enable `cpa-provider-ollama-cloud` in a plugin-enabled Core. The [PAT provider i
 
 With an OpenAI client, use CPA's base URL and client key. Use the cloud model ID shown in the catalog. Chat, streaming and function tools follow the existing CPA Chat Completions path. Applications using the native `/api/chat` protocol connect to Ollama directly.
 
+## Model aliases
+
+Starting with plugin `0.1.3`, select `ollama-cloud` under **Auth Files → OAuth Model Aliases**. Enter the exact cloud model ID and the name your client should use. Enable `fork` to keep both names in the model list. By default, responses carry Ollama's original model ID. Enable `force-mapping` to return the alias instead. You can also set `model_aliases` on one credential.
+
+Upgrade Core and the plugin together to keep usage attributed to the same credential file. Existing accounts still use the imported `api_key` without a browser login. CPA classifies these accounts as `oauth` for routing, so review any flow control or payload rules filtered by `auth-kind: apikey`.
+
 ## Check the account
 
 Refresh the quota card to query the included and purchased balances and seven-day personal usage. Plans with session and weekly limits show their remaining percentages and reset times. Older plans may report only request counts. When the usage report is unavailable, the balance is still shown. Ollama aggregates personal usage across the user's keys. Team members share their balance. Detailed request events for this CPA instance remain available on the Usage page. [Ollama Cloud usage](https://docs.ollama.com/cloud/usage)

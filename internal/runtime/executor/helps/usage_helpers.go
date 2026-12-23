@@ -1465,7 +1465,16 @@ func AccessProviderFromContext(ctx context.Context) string {
 }
 
 func isFileBackedAPIKeyUsageAuth(auth *cliproxyauth.Auth) bool {
-	if auth == nil || auth.AuthKind() != cliproxyauth.AuthKindAPIKey || cliproxyauth.IsConfigAPIKeyAuth(auth) {
+	if auth == nil {
+		return false
+	}
+	// Plugins such as Ollama Cloud use OAuth model routing with a static
+	// upstream key. Keep the credential file as their usage source.
+	kind := auth.AuthKind()
+	pluginKey := kind == cliproxyauth.AuthKindOAuth &&
+		auth.Attributes[cliproxyauth.AttributePluginOwned] == "true" &&
+		auth.Attributes["auth_mode"] == "api_key"
+	if (kind != cliproxyauth.AuthKindAPIKey && !pluginKey) || auth.AuthSourceKind() == cliproxyauth.AuthSourceConfig {
 		return false
 	}
 	if strings.TrimSpace(auth.FileName) != "" {
