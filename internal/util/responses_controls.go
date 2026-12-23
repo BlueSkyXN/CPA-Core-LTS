@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/MoeForge/moego/ojson"
 )
 
 // ResponsesControls describes input controls whose meaning cannot be represented
@@ -24,7 +26,7 @@ type ResponsesControls struct {
 func InspectResponsesControls(body []byte) (ResponsesControls, error) {
 	var controls ResponsesControls
 	var request struct {
-		Input json.RawMessage `json:"input"`
+		Input responsesControlInput `json:"input"`
 		Tools []struct {
 			Type  string          `json:"type"`
 			Async json.RawMessage `json:"async"`
@@ -38,40 +40,51 @@ func InspectResponsesControls(body []byte) (ResponsesControls, error) {
 			controls.HasAsyncTools = true
 		}
 	}
-	input := bytes.TrimSpace(request.Input)
-	if len(input) == 0 || input[0] != '[' {
-		return controls, nil // string input is a valid Responses shorthand
+	inputControls := request.Input.controls
+	inputControls.HasAsyncTools = controls.HasAsyncTools
+	return inputControls, request.Input.err
+}
+
+// UnmarshalJSON 只在解码期间遍历输入。普通消息可能含多 MiB 的图片，
+// 无需为整个 input、每条消息和每个字段分别保留 RawMessage 副本。
+type responsesControlInput struct {
+	controls ResponsesControls
+	err      error
+}
+
+func (input *responsesControlInput) UnmarshalJSON(raw []byte) error {
+	value := ParseGJSONBytesNoCopy(raw)
+	*input = responsesControlInput{}
+	if value.IsArray() {
+		input.controls, input.err = InspectResponsesInputControls(value.Array())
 	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(input, &items); err != nil {
-		return controls, fmt.Errorf("invalid Responses input array")
-	}
+	return nil
+}
+
+// InspectResponsesInputControls 在已解析的输入上复用相邻更新和压缩边界校验。
+func InspectResponsesInputControls(items []ojson.Result) (ResponsesControls, error) {
+	var controls ResponsesControls
 	previousUpdate := false
-	for index, raw := range items {
-		// Inspect only the item discriminator; unrelated future item fields
-		// must not be coerced through a fixed message schema.
-		var item map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &item); err != nil {
-			previousUpdate = false
-			continue
-		}
-		var kind string
-		_ = json.Unmarshal(item["type"], &kind)
+	for index, value := range items {
+		kind := value.Get("type").String()
 		switch kind {
 		case "configuration_update":
 			controls.HasConfigurationUpdate = true
 			if previousUpdate {
 				return controls, fmt.Errorf("input[%d]: adjacent configuration_update items are not supported", index)
 			}
-			if rawReasoning, hasReasoning := item["reasoning"]; hasReasoning {
-				var reasoning struct {
-					Effort string `json:"effort"`
-				}
-				if err := json.Unmarshal(rawReasoning, &reasoning); err != nil || strings.TrimSpace(reasoning.Effort) == "" {
+			reasoning := value.Get("reasoning")
+			if reasoning.Exists() {
+				effort := reasoning.Get("effort")
+				if reasoning.Get("experimental.persistent.deadline").String() == "24h" && (!effort.Exists() || effort.Type == ojson.Null) {
+					// SDK Persistent 覆盖上一轮 effort。由 Codex 出口校验模型和 clock 工具。
+					controls.ConfigurationEffort = ""
+				} else if effort.Type != ojson.String || strings.TrimSpace(effort.String()) == "" {
 					return controls, fmt.Errorf("input[%d]: configuration_update requires a non-empty reasoning.effort string", index)
+				} else {
+					controls.ConfigurationEffort = strings.ToLower(strings.TrimSpace(effort.String()))
 				}
-				controls.ConfigurationEffort = strings.ToLower(strings.TrimSpace(reasoning.Effort))
-			} else if len(item) <= 1 {
+			} else if len(value.Map()) <= 1 {
 				return controls, fmt.Errorf("input[%d]: configuration_update requires a non-empty reasoning.effort string", index)
 			}
 		case "compaction_trigger":

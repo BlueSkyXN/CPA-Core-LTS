@@ -392,6 +392,10 @@ func clientMetadataCarriers(body []byte) ([]json.RawMessage, error) {
 	if len(body) == 0 {
 		return nil, nil
 	}
+	// 请求体可能携带大图片。只在能排除转义键名且 JSON 对象有效时跳过完整成员解码。
+	if raw := bytes.TrimSpace(body); len(raw) > 0 && raw[0] == '{' && !bytes.Contains(raw, []byte(`"client_metadata"`)) && !bytes.Contains(raw, []byte(`\u`)) && json.Valid(raw) {
+		return nil, nil
+	}
 	members, err := decodeJSONObjectMembers(body)
 	carriers := make([]json.RawMessage, 0, 1)
 	for _, member := range members {

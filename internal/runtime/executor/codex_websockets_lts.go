@@ -9,7 +9,6 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
-	multiagentv2 "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -318,26 +317,6 @@ func existingCodexWebsocketSessionConnection(sess *codexWebsocketSession, wanted
 		return codexWebsocketConnectionRef{}, nil
 	}
 	return connection, closer
-}
-
-func optimizeCodexWebsocketMultiAgentV2Doc(ctx context.Context, doc *ojson.Doc, headers http.Header, cfg *config.Config, auth *cliproxyauth.Auth, isCompat bool) ([]byte, bool, bool, error) {
-	multiAgentV2Conflict := helps.HasCodexMultiAgentV2NamespaceConflictDoc(doc)
-	body, optimizeMultiAgentV2, err := optimizeCodexMultiAgentV2Doc(ctx, doc, headers, cfg, auth, isCompat)
-	if err != nil {
-		return nil, false, false, err
-	}
-	return body, optimizeMultiAgentV2, multiAgentV2Conflict, nil
-}
-
-func prepareCodexWebsocketMultiAgentV2Doc(ctx context.Context, doc *ojson.Doc, headers http.Header, cfg *config.Config, auth *cliproxyauth.Auth, isCompat bool) ([]byte, multiagentv2.PlaintextToolProvenance, bool, bool, error) {
-	multiAgentV2Conflict := helps.HasCodexMultiAgentV2NamespaceConflictDoc(doc)
-	body, plaintextTools := multiagentv2.PreparePlaintextTools(ctx, headers, doc.Bytes(), cfg)
-	optimizedBody, optimizeMultiAgentV2, err := helps.OptimizeCodexMultiAgentV2RequestForAuth(ctx, headers, body, cfg, auth, isCompat)
-	if err != nil {
-		return nil, multiagentv2.PlaintextToolProvenance{}, false, false, err
-	}
-	*doc = *ojson.NewDoc(optimizedBody)
-	return doc.Bytes(), plaintextTools, optimizeMultiAgentV2, multiAgentV2Conflict, nil
 }
 
 func prepareCodexWebsocketPromptCacheDoc(ctx context.Context, from sdktranslator.Format, req cliproxyexecutor.Request, doc *ojson.Doc, headers http.Header, affinityActive bool, nativeAPI bool) (codexCacheBase, http.Header, error) {

@@ -13,6 +13,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -46,16 +48,25 @@ func (e *CodexExecutor) prepareCodexAffinityRequest(ctx context.Context, auth *c
 	return req, false
 }
 
-func optimizeCodexMultiAgentV2Doc(ctx context.Context, doc *ojson.Doc, headers http.Header, cfg *config.Config, auth *cliproxyauth.Auth, isCompat bool) ([]byte, bool, error) {
-	if doc == nil {
-		return nil, false, nil
+func optimizeCodexMultiAgentV2Doc(ctx context.Context, doc *ojson.Doc, items []ojson.Result, headers http.Header, cfg *config.Config, auth *cliproxyauth.Auth, isCompat bool) ([]ojson.Result, bool, error) {
+	items, optimized := helps.OptimizeCodexMultiAgentV2RequestForAuthDocWithItems(doc, items, ctx, headers, cfg, auth, isCompat)
+	if isCompat {
+		if err := translatorcommon.RejectUnconvertedAgentMessages(doc.Bytes()); err != nil {
+			return nil, false, err
+		}
 	}
-	optimizedBody, optimizeMultiAgentV2, err := helps.OptimizeCodexMultiAgentV2RequestForAuth(ctx, headers, doc.Bytes(), cfg, auth, isCompat)
-	if err != nil {
-		return nil, false, err
+	return items, optimized, nil
+}
+
+func normalizeCodexWireEffortDoc(doc *ojson.Doc, model string) error {
+	if !strings.EqualFold(strings.TrimSpace(doc.Get("reasoning.effort").String()), string(thinking.LevelUltra)) {
+		return nil
 	}
-	*doc = *ojson.NewDoc(optimizedBody)
-	return doc.Bytes(), optimizeMultiAgentV2, nil
+	body, err := thinking.NormalizeCodexReasoningEffortForWire(doc.Bytes(), model)
+	if err == nil {
+		*doc = *ojson.NewDoc(body)
+	}
+	return err
 }
 
 type codexModelHeaderProfile struct {

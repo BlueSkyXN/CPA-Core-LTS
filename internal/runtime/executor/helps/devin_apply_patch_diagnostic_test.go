@@ -80,7 +80,7 @@ func TestDevinApplyPatchDiagnosticsControlCharacterReasons(t *testing.T) {
 		`decode apply_patch input value: invalid character 'x' in string`,
 		`decode apply_patch input value: invalid character 'secret' in string`,
 	} {
-		if got := devinPatchReasonCode(reason); got != "other" {
+		if got := applyPatchReasonCode(reason); got != "other" {
 			t.Errorf("reason %q classified as %q", reason, got)
 		}
 	}
@@ -318,7 +318,7 @@ func TestDevinPatchDiagnosticClassifiesCurrentJSONDecoderError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected invalid control character")
 	}
-	if got := devinPatchReasonCode("decode apply_patch input value: " + err.Error()); got != "invalid control character in apply_patch input" {
+	if got := applyPatchReasonCode("decode apply_patch input value: " + err.Error()); got != "invalid control character in apply_patch input" {
 		t.Fatalf("decoder error classified as %q", got)
 	}
 }

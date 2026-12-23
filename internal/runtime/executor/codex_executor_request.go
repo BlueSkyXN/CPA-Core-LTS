@@ -82,6 +82,50 @@ func translateCodexRequestPairWithUpdateIntentContext(ctx context.Context, from,
 	return originalTranslated, body, changed, err
 }
 
+func translateCodexRequestPairDocWithUpdateIntentContext(ctx context.Context, from, to sdktranslator.Format, model string, originalPayload, payload []byte, stream bool, preserveEmptyThinkingBlocks ...bool) ([]byte, *ojson.Doc, []ojson.Result, bool, error) {
+	isCompat := len(preserveEmptyThinkingBlocks) > 0 && preserveEmptyThinkingBlocks[0]
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	translateDoc := func(raw []byte) (*ojson.Doc, []ojson.Result, bool, error) {
+		if to == sdktranslator.FormatCodex && ojson.ValidBytes(raw) {
+			if err := util.ValidateCodexResponsesControls(raw); err != nil {
+				return nil, nil, false, err
+			}
+		}
+		if isCompat && from == sdktranslator.FormatClaude && to == sdktranslator.FormatCodex {
+			body, err := helps.TranslateRequestReturningError(ctx, nil, nil, from, to, model, raw, stream, true)
+			return ojson.NewDoc(body), nil, false, err
+		}
+		translated := sdktranslator.TranslateRequestEnvelopeDoc(ctx, from, to, sdktranslator.RequestEnvelope{Format: from, Model: model, Stream: stream, Body: raw})
+		if ref := diagnostics.FromContext(ctx); ref != nil && translated.Err == nil && translated.Doc != nil {
+			diagnostics.ObserveTransform(ref, "request_translation:"+from.String()+"->"+to.String(), raw, translated.Doc.Bytes())
+		}
+		return translated.Doc, translated.InputItems, translated.ConfigurationUpdatesChanged, translated.Err
+	}
+	if len(originalPayload) == 0 {
+		doc, inputItems, changed, err := translateDoc(payload)
+		return nil, doc, inputItems, changed, err
+	}
+	if bytes.Equal(originalPayload, payload) {
+		doc, inputItems, changed, err := translateDoc(payload)
+		if err != nil || doc == nil {
+			return nil, doc, inputItems, changed, err
+		}
+		// Snapshot the translated bytes before subsequent executor mutations alter doc in place.
+		return doc.Bytes(), doc, inputItems, changed, nil
+	}
+	var originalTranslated []byte
+	if isCompat && from == sdktranslator.FormatClaude && to == sdktranslator.FormatCodex {
+		originalTranslated, _ = helps.TranslateRequestReturningError(ctx, nil, nil, from, to, model, originalPayload, stream, true)
+	} else {
+		originalEnv := sdktranslator.TranslateRequestEnvelope(ctx, from, to, sdktranslator.RequestEnvelope{Format: from, Model: model, Stream: stream, Body: originalPayload})
+		originalTranslated = originalEnv.Body
+	}
+	doc, inputItems, changed, err := translateDoc(payload)
+	return originalTranslated, doc, inputItems, changed, err
+}
+
 // codexMinOutputTokens is the smallest integer max_output_tokens value the ChatGPT
 // Codex backend accepts; smaller integers are rejected with invalid_request_error.
 const codexMinOutputTokens = 16
@@ -91,17 +135,20 @@ const codexMinOutputTokens = 16
 // that should preserve the full official OpenAI ResponseIncludable set in
 // addition to Codex's opt-in output.encrypted_content.
 func shouldPreserveFullCodexOpenAIInclude(ctx context.Context, auth *cliproxyauth.Auth, baseURL string, headers http.Header) bool {
-	if !codexUseSIWCForRequest(ctx, auth, headers) && !codexAuthUsesAPIKey(auth) {
-		return false
-	}
-	return !helps.IsChatGPTCodexBackendBaseURL(baseURL)
+	return !codexTargetsChatGPTBackend(ctx, auth, baseURL, headers)
+}
+
+// Codex OAuth uses the Codex dialect even with a custom proxy. API keys
+// and SIWC normally use the public Responses API.
+func codexTargetsChatGPTBackend(ctx context.Context, auth *cliproxyauth.Auth, baseURL string, headers http.Header) bool {
+	return (!codexUseSIWCForRequest(ctx, auth, headers) && !codexAuthUsesAPIKey(auth)) || helps.IsChatGPTCodexBackendBaseURL(baseURL)
 }
 
 // shouldNormalizeCodexInputAudioToDataURL reports whether the target Codex
 // upstream is the ChatGPT Codex backend, which expects input_audio content
 // parts to use a sibling audio_url data URL instead of a nested input_audio object.
 func shouldNormalizeCodexInputAudioToDataURL(ctx context.Context, auth *cliproxyauth.Auth, baseURL string, headers http.Header) bool {
-	return !shouldPreserveFullCodexOpenAIInclude(ctx, auth, baseURL, headers)
+	return codexTargetsChatGPTBackend(ctx, auth, baseURL, headers)
 }
 
 // normalizeCodexOutputBudgetDoc raises small positive integer output budgets to the
@@ -204,11 +251,16 @@ func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Form
 }
 
 func (e *CodexExecutor) cacheHelperWithInputItems(ctx context.Context, from sdktranslator.Format, url string, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, userPayload []byte, rawJSON []byte, inputItems []ojson.Result, headerSets ...http.Header) (*http.Request, []byte, codexIdentityConfuseState, error) {
+	return e.cacheHelperLTSWithDoc(ctx, from, url, auth, req, userPayload, ojson.NewDoc(rawJSON), inputItems, headerSets...)
+}
+
+func (e *CodexExecutor) cacheHelperLTSWithDoc(ctx context.Context, from sdktranslator.Format, url string, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, userPayload []byte, doc *ojson.Doc, inputItems []ojson.Result, headerSets ...http.Header) (*http.Request, []byte, codexIdentityConfuseState, error) {
 	var headers http.Header
 	if len(headerSets) > 0 {
 		headers = headerSets[0]
 	}
 	if nativeOpenAIResponses(auth, url) {
+		rawJSON := doc.Bytes()
 		// 原厂 API key 保留显式缓存意图；不能从会话 metadata 自动补 PCK，
 		// 也不能套用订阅后端的身份改写或删字段规则。
 		body := helps.FinalizePayload(ctx, rawJSON)
@@ -223,7 +275,7 @@ func (e *CodexExecutor) cacheHelperWithInputItems(ctx context.Context, from sdkt
 	}
 	if strings.HasSuffix(url, "/responses") && (codexAffinityEnabled(e.cfg, auth) || e.hasFrozenAffinity(ctx, auth, req)) {
 		headers = codexAffinityHeaders(ctx, headers)
-		base, body, err := oauthCacheBase(ctx, from, req, rawJSON, headers)
+		base, body, err := oauthCacheBase(ctx, from, req, doc.Bytes(), headers)
 		if err != nil {
 			return nil, nil, codexIdentityConfuseState{}, err
 		}
@@ -255,7 +307,6 @@ func (e *CodexExecutor) cacheHelperWithInputItems(ctx context.Context, from sdkt
 		}
 		return request, body, state, nil
 	}
-	doc := ojson.NewDoc(rawJSON)
 	cacheID, headerOnly, errCache := codexPromptCacheID(ctx, from, req, doc, headers)
 	if errCache != nil {
 		return nil, nil, codexIdentityConfuseState{}, errCache
@@ -264,7 +315,7 @@ func (e *CodexExecutor) cacheHelperWithInputItems(ctx context.Context, from sdkt
 		helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", cacheID)
 	}
 	sanitizeCodexCacheInputIDs(doc, inputItems)
-	rawJSON = doc.Bytes()
+	rawJSON := doc.Bytes()
 	var errWire error
 	rawJSON, errWire = finalizeCodexPayloadForWire(ctx, rawJSON, req.Model)
 	if errWire != nil {
@@ -761,17 +812,24 @@ func applyCodexSIWCRequestBodyRules(body []byte, hasExplicitInstructions bool, o
 }
 
 func applyCodexSIWCRequestBodyRulesDoc(doc *ojson.Doc, hasExplicitInstructions bool, opts ...cliproxyexecutor.Options) bool {
+	_, changed := applyCodexSIWCRequestBodyRulesDocWithItems(doc, nil, hasExplicitInstructions, opts...)
+	return changed
+}
+
+func applyCodexSIWCRequestBodyRulesDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, hasExplicitInstructions bool, opts ...cliproxyexecutor.Options) ([]ojson.Result, bool) {
 	if doc == nil {
-		return false
+		return inputItems, false
 	}
 	changed := helps.SetBoolIfDifferentDoc(doc, "store", false)
 	if helps.SetBoolIfDifferentDoc(doc, "stream", true) {
 		changed = true
 	}
-	if stripCodexSIWCUnsupportedFieldsDoc(doc, hasExplicitInstructions, opts...) {
+	var stripped bool
+	inputItems, stripped = stripCodexSIWCUnsupportedFieldsDocWithItems(doc, inputItems, hasExplicitInstructions, opts...)
+	if stripped {
 		changed = true
 	}
-	return changed
+	return inputItems, changed
 }
 
 func applyCodexSIWCWebsocketBodyRules(body []byte, hasExplicitInstructions bool, opts ...cliproxyexecutor.Options) []byte {
@@ -783,8 +841,13 @@ func applyCodexSIWCWebsocketBodyRules(body []byte, hasExplicitInstructions bool,
 }
 
 func applyCodexSIWCWebsocketBodyRulesDoc(doc *ojson.Doc, hasExplicitInstructions bool, opts ...cliproxyexecutor.Options) bool {
+	_, changed := applyCodexSIWCWebsocketBodyRulesDocWithItems(doc, nil, hasExplicitInstructions, opts...)
+	return changed
+}
+
+func applyCodexSIWCWebsocketBodyRulesDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, hasExplicitInstructions bool, opts ...cliproxyexecutor.Options) ([]ojson.Result, bool) {
 	if doc == nil {
-		return false
+		return inputItems, false
 	}
 	changed := helps.SetBoolIfDifferentDoc(doc, "store", false)
 	if doc.Delete("stream") == nil {
@@ -793,10 +856,12 @@ func applyCodexSIWCWebsocketBodyRulesDoc(doc *ojson.Doc, hasExplicitInstructions
 	if doc.Delete("background") == nil {
 		changed = true
 	}
-	if stripCodexSIWCUnsupportedFieldsDoc(doc, hasExplicitInstructions, opts...) {
+	var stripped bool
+	inputItems, stripped = stripCodexSIWCUnsupportedFieldsDocWithItems(doc, inputItems, hasExplicitInstructions, opts...)
+	if stripped {
 		changed = true
 	}
-	return changed
+	return inputItems, changed
 }
 
 func applyCodexSIWCCompactBodyRules(body []byte, hasExplicitInstructions bool, opts ...cliproxyexecutor.Options) []byte {
@@ -808,8 +873,13 @@ func applyCodexSIWCCompactBodyRules(body []byte, hasExplicitInstructions bool, o
 }
 
 func applyCodexSIWCCompactBodyRulesDoc(doc *ojson.Doc, hasExplicitInstructions bool, opts ...cliproxyexecutor.Options) bool {
+	_, changed := applyCodexSIWCCompactBodyRulesDocWithItems(doc, nil, hasExplicitInstructions, opts...)
+	return changed
+}
+
+func applyCodexSIWCCompactBodyRulesDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, hasExplicitInstructions bool, opts ...cliproxyexecutor.Options) ([]ojson.Result, bool) {
 	if doc == nil {
-		return false
+		return inputItems, false
 	}
 	changed := false
 	if doc.Delete("stream") == nil {
@@ -818,10 +888,12 @@ func applyCodexSIWCCompactBodyRulesDoc(doc *ojson.Doc, hasExplicitInstructions b
 	if doc.Delete("store") == nil {
 		changed = true
 	}
-	if stripCodexSIWCUnsupportedFieldsDoc(doc, hasExplicitInstructions, opts...) {
+	var stripped bool
+	inputItems, stripped = stripCodexSIWCUnsupportedFieldsDocWithItems(doc, inputItems, hasExplicitInstructions, opts...)
+	if stripped {
 		changed = true
 	}
-	return changed
+	return inputItems, changed
 }
 
 func stripCodexSIWCUnsupportedFields(body []byte, hasExplicitInstructions bool, opts ...cliproxyexecutor.Options) []byte {
@@ -833,15 +905,20 @@ func stripCodexSIWCUnsupportedFields(body []byte, hasExplicitInstructions bool, 
 }
 
 func stripCodexSIWCUnsupportedFieldsDoc(doc *ojson.Doc, hasExplicitInstructions bool, opts ...cliproxyexecutor.Options) bool {
+	_, changed := stripCodexSIWCUnsupportedFieldsDocWithItems(doc, nil, hasExplicitInstructions, opts...)
+	return changed
+}
+
+func stripCodexSIWCUnsupportedFieldsDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, hasExplicitInstructions bool, opts ...cliproxyexecutor.Options) ([]ojson.Result, bool) {
 	if doc == nil {
-		return false
+		return inputItems, false
 	}
 	// SIWC subscriptions reject configuration_update input items, so degrade
 	// them to the classic top-level reasoning.effort and accept the cache loss.
 	// An explicit model thinking suffix is an operator override: the thinking
 	// layer has already resolved it into the top-level effort, so only the
 	// unsupported items are removed in that case.
-	thinking.CollapseConfigurationUpdatesDoc(doc, len(opts) > 0 && opts[0].KeepTopLevelEffort)
+	inputItems = thinking.CollapseConfigurationUpdatesDocWithItems(doc, inputItems, len(opts) > 0 && opts[0].KeepTopLevelEffort)
 	_ = doc.Delete("prompt_cache_retention")
 	_ = doc.Delete("prompt_cache_options")
 	_ = doc.Delete("max_completion_tokens")
@@ -851,7 +928,7 @@ func stripCodexSIWCUnsupportedFieldsDoc(doc *ojson.Doc, hasExplicitInstructions 
 			_ = doc.Delete("instructions")
 		}
 	}
-	return true
+	return inputItems, true
 }
 
 func applyCodexHeadersFromSources(r *http.Request, auth *cliproxyauth.Auth, token string, stream bool, cfg *config.Config, ginHeaders http.Header) {
@@ -1075,54 +1152,93 @@ func ensureWebSearchToolForHistory(body []byte, headers http.Header) []byte {
 }
 
 func ensureWebSearchToolForHistoryDoc(doc *ojson.Doc, headers http.Header) bool {
+	_, changed := ensureWebSearchToolForHistoryDocWithItems(doc, nil, headers)
+	return changed
+}
+
+func ensureWebSearchToolForHistoryDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, headers http.Header) ([]ojson.Result, bool) {
 	if doc == nil {
-		return false
-	}
-	input := doc.Get("input")
-	if !input.IsArray() || !strings.Contains(input.Raw, "web_search_call") {
-		return false
+		return inputItems, false
 	}
 	hasWebSearchCall := false
-	input.ForEach(func(_, item ojson.Result) bool {
-		if strings.TrimSpace(item.Get("type").String()) == "web_search_call" {
-			hasWebSearchCall = true
-			return false
+	var fallbackInput ojson.Result
+	if inputItems != nil {
+		// Match the uncached path's whole-input literal pre-screen before per-item decoding.
+		hasLiteral := false
+		for _, item := range inputItems {
+			if strings.Contains(item.Raw, "web_search_call") {
+				hasLiteral = true
+				break
+			}
 		}
-		return true
-	})
+		if !hasLiteral {
+			return inputItems, false
+		}
+		for _, item := range inputItems {
+			if strings.TrimSpace(item.Get("type").String()) == "web_search_call" {
+				hasWebSearchCall = true
+				break
+			}
+		}
+	} else {
+		fallbackInput = doc.Get("input")
+		if !fallbackInput.IsArray() || !strings.Contains(fallbackInput.Raw, "web_search_call") {
+			return nil, false
+		}
+		fallbackInput.ForEach(func(_, item ojson.Result) bool {
+			if strings.TrimSpace(item.Get("type").String()) == "web_search_call" {
+				hasWebSearchCall = true
+				return false
+			}
+			return true
+		})
+	}
 	if !hasWebSearchCall {
-		return false
+		return inputItems, false
 	}
 
 	tools := doc.Get("tools")
 	if tools.IsArray() {
 		for _, t := range tools.Array() {
 			if isCodexWebSearchToolType(t.Get("type").String()) {
-				return false
+				return inputItems, false
 			}
 		}
 	}
 
 	if isCodexResponsesLiteRequestDoc(doc, headers) {
-		items := input.Array()
+		items := inputItems
+		if items == nil {
+			items = fallbackInput.Array()
+		}
 		var dropIndices []int
 		for idx, item := range items {
 			if strings.TrimSpace(item.Get("type").String()) == "web_search_call" {
 				dropIndices = append(dropIndices, idx)
 			}
 		}
+		if len(dropIndices) == 0 {
+			return inputItems, false
+		}
+		if inputItems == nil {
+			inputItems = items
+		}
 		for i := len(dropIndices) - 1; i >= 0; i-- {
-			if errDel := doc.Delete("input." + strconv.Itoa(dropIndices[i])); errDel != nil {
-				return false
+			idx := dropIndices[i]
+			if errDel := doc.Delete("input." + strconv.Itoa(idx)); errDel != nil {
+				return nil, false
+			}
+			if idx >= 0 && idx < len(inputItems) {
+				inputItems = append(inputItems[:idx], inputItems[idx+1:]...)
 			}
 		}
-		return len(dropIndices) > 0
+		return inputItems, true
 	}
 
 	if !tools.Exists() || !tools.IsArray() {
-		return doc.SetRawBytes("tools", webSearchToolArrayJSON) == nil
+		return inputItems, doc.SetRawBytes("tools", webSearchToolArrayJSON) == nil
 	}
-	return doc.SetRawBytes("tools.-1", webSearchToolJSON) == nil
+	return inputItems, doc.SetRawBytes("tools.-1", webSearchToolJSON) == nil
 }
 
 func isCodexFreePlanAuth(auth *cliproxyauth.Auth) bool {
@@ -1200,6 +1316,10 @@ func appendImageGenerationToolDoc(doc *ojson.Doc) bool {
 }
 
 func ensureImageGenerationToolDoc(doc *ojson.Doc, baseModel string, auth *cliproxyauth.Auth, headers http.Header) bool {
+	return ensureImageGenerationToolDocWithItems(doc, nil, baseModel, auth, headers)
+}
+
+func ensureImageGenerationToolDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, baseModel string, auth *cliproxyauth.Auth, headers http.Header) bool {
 	if doc == nil || isCodexFreePlanAuth(auth) || codexToolsAlreadyContainImageGenDoc(doc) {
 		return false
 	}
@@ -1214,7 +1334,7 @@ func ensureImageGenerationToolDoc(doc *ojson.Doc, baseModel string, auth *clipro
 	if isCodexResponsesLiteRequestForAuthDoc(doc, modelName, auth, headers) {
 		return false
 	}
-	if isCodexResponsesLiteModel(modelName) && codexRequestHasReasoningForHostedImageDoc(doc, baseModel) {
+	if isCodexResponsesLiteModel(modelName) && helps.CodexRequestHasReasoningForHostedImageDocWithItems(doc, inputItems, baseModel) {
 		return false
 	}
 	return appendImageGenerationToolDoc(doc)
@@ -1238,15 +1358,21 @@ func resolveCodexGPTImage2BaseModel(cfg *config.Config) string {
 // hosted image_generation tool on Codex /responses (which binds to
 // gpt-image-2-codex and rejects the complexity parameter).
 func normalizeCodexImageGenerationToolsDoc(doc *ojson.Doc) bool {
+	_, changed := normalizeCodexImageGenerationToolsDocWithItems(doc, nil)
+	return changed
+}
+
+func normalizeCodexImageGenerationToolsDocWithItems(doc *ojson.Doc, inputItems []ojson.Result) ([]ojson.Result, bool) {
 	if doc == nil {
-		return false
+		return inputItems, false
 	}
 	changed := false
-	stripAtPath := func(toolsPath string) {
+	stripAtPath := func(toolsPath string) bool {
 		tools := doc.Get(toolsPath)
 		if !tools.IsArray() {
-			return
+			return false
 		}
+		localChanged := false
 		for idx, tool := range tools.Array() {
 			if strings.TrimSpace(tool.Get("type").String()) != "image_generation" {
 				continue
@@ -1254,21 +1380,45 @@ func normalizeCodexImageGenerationToolsDoc(doc *ojson.Doc) bool {
 			if tool.Get("complexity").Exists() {
 				if doc.Delete(fmt.Sprintf("%s.%d.complexity", toolsPath, idx)) == nil {
 					changed = true
+					localChanged = true
 				}
 			}
 		}
+		return localChanged
 	}
 	stripAtPath("tools")
-	input := doc.Get("input")
-	if input.IsArray() && (strings.Contains(input.Raw, "additional_tools") || strings.Contains(input.Raw, "\\u")) {
-		for idx, item := range input.Array() {
+	if inputItems != nil {
+		for idx, item := range inputItems {
+			if !strings.Contains(item.Raw, "additional_tools") && !strings.Contains(item.Raw, "\\u") {
+				continue
+			}
 			if strings.TrimSpace(item.Get("type").String()) != "additional_tools" {
 				continue
 			}
-			stripAtPath(fmt.Sprintf("input.%d.tools", idx))
+			if stripAtPath(fmt.Sprintf("input.%d.tools", idx)) {
+				inputItems[idx] = doc.Get("input." + strconv.Itoa(idx))
+			}
+		}
+		return inputItems, changed
+	}
+	input := doc.Get("input")
+	if input.IsArray() && (strings.Contains(input.Raw, "additional_tools") || strings.Contains(input.Raw, "\\u")) {
+		items := input.Array()
+		inputMutated := false
+		for idx, item := range items {
+			if strings.TrimSpace(item.Get("type").String()) != "additional_tools" {
+				continue
+			}
+			if stripAtPath(fmt.Sprintf("input.%d.tools", idx)) {
+				items[idx] = doc.Get("input." + strconv.Itoa(idx))
+				inputMutated = true
+			}
+		}
+		if inputMutated {
+			return items, changed
 		}
 	}
-	return changed
+	return nil, changed
 }
 
 func normalizeCodexParallelToolCalls(body []byte, headers http.Header) []byte {
