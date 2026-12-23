@@ -949,12 +949,7 @@ func warnUnrecognizedV8Section(section string) {
 	log.Warn(msg)
 }
 
-func commentUnknownV8Sections(root *yaml.Node) ([]ArchivedV8Section, error) {
-	warned, err := commentUnknownV8Fields(root, root, v8AllowedRoots(), "")
-	if err != nil {
-		return nil, err
-	}
-
+func v8SectionChildren() map[string]map[string]bool {
 	children := make(map[string]map[string]bool)
 	for _, path := range append(append([]configPath(nil), v8Paths...), v8StructPaths...) {
 		parts := strings.Split(path.current, ".")
@@ -999,6 +994,15 @@ func commentUnknownV8Sections(root *yaml.Node) ([]ArchivedV8Section, error) {
 		}
 	}
 	includeNative(reflect.TypeOf(Config{}), "")
+	return children
+}
+
+func commentUnknownV8Sections(root *yaml.Node) ([]ArchivedV8Section, error) {
+	warned, err := commentUnknownV8Fields(root, root, v8AllowedRoots(), "")
+	if err != nil {
+		return nil, err
+	}
+	children := v8SectionChildren()
 	var walk func(*yaml.Node, string) error
 	walk = func(node *yaml.Node, path string) error {
 		if node == nil || node.Kind != yaml.MappingNode || children[path] == nil {

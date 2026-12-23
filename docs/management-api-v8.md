@@ -67,6 +67,8 @@ preserve the remaining documents byte-for-byte; YAML PUT replaces the complete
 stream and preserves the trailing documents supplied in that request. Invalid
 YAML in any document rejects the write without modifying the file.
 
+For a rejected `PUT /config.yaml`, keep checking the HTTP status and `error`. A validation response can also include a diagnostic `code` such as `unsupported_config_field`, `invalid_config_type`, `invalid_config_value`, `duplicate_config_key` or `invalid_yaml`. When Core can identify the offending key, `field` is its dotted path and `line` and `column` are one-based positions in the submitted YAML. A duplicate can include `previous_line`. The optional `expected` hint describes the required type, choices or range. Treat missing locations as unknown. Use the submitted document for navigation, since a normalized copy can have different line numbers.
+
 Configuration GET responses and successful writes return a strong `ETag` for
 the exact stored bytes. Use it as `If-Match` to guard against lost updates. A
 stale conditional write returns `412 Precondition Failed`; an unconditional

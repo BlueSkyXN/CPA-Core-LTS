@@ -126,6 +126,16 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		return
 	}
 	var rootUpdate []byte
+	rejectConfig := func(status int, kind string, cause error) {
+		if !yamlRequest {
+			c.JSON(status, gin.H{"error": kind, "message": cause.Error()})
+			return
+		}
+		c.JSON(status, struct {
+			Error string `json:"error"`
+			config.ConfigDiagnostic
+		}{kind, config.DiagnoseV8Config(rootUpdate, cause)})
+	}
 	before := cloneConfigV8Node(root)
 	config.ProjectV8ConfigAliases(root, strings.Join(parts, "."))
 	if c.Request.Method == http.MethodDelete {
@@ -147,9 +157,12 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_json"})
 			return
 		}
+		if len(parts) == 0 {
+			rootUpdate = body
+		}
 		update, errBody := config.DecodeFirstConfigDocument(body)
 		if errBody != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_body", "message": errBody.Error()})
+			rejectConfig(http.StatusBadRequest, "invalid_body", errBody)
 			return
 		}
 		if yamlRequest {
@@ -163,9 +176,8 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 			return
 		}
 		if len(parts) == 0 {
-			rootUpdate = body
 			if err = config.NormalizeV8ConfigAliases(update.Content[0]); err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
+				rejectConfig(http.StatusBadRequest, "invalid_config", err)
 				return
 			}
 		}
@@ -204,7 +216,7 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		}
 	}
 	if err = config.NormalizeV8ConfigAliases(root); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
+		rejectConfig(http.StatusBadRequest, "invalid_config", err)
 		return
 	}
 	if !yamlRequest && c.Request.Method != http.MethodDelete {
@@ -232,27 +244,27 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	stripAPIKeysAuthIndexesFromRoot(root)
 	id, errID := config.EnsureManagementServerID(root)
 	if errID != nil {
-		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "message": errID.Error()})
+		rejectConfig(http.StatusUnprocessableEntity, "invalid_config", errID)
 		return
 	}
 	config.NormalizeCollectionNodeStyles(root)
 	data, err = config.ReplaceFirstConfigDocument(data, doc)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
+		rejectConfig(http.StatusBadRequest, "invalid_config", err)
 		return
 	}
 	next, err := config.ParseConfigBytes(data)
 	if err != nil {
-		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "message": err.Error()})
+		rejectConfig(http.StatusUnprocessableEntity, "invalid_config", err)
 		return
 	}
 	if err = config.ValidateV8Config(data); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
+		rejectConfig(http.StatusBadRequest, "invalid_config", err)
 		return
 	}
 	normalized, _, finalCommented, errNormalize := config.NormalizeConfigLayoutSilent(data, true)
 	if errNormalize != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": errNormalize.Error()})
+		rejectConfig(http.StatusBadRequest, "invalid_config", errNormalize)
 		return
 	}
 	for _, source := range [][]byte{data, rootUpdate} {
@@ -260,7 +272,7 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 			continue
 		}
 		if errValidate := config.ValidateConfigSave(source, normalized); errValidate != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": errValidate.Error()})
+			rejectConfig(http.StatusBadRequest, "invalid_config", errValidate)
 			return
 		}
 	}
@@ -270,7 +282,7 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		next.Home = h.cfg.Home
 	}
 	if err = next.ValidateResourceAllowlists(); err != nil {
-		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "message": err.Error()})
+		rejectConfig(http.StatusUnprocessableEntity, "invalid_config", err)
 		return
 	}
 	if h.authManager != nil {
@@ -279,7 +291,7 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 			return
 		}
 	} else if err = next.ValidateFlowControl(); err != nil {
-		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "message": err.Error()})
+		rejectConfig(http.StatusUnprocessableEntity, "invalid_config", err)
 		return
 	}
 	// Save the validated canonical tree directly: projecting runtime defaults
