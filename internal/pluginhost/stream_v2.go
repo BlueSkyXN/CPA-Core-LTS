@@ -79,12 +79,19 @@ func (b *streamBridge) closeInstance(pluginID string, instance *hostCallbackInst
 	if b == nil || instance == nil {
 		return
 	}
+	var stopping []*streamBridgeStream
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	for id, s := range b.streams {
 		if s.matchesCaller(pluginID, instance) {
 			delete(b.streams, id)
 			s.abortStream()
+			stopping = append(stopping, s)
 		}
+	}
+	b.mu.Unlock()
+	// 只发出 abort 时，缓冲帧仍可能与取消同时就绪。等旧实例的转发循环退出，
+	// 再向调用方确认关闭。等待期间其他实例仍可注册和发送。
+	for _, s := range stopping {
+		<-s.finished
 	}
 }
