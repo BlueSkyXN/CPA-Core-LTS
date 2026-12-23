@@ -100,6 +100,17 @@ Panel 对每类使用原价格算法选取 status、单价和警告，再计算�
 
 v1、v2、v3 明细均可省略 `cache_observation`。存在观测对象时，导入会在去重前校验版本、读写状态和值的关系。显式观测到 0 和未提供读数分别保留。供应商计量无效可用不带值的 `invalid` 状态表示。字段名大小写不匹配返回 `usage_shape_invalid`，观测语义错误按归档版本返回 `usage_v1_token_contract_invalid`、`usage_v2_token_contract_invalid` 或 `usage_v3_token_contract_invalid`。整批校验通过后才合并。明细数组按实际读取的记录扩容，汇总中的 `total_requests` 不参与容量分配。
 
+### 推理强度与推理 Token
+
+当 `reasoning_observation_version: 1` 可用时，明细、队列和 v3 归档可带 `reasoning_observation`。例如 `{"version":1,"effort":"absent","tokens":"present"}` 表示最终请求没有指定强度，且上游报告了推理计数。两个维度可独立省略，至少保留一个。缺失维度表示没有可靠观测。
+
+- `effort: present` 对应非空的 `reasoning_effort`，记录最终请求指定的强度；`absent` 表示已识别的请求由上游决定。两者均无法证明模型实际采用了哪个档位。
+- `tokens: present` 对应上游报告且与归一化结果一致的 `tokens.reasoning_tokens`，包含明确的 0。`absent` 表示没有上报可识别的计数，`invalid` 表示读数无效或无法与计量结果核对。这两种状态保留兼容数值 0。无观测的历史正数仍可用，历史零值未知。推理文本不用于估算 Token。
+- `options.has_default_effort` 提示存在上游默认记录。`filter.effort_default=true` 选择这些记录；`effort=""` 配合 `effort_default=false` 选择未知强度。省略新条件时，空字符串仍匹配所有未指定强度的记录。
+- 推理计数未知时不参与推理 Token 和可见输出 Token 的数值区间筛选、推理占比或可见 TPS。总输出、全程 TPS、费用输入、原始 Token 合计、去重身份保持原有口径。旧 Core 不支持新筛选字段，旧版导入器也可能丢弃新增观测。
+
+### 归档恢复核对
+
 需要验证无损恢复时：
 
 1. 将原始文件、校验和、源版本及时间范围保存在实例之外，按敏感数据保护。检查归档内各 API、模型的汇总与明细是否相符。`evicted_details` 大于零表示有未导出的历史；仅靠这份快照无法还原全部记录。即使未报告淘汰，也要核对源端范围。

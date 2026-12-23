@@ -166,12 +166,15 @@ func cloneDiagnostic(d *Diagnostic) *Diagnostic {
 }
 
 type AttemptRef struct {
-	mu           sync.Mutex
-	ref          *Ref
-	number       int
-	provider     string
-	observeUsage func(*usage.CacheObservation)
-	state        attemptState
+	mu                 sync.Mutex
+	ref                *Ref
+	number             int
+	provider           string
+	observeUsage       func(*usage.CacheObservation)
+	reasoningState     string
+	reasoningCount     int64
+	reasoningTruncated bool
+	state              attemptState
 }
 
 // WithUsageObserver shares wire parsing with the execution's metering, even
@@ -397,6 +400,7 @@ func (a *AttemptRef) Truncate() {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.reasoningTruncated = true
 	if a.state.initialized && a.state.responseTruncated {
 		return
 	}
@@ -413,6 +417,50 @@ func (a *AttemptRef) Truncate() {
 	if retained {
 		a.state = postState
 	}
+}
+
+// Read only the original usage object. Translators can synthesize a zero
+// counter, and reasoning text alone doesn't establish a token count.
+func (a *AttemptRef) observeReasoningLocked(node ojson.Result, paths ...string) {
+	for _, path := range paths {
+		v := node.Get(path)
+		if !v.Exists() {
+			continue
+		}
+		if n := numberPointer(v); n != nil {
+			a.reasoningState, a.reasoningCount = "present", *n
+		} else {
+			a.reasoningState = "invalid"
+		}
+		return
+	}
+	// A partial stream update must not erase a previously reported counter.
+	if a.reasoningState == "" {
+		a.reasoningState = "absent"
+	}
+}
+
+// ReasoningTokensState reconciles this attempt's wire evidence with the
+// existing provider-specific accounting, without changing its counters.
+func (a *AttemptRef) ReasoningTokensState(recorded int64) string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.reasoningTruncated {
+		return ""
+	}
+	if a.reasoningState == "present" && a.reasoningCount == recorded {
+		return "present"
+	}
+	if recorded != 0 {
+		return ""
+	}
+	if a.reasoningState == "present" {
+		return "invalid"
+	}
+	return a.reasoningState
 }
 
 func (a *AttemptRef) Observe(data []byte) {
@@ -457,15 +505,34 @@ func (a *AttemptRef) Observe(data []byte) {
 	provider := a.provider
 	observeUsage := a.observeUsage
 	hasRef := a.ref != nil
-	a.mu.Unlock()
 	claude := provider == "claude" || strings.HasPrefix(eventType, "message_")
+	interaction := strings.Contains(eventType, "interaction.") || ojson.GetBytesNoCopy(data, "interaction").IsObject()
+	switch {
+	case gemini.IsObject():
+		a.observeReasoningLocked(gemini, "thoughtsTokenCount", "thoughts_token_count")
+	case usageNode.IsObject() && eventType != "response.created" && eventType != "message_start":
+		switch {
+		case claude:
+			a.observeReasoningLocked(usageNode, "output_tokens_details.thinking_tokens", "output_tokens_details.reasoning_tokens", "thinking_tokens")
+		case interaction:
+			a.observeReasoningLocked(usageNode, "reasoning_tokens", "thoughtsTokenCount", "total_thought_tokens")
+		default:
+			a.observeReasoningLocked(usageNode, "completion_tokens_details.reasoning_tokens", "output_tokens_details.reasoning_tokens", "reasoning_tokens")
+		}
+	case a.reasoningState == "" && (eventType == "response.completed" || eventType == "response.done" ||
+		eventType == "message_stop" || eventType == "message" || object == "chat.completion" ||
+		(object == "chat.completion.chunk" && root.Get("choices.0.finish_reason").Str != "") ||
+		(eventType == "" && object == "response")):
+		a.reasoningState = "absent"
+	}
+	a.mu.Unlock()
 	var observation *usage.CacheObservation
 	switch {
 	case gemini.IsObject():
 		observation = usage.ObserveGeminiCache(gemini)
 	case claude:
 		observation = usage.ObserveClaudeCache(usageNode)
-	case strings.Contains(eventType, "interaction.") || ojson.GetBytes(data, "interaction").IsObject():
+	case interaction:
 		observation = usage.ObserveInteractionsCache(usageNode)
 	default:
 		observation = usage.ObserveOpenAICache(usageNode)

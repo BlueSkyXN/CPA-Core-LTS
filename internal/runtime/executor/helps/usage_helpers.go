@@ -69,6 +69,7 @@ type UsageReporter struct {
 	credentialSourceKnown      bool
 	usageProvenance            string
 	reasoning                  string
+	effortObservation          string
 	reasoningUpdated           bool
 	serviceTier                string
 	outboundTier               string
@@ -495,6 +496,41 @@ func (r *UsageReporter) PublishAdditionalModel(ctx context.Context, model string
 	r.publishRecord(ctx, record)
 }
 
+// Only claim a default for recognized inference requests. An unrecognized
+// selector, an image request or a malformed body is not evidence of a default.
+func translatedEffortObservation(payload []byte, format, effort string) string {
+	if effort != "" {
+		return "present"
+	}
+	if !ojson.ValidBytes(payload) {
+		return ""
+	}
+	var inference, selector bool
+	util.ParseGJSONBytesNoCopy(payload).ForEach(func(key, value ojson.Result) bool {
+		switch key.Str {
+		case "messages":
+			inference = inference || value.IsArray() && (format == "openai" || format == "claude" || format == "kimi")
+		case "input":
+			inference = inference || (value.IsArray() || value.Type == ojson.String) && (format == "openai-response" || format == "codex" || format == "xai" || format == "interactions")
+		case "contents":
+			inference = inference || format == "gemini" && value.IsArray()
+		case "reasoning_effort", "thinking", "think", "enable_thinking", "thinking_budget":
+			selector = true
+		case "reasoning":
+			selector = !value.IsObject() || value.Get("effort").Exists()
+		case "output_config":
+			selector = value.Get("effort").Exists()
+		case "generationConfig", "generation_config":
+			selector = value.Get("thinkingConfig").Exists() || value.Get("thinking_level").Exists() || value.Get("thinking_budget").Exists()
+		}
+		return !selector
+	})
+	if inference && !selector {
+		return "absent"
+	}
+	return ""
+}
+
 // SetTranslatedRequestMetadata captures usage-relevant values from the final
 // outbound payload after translation and payload defaults or overrides.
 func (r *UsageReporter) SetTranslatedRequestMetadata(payload []byte, format string) {
@@ -507,6 +543,7 @@ func (r *UsageReporter) SetTranslatedRequestMetadata(payload []byte, format stri
 	}
 	r.execution.mu.Unlock()
 	r.reasoning = thinking.ExtractTranslatedReasoningEffort(payload, format)
+	r.effortObservation = translatedEffortObservation(payload, format, r.reasoning)
 	r.outboundTier = extractEffectiveServiceTier(payload)
 	r.timingMu.Lock()
 	r.timingFormat = sdktranslator.FromString(format)
@@ -636,6 +673,7 @@ func (r *UsageReporter) SetCodexWebsocketMetadata(payload []byte) {
 		return
 	}
 	r.reasoning, r.reasoningUpdated = thinking.ExtractCodexUsageEffort(payload)
+	r.effortObservation = translatedEffortObservation(payload, "codex", r.reasoning)
 	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
 }
 
@@ -649,6 +687,7 @@ func (r *UsageReporter) InheritCodexEffort(parentUpdate string) string {
 	}
 	if parentUpdate != "" {
 		r.reasoning = parentUpdate
+		r.effortObservation = "present"
 	}
 	return parentUpdate
 }
@@ -1151,6 +1190,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 	// double count the same HTTP exchange.
 	var size usage.RequestSize
 	var execution *usage.Execution
+	var reasoning *usage.ReasoningObservation
 	if model == r.model {
 		responseModel = r.ResponseModel()
 		execution = r.executionSnapshot(responseModel)
@@ -1158,6 +1198,14 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		attempt, observedCache := r.cacheUsageSnapshot()
 		detail.CacheObservation = usage.MergeCacheObservations(detail.CacheObservation, observedCache)
 		attempt.RecordUsage(detail)
+		tokens := attempt.ReasoningTokensState(detail.ReasoningTokens)
+		effort := r.effortObservation
+		if failed && effort == "absent" {
+			effort = ""
+		}
+		if effort != "" || tokens != "" {
+			reasoning = &usage.ReasoningObservation{Version: 1, Effort: effort, Tokens: tokens}
+		}
 		if detail.ResponseCyberProgram == "" {
 			detail.ResponseCyberProgram = r.snapshotResponseCyberProgram()
 		}
@@ -1189,6 +1237,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		AccessTokenSHA256:     r.accessTokenFingerprint(),
 		AuthType:              r.authType,
 		ReasoningEffort:       r.reasoning,
+		ReasoningObservation:  reasoning,
 		ServiceTier:           r.serviceTier,
 		RequestServiceTier:    r.serviceTier,
 		OutboundServiceTier:   r.outboundTier,

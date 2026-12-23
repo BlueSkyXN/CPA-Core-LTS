@@ -50,6 +50,7 @@ type QueryFilter struct {
 	Tier              string          `json:"tier,omitempty"`
 	TierFlow          string          `json:"tier_flow,omitempty"`
 	Effort            *string         `json:"effort,omitempty"`
+	EffortDefault     *bool           `json:"effort_default,omitempty"`
 	Failed            *bool           `json:"failed,omitempty"`
 	Cached            *bool           `json:"cached,omitempty"`
 	CacheReadState    string          `json:"cache_read_state,omitempty"`
@@ -109,11 +110,12 @@ type QueryCapabilities struct {
 	AnalyticsVersion int      `json:"analytics_version"`
 	MaxAnalyticsRows int      `json:"max_analytics_rows"`
 	// RequestSizeVersion advertises the detail size-field contract.
-	RequestSizeVersion      uint32 `json:"request_size_version"`
-	CacheObservationVersion int    `json:"cache_observation_version"`
-	ExportVersion           int    `json:"export_version"`
-	MaxExportPageSize       int    `json:"max_export_page_size"`
-	ServiceTierVersion      int    `json:"service_tier_version"`
+	RequestSizeVersion          uint32 `json:"request_size_version"`
+	CacheObservationVersion     int    `json:"cache_observation_version"`
+	ReasoningObservationVersion int    `json:"reasoning_observation_version"`
+	ExportVersion               int    `json:"export_version"`
+	MaxExportPageSize           int    `json:"max_export_page_size"`
+	ServiceTierVersion          int    `json:"service_tier_version"`
 }
 
 func queryEncode(value any) string {
@@ -152,7 +154,7 @@ func (s *RequestStatistics) QueryCapabilities() QueryCapabilities {
 		Version: QueryVersion, ServiceTierVersion: serviceTierVersion, Bound: queryEncode(s.queryBoundLocked()),
 		NowMS: time.Now().UnixMilli(), Models: models, MaxPageSize: MaxQueryPageSize,
 		AnalyticsVersion: AnalyticsVersion, MaxAnalyticsRows: MaxAnalyticsRows,
-		ExecutionVersion: 1, RequestSizeVersion: coreusage.RequestSizeVersionV1, CacheObservationVersion: 1,
+		ExecutionVersion: 1, RequestSizeVersion: coreusage.RequestSizeVersionV1, CacheObservationVersion: 1, ReasoningObservationVersion: 1,
 		ExportVersion: QueryExportVersion, MaxExportPageSize: MaxQueryExportPageSize,
 	}
 }
@@ -236,7 +238,7 @@ func (m *QueryMetrics) add(d RequestDetail, model string, rule QueryPriceRule, p
 		if duration, ok := outputDurationMS(d); ok {
 			addQueryRatio(&m.OutputTPS, output, duration)
 		}
-		if reasoningCount <= outputCount {
+		if d.reasoningTokensKnown() && reasoningCount <= outputCount {
 			addQueryRatio(&m.VisibleTPS, output-float64(reasoningCount), latency)
 			addQueryRatio(&m.ReasoningRatio, float64(reasoningCount), output)
 		}
@@ -486,6 +488,9 @@ func queryFilterMatches(f QueryFilter, api, model string, d RequestDetail, tierV
 	if f.TierFlow != "" && queryServiceTierFlow(d, tierVersion) != f.TierFlow {
 		return false
 	}
+	if f.EffortDefault != nil && d.ReasoningObservation.DefaultEffort() != *f.EffortDefault {
+		return false
+	}
 	if f.Effort != nil && strings.ToLower(strings.TrimSpace(d.ReasoningEffort)) != strings.ToLower(strings.TrimSpace(*f.Effort)) {
 		return false
 	}
@@ -510,11 +515,14 @@ func queryFilterMatches(f QueryFilter, api, model string, d RequestDetail, tierV
 		n = t.OutputTokens
 	case "displayedOutputTokens":
 		output, reasoning, known := performanceOutputTokens(d)
-		if !known {
+		if !known || !d.reasoningTokensKnown() {
 			return f.Minimum == nil && f.Maximum == nil
 		}
 		n = max(output-reasoning, 0)
 	case "reasoningTokens":
+		if !d.reasoningTokensKnown() {
+			return f.Minimum == nil && f.Maximum == nil
+		}
 		n = t.ReasoningTokens
 	case "cacheReadTokens":
 		n = t.CacheReadTokens
@@ -739,12 +747,13 @@ func (item *QueryItem) prepareForResponse(tierVersion int) {
 }
 
 type QueryOptions struct {
-	Models      []string        `json:"models"`
-	APIs        []string        `json:"apis"`
-	Identities  []QueryIdentity `json:"identities"`
-	AuthIndices []string        `json:"auth_indices"`
-	Efforts     []string        `json:"efforts"`
-	Metrics     QueryMetrics    `json:"metrics"`
+	Models           []string        `json:"models"`
+	APIs             []string        `json:"apis"`
+	Identities       []QueryIdentity `json:"identities"`
+	AuthIndices      []string        `json:"auth_indices"`
+	Efforts          []string        `json:"efforts"`
+	HasDefaultEffort bool            `json:"has_default_effort,omitempty"`
+	Metrics          QueryMetrics    `json:"metrics"`
 }
 type QueryDetails struct {
 	Version    int           `json:"version"`
@@ -808,7 +817,11 @@ func (s *RequestStatistics) QueryDetails(ctx context.Context, q QueryRequest) (*
 			models[model] = true
 			apis[api] = true
 			auths[d.AuthIndex] = true
-			efforts[strings.TrimSpace(d.ReasoningEffort)] = true
+			if d.ReasoningObservation.DefaultEffort() {
+				r.Options.HasDefaultEffort = true
+			} else {
+				efforts[strings.TrimSpace(d.ReasoningEffort)] = true
+			}
 			identities[QueryIdentity{d.Source, d.AuthIndex}] = true
 			r.Options.Metrics.add(d, model, QueryPriceRule{}, false, q.ServiceTierVersion)
 		}

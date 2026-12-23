@@ -127,10 +127,11 @@ func TestUsageAnalyticsThroughputBuckets(t *testing.T) {
 	record := func(at time.Time, output, reasoning int64, latency, ttfb time.Duration, failed bool) {
 		s.Record(context.Background(), coreusage.Record{
 			APIKey: "throughput-fixture", Model: "gpt-test", RequestedAt: at, Latency: latency,
-			TimingVersion: usageTimingVersion,
-			TTFB:          ttfb,
-			Detail:        coreusage.Detail{InputTokens: 10, OutputTokens: output, ReasoningTokens: reasoning, TotalTokens: 10 + output},
-			Failed:        failed,
+			ReasoningObservation: &coreusage.ReasoningObservation{Version: 1, Tokens: "present"},
+			TimingVersion:        usageTimingVersion,
+			TTFB:                 ttfb,
+			Detail:               coreusage.Detail{InputTokens: 10, OutputTokens: output, ReasoningTokens: reasoning, TotalTokens: 10 + output},
+			Failed:               failed,
 		})
 	}
 	record(base, 200, 50, time.Second, 200*time.Millisecond, false)
