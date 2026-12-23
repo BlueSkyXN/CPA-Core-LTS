@@ -303,6 +303,7 @@ func validateUsageImportRawShape(data []byte, version int) error {
 					"client_request_bytes",
 					"client_request_encoding",
 					"cache_observation",
+					"reasoning_observation",
 					"execution",
 					"upstream_transport",
 					"upstream_request_bytes",
@@ -316,6 +317,9 @@ func validateUsageImportRawShape(data []byte, version int) error {
 					return err
 				}
 				if err := validateUsageTokenBreakdownRawShape(detailObject, version); err != nil {
+					return err
+				}
+				if err := validateUsageReasoningShape(detailObject, version); err != nil {
 					return err
 				}
 				if err := validateUsageExecutionShape(detailObject, version); err != nil {
@@ -378,6 +382,33 @@ func rejectUsageCacheObservationAliases(raw json.RawMessage) error {
 		return err == nil
 	})
 	return err
+}
+
+func validateUsageReasoningShape(detail map[string]json.RawMessage, version int) error {
+	raw, ok := detail["reasoning_observation"]
+	if !ok {
+		return nil
+	}
+	if version != 3 {
+		return errors.New("reasoning_observation requires canonical usage v3")
+	}
+	fields, err := unmarshalUsageObject(raw)
+	if err != nil {
+		return err
+	}
+	for key, value := range fields {
+		switch key {
+		case "version":
+		case "tokens", "effort":
+			var state string
+			if json.Unmarshal(value, &state) != nil || state == "" {
+				return errors.New("invalid reasoning observation field")
+			}
+		default:
+			return errors.New("unknown reasoning observation field")
+		}
+	}
+	return nil
 }
 
 func validateUsageExecutionShape(detail map[string]json.RawMessage, version int) error {

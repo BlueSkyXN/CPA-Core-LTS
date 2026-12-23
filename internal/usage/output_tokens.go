@@ -21,6 +21,10 @@ func validTokenBreakdownDetail(d RequestDetail) bool {
 		(d.Tokens.OutputTokens == b.Output.TotalTokens || d.Tokens.OutputTokens == b.Output.NonReasoningTokens)
 }
 
+func (d RequestDetail) reasoningTokensKnown() bool {
+	return d.Tokens.ReasoningTokens > 0 || d.ReasoningObservation != nil && d.ReasoningObservation.Tokens == "present"
+}
+
 // performanceOutputTokens normalizes rate numerators without changing the
 // original counters, aggregate token totals, pricing inputs, or dedup identity.
 func performanceOutputTokens(d RequestDetail) (output, reasoning int64, known bool) {
