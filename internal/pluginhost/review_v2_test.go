@@ -26,6 +26,9 @@ func TestV2ReviewStreamShutdown(t *testing.T) {
 			g := newStreamGate()
 			id, ch, cleanup := h.streams.openGated(ctx, "owner", old, nil, g)
 			defer cleanup()
+			h.streams.mu.Lock()
+			finished := h.streams.streams[id].finished
+			h.streams.mu.Unlock()
 			other := newStreamGate()
 			_, _, stop := h.streams.openGated(ctx, "owner", next, nil, other)
 			defer stop()
@@ -55,6 +58,11 @@ func TestV2ReviewStreamShutdown(t *testing.T) {
 				<-g.waiting
 			}
 			h.closeHostHTTPCallbackInstance("owner", old)
+			select {
+			case <-finished:
+			default:
+				t.Fatal("instance shutdown returned before the stream pump stopped")
+			}
 			h.streams.mu.Lock()
 			left := h.streams.streams[id]
 			h.streams.mu.Unlock()

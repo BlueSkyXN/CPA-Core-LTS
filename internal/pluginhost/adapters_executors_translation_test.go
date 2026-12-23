@@ -23,7 +23,8 @@ import (
 func TestExecutorAdapterExecuteTranslationFailureIsRequestScoped(t *testing.T) {
 	for _, outcome := range []string{"success", "empty", "tool_error"} {
 		t.Run(outcome, func(t *testing.T) {
-			provider := "plugin-provider"
+			// 其他流可能在队列清空之后才完成结算，按场景隔离用量记录。
+			provider := "plugin-translation-" + outcome
 			plugin := newTestUsageCapturePlugin(provider)
 			registerTestUsagePlugin(t, "test-adapter-translation-"+outcome, plugin)
 
@@ -58,6 +59,7 @@ func TestExecutorAdapterExecuteTranslationFailureIsRequestScoped(t *testing.T) {
 				[]sdktranslator.Format{sdktranslator.FormatOpenAI},
 				[]sdktranslator.Format{sdktranslator.FormatOpenAI},
 			)
+			adapter.provider = provider
 			auth := &coreauth.Auth{ID: "auth-" + outcome, Provider: provider, FileName: "auth.json", Attributes: map[string]string{"type": "oauth"}}
 			resp, err := adapter.Execute(context.Background(), auth, coreexecutor.Request{
 				Model:   "test-model",

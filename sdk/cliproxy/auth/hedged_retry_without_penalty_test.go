@@ -160,7 +160,14 @@ func (b *hedgedRetryBarrier) wait(ctx context.Context, mu *sync.Mutex) error {
 	mu.Unlock()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		// 两个模拟响应都已到达时，先返回的一路可能已经触发取消。
+		// 此时另一路也已完成，不能把它随机改成未完成的请求。
+		select {
+		case <-ch:
+			return nil
+		default:
+			return ctx.Err()
+		}
 	case <-ch:
 		return nil
 	}
@@ -1768,8 +1775,8 @@ func waitForAuthSuccess(t *testing.T, manager *Manager, authID string, want int6
 		time.Sleep(time.Millisecond)
 	}
 	manager.mu.RLock()
+	defer manager.mu.RUnlock()
 	auth := manager.auths[authID]
-	manager.mu.RUnlock()
 	if auth == nil {
 		t.Fatalf("auth %s not found", authID)
 	}
