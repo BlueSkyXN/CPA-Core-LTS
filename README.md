@@ -13,6 +13,8 @@ CPA Core LTS is a long-term-maintained fork of `router-for-me/CLIProxyAPI`.
 - Companion Web UI: <https://github.com/BlueSkyXN/CPA-Panel-LTS>
 - Default panel release source: `https://github.com/BlueSkyXN/CPA-Panel-LTS`
 
+The [Ollama Cloud guide in Chinese](docs/lts/ollama-cloud.md) covers model aliases, `xhigh` and `max` requests, and how to distinguish a missing reasoning token count from a reported zero.
+
 ## Maintenance Model
 
 This fork exists because upstream releases after the selected baseline changed or removed the full usage statistics flow. The goal of this repository is to keep the CLI proxy core maintainable while preserving the statistics behavior that existed at `v6.9.49`.

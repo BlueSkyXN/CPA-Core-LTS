@@ -1,5 +1,7 @@
 # 按模型配置推理强度
 
+使用 Ollama Cloud 时，先按[模型别名与推理指南](ollama-cloud.md)核对账号、模型名称和推理计数。
+
 从 `v1-lts-0.1.1` 开始，Core 在 V8 配置的 `requests.reasoning-effort` 中提供统一强度策略。Messages、Chat Completions 和 Responses 客户端可共用一条规则，Core 根据实际执行协议转换字段；Coding Plan 插件也经过同一策略入口。
 
 ## 强制 GLM 使用 max
