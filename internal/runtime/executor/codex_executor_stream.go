@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -113,7 +114,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		return nil, err
 	}
 
-	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts, auth))
+	requestCtx := helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts, auth))
 	if !nativeAPI {
 		_ = doc.Delete("previous_response_id")
 		normalizeCodexHTTPOptionsDoc(doc, true)
@@ -170,7 +171,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 	url := strings.TrimSuffix(baseURL, "/") + "/responses"
 	var identityState codexIdentityConfuseState
-	httpReq, upstreamBody, identityState, err := e.cacheHelperLTSWithDoc(ctx, from, url, auth, req, originalPayload, doc, inputItems, opts.Headers)
+	httpReq, upstreamBody, identityState, err := e.cacheHelperLTSWithDoc(requestCtx, from, url, auth, req, originalPayload, doc, inputItems, opts.Headers)
 	if err != nil {
 		return nil, err
 	}
@@ -180,6 +181,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	if errFinal := sessionInstructions.ValidateFinal(upstreamBody, from); errFinal != nil {
 		return nil, errFinal
 	}
+	httpReq = httpReq.WithContext(ctx)
 	body := upstreamBody
 	upstreamModel := strings.TrimSpace(ojson.GetBytesNoCopy(upstreamBody, "model").String())
 	if upstreamModel == "" {
@@ -238,7 +240,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			bootstrapStart = nowCodexBootstrap()
 		}
 	}
-	httpResp, err := doCodexRequest(httpClient, httpReq, upstreamBody, prepareHeaders, responseReady)
+	httpResp, err := doCodexRequest(helps.StreamRequestClient{Client: httpClient}, httpReq, upstreamBody, prepareHeaders, responseReady)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return nil, err
@@ -285,12 +287,14 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	// identical to the unbuffered path instead of silently turning into a credential failover.
 	var bootstrapTerminalErr error
 
+	responseBody := httpResp.Body
+	responseHeaders := httpResp.Header.Clone()
 	closeResponseBody := func() {
-		if errClose := httpResp.Body.Close(); errClose != nil {
+		if errClose := responseBody.Close(); errClose != nil {
 			log.Errorf("codex executor: close response body error: %v", errClose)
 		}
 	}
-	scanner := helps.NewCodexSSEScanner(ctx, httpResp.Body, int(scannerMaxTokenBytes))
+	scanner := helps.NewCodexSSEScanner(ctx, responseBody, int(scannerMaxTokenBytes))
 	scanner.SetOnLine(func(line []byte) {
 		helps.AppendAPIResponseChunk(ctx, e.cfg, applyCodexIdentityConfuseResponsePayload(line, identityState))
 	})
@@ -475,12 +479,12 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		// stream and delivers this failure in-stream, exactly as the unbuffered path would.
 		out <- cliproxyexecutor.StreamChunk{Err: bootstrapTerminalErr}
 		close(out)
-		return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+		return &cliproxyexecutor.StreamResult{Headers: responseHeaders.Clone(), Chunks: out}, nil
 	}
 	if immediateTerminal {
 		closeResponseBody()
 		close(out)
-		return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+		return &cliproxyexecutor.StreamResult{Headers: responseHeaders.Clone(), Chunks: out}, nil
 	}
 
 	emittedCount := 0
@@ -494,12 +498,29 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			emittedCount++
 		}
 	}
+	model := req.Model
+	var modelOnly sdktranslator.ResponseStreamTransform
+	var imageModel string
+	var imageDetails *usage.ImageDetails
+	// 仅重试质量判定和自定义翻译器需要保留原始请求。普通 Responses 流只保留模型和图片计费信息。
+	if !abnormalStreamBuffering && from == sdktranslator.FormatOpenAIResponse && responseFormat == from {
+		modelOnly = sdktranslator.Default().ModelOnlyStream(to, responseFormat)
+		if modelOnly != nil {
+			if requested := translatorcommon.RequestModelName(originalPayload, body); requested != "" {
+				model = requested
+			}
+			imageModel = codexImageGenerationToolModel(body)
+			imageDetails = helps.ParseRequestImageDetails(body)
+			originalPayload, body = nil, nil
+		}
+	}
+	streamMetadata := opts.Metadata
 	var qualityRecorder *codexAbnormalReasoningRetryStreamRecorder
 	if abnormalStreamBuffering {
 		qualityRecorder = newCodexAbnormalReasoningRetryStreamRecorder(bufferMaxBytes)
 	}
 	streamFinalizer := cliproxyexecutor.RetryWithoutPenaltyStreamFinalizer(func(headers http.Header, chunks []cliproxyexecutor.StreamChunk, previous cliproxyexecutor.RetryWithoutPenaltyUsageSnapshot) *cliproxyexecutor.StreamResult {
-		if result := finalizeCodexAbnormalReasoningRetryStreamFromRaw(ctx, to, responseFormat, req.Model, originalPayload, body, identityState, qualityRecorder, headers, previous, abnormalRetry.clientUsageAggregation); result != nil {
+		if result := finalizeCodexAbnormalReasoningRetryStreamFromRaw(ctx, to, responseFormat, model, originalPayload, body, identityState, qualityRecorder, headers, previous, abnormalRetry.clientUsageAggregation); result != nil {
 			return result
 		}
 		return finalizeCodexAbnormalReasoningRetryStream(headers, chunks, previous, abnormalRetry.clientUsageAggregation)
@@ -514,6 +535,15 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		var param any
 		outputItemsByIndex := make(map[int64][]byte)
 		var outputItemsFallback [][]byte
+		publishImageUsage := func(data []byte) {
+			if modelOnly == nil {
+				publishCodexImageToolUsage(ctx, reporter, body, data)
+			} else if detail, ok := helps.ParseCodexImageToolUsageWithOutputItems(nil, data, outputItemsByIndex, outputItemsFallback); ok {
+				detail.RequestedImageDetails = imageDetails
+				reporter.EnsurePublished(ctx)
+				reporter.PublishAdditionalModel(ctx, imageModel, detail)
+			}
+		}
 		var outputItemsBytes int64
 		var bufferedBytes int64
 		var bufferedChunks []cliproxyexecutor.StreamChunk
@@ -686,7 +716,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					outputItemsByIndex = nil
 					outputItemsFallback = nil
 					outputItemsBytes = 0
-					data = patchCodexAbnormalReasoningClientUsage(completedData, opts.Metadata, abnormalRetry.clientUsageAggregation)
+					data = patchCodexAbnormalReasoningClientUsage(completedData, streamMetadata, abnormalRetry.clientUsageAggregation)
 					cacheReasoningReplay = eventType == "response.completed" || eventType == "response.done"
 					translatedLine = append([]byte("data: "), data...)
 					flushAfterLine = buffering
@@ -701,7 +731,13 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			} else {
 				qualityRecorder.recordLine(translatedLine)
 			}
-			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, body, translatedLine, &param, claudeInputTokens)
+			var chunks [][]byte
+			if modelOnly != nil {
+				chunks = modelOnly(ctx, model, nil, nil, translatedLine, &param)
+				chunks = claudeInputTokens.FinalizeTranslatedUsage(ctx, responseFormat, chunks, &param)
+			} else {
+				chunks = helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, model, originalPayload, body, translatedLine, &param, claudeInputTokens)
+			}
 			if retryErr != nil {
 				var fallbackChunks []cliproxyexecutor.StreamChunk
 				if !bufferLimitExceeded {
@@ -711,12 +747,12 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					}
 				}
 				if usageDetailOK {
-					if errWithFallback := abnormalRetry.RetryErrorWithFallbackStreamChunksAndFinalizer(usageDetail, reporter.ReasoningEffort(), httpResp.Header.Clone(), fallbackChunks, streamFinalizer); errWithFallback != nil {
+					if errWithFallback := abnormalRetry.RetryErrorWithFallbackStreamChunksAndFinalizer(usageDetail, reporter.ReasoningEffort(), responseHeaders.Clone(), fallbackChunks, streamFinalizer); errWithFallback != nil {
 						retryErr = errWithFallback
 					}
 					reporter.PublishFailureWithDetail(ctx, usageDetail, retryErr)
 					if len(completedData) > 0 {
-						publishCodexImageToolUsage(ctx, reporter, body, completedData)
+						publishImageUsage(completedData)
 					}
 				}
 				bufferedChunks = nil
@@ -735,7 +771,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				}
 			}
 			if len(completedData) > 0 {
-				publishCodexImageToolUsage(ctx, reporter, body, completedData)
+				publishImageUsage(completedData)
 				if cacheReasoningReplay {
 					if !bufferLimitExceeded {
 						identityState.affinity.complete(completedData)
@@ -803,7 +839,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		emitError(streamErr)
 	}()
 	return &cliproxyexecutor.StreamResult{
-		Headers:  httpResp.Header.Clone(),
+		Headers:  responseHeaders.Clone(),
 		Chunks:   out,
 		Metadata: codexAbnormalReasoningRetryStreamMetadata(streamUsage, streamFinalizer),
 	}, nil

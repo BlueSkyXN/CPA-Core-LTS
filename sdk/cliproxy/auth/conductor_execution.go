@@ -1797,6 +1797,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		if homeMode {
 			syncPublishedSelectedAuthMetadata(pickOpts.Metadata, opts.Metadata)
 		}
+		prepareSeq := m.nextExecutionSeq()
 		preparedAuth, errPrepare := m.prepareRequestAuth(execCtx, executor, auth)
 		if errPrepare != nil {
 			if preparedAuth != nil {
@@ -1824,6 +1825,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			result.AccessToken = authAccessTokenForRequest(execCtx, auth, pickOpts.Headers)
 			result.RefreshToken = authRefreshToken(auth)
 			result.RouteModel = routeModel
+			result.ExecutionSeq = prepareSeq
 			if ra := retryAfterFromError(errPrepare); ra != nil {
 				result.RetryAfter = ra
 			}
@@ -2240,6 +2242,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		if homeMode {
 			syncPublishedSelectedAuthMetadata(pickOpts.Metadata, opts.Metadata)
 		}
+		prepareSeq := m.nextExecutionSeq()
 		preparedAuth, errPrepare := m.prepareRequestAuth(execCtx, executor, auth)
 		if errPrepare != nil {
 			if preparedAuth != nil {
@@ -2267,7 +2270,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			result.RefreshToken = authRefreshToken(auth)
 			result.RouteModel = routeModel
 			result.SkipQuotaObservation = true
-			result.SkipQuotaObservation = true
+			result.ExecutionSeq = prepareSeq
 			if ra := retryAfterFromError(errPrepare); ra != nil {
 				result.RetryAfter = ra
 			}
@@ -2888,6 +2891,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		if homeMode {
 			syncPublishedSelectedAuthMetadata(pickOpts.Metadata, opts.Metadata)
 		}
+		prepareSeq := m.nextExecutionSeq()
 		var preparedAuth *Auth
 		var errPrepare error
 		if selection != nil {
@@ -2955,6 +2959,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			result.AccessToken = authAccessTokenForRequest(execCtx, auth, prepareOpts.Headers)
 			result.RefreshToken = authRefreshToken(auth)
 			result.RouteModel = routeModel
+			result.ExecutionSeq = prepareSeq
 			if ra := retryAfterFromError(errPrepare); ra != nil {
 				result.RetryAfter = ra
 			}
@@ -5008,6 +5013,8 @@ func (m *Manager) recordVerifyFailure(execCtx context.Context, auth *Auth, provi
 	}
 	result := Result{
 		AuthID:            auth.ID,
+		AccountID:         auth.ConfiguredAccountID(),
+		accountIDCaptured: true,
 		Provider:          provider,
 		Model:             stateModel,
 		RouteModel:        routeModel,
@@ -5029,6 +5036,8 @@ func (m *Manager) recordVerifyFailure(execCtx context.Context, auth *Auth, provi
 func (m *Manager) completeVerifyInferenceSuccess(execCtx context.Context, auth *Auth, provider, stateModel, routeModel string, opts cliproxyexecutor.Options, accessToken string, credVersion, regEpoch, executionSeq uint64, attemptStart time.Time) (*Auth, error) {
 	appliedVerification := m.markResult(execCtx, Result{
 		AuthID:            auth.ID,
+		AccountID:         auth.ConfiguredAccountID(),
+		accountIDCaptured: true,
 		Provider:          provider,
 		Model:             stateModel,
 		RouteModel:        routeModel,

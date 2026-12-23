@@ -210,6 +210,8 @@ func codexTerminalFailureStatus(body []byte) int {
 	case errorType == "permission_error", errorCode == "forbidden", errorCode == "permission_denied":
 		return http.StatusForbidden
 	case errorType == "rate_limit_error", errorCode == "rate_limit_exceeded",
+		errorType == "usage_limit_reached", errorCode == "usage_limit_reached",
+		errorType == "model_cooldown", errorCode == "model_cooldown",
 		errorType == "insufficient_quota", errorCode == "insufficient_quota", errorCode == "credit_balance_exhausted",
 		errorCode == "subscription_sharing_usage_limit_exceeded":
 		return http.StatusTooManyRequests
@@ -236,7 +238,7 @@ func codexTerminalFailureBody(eventData []byte) ([]byte, bool) {
 			break
 		}
 	}
-	if doc == nil && eventType == "error" {
+	if doc == nil {
 		doc = codexTerminalTopLevelErrorBody(eventData)
 	}
 	if doc == nil {
@@ -391,7 +393,7 @@ func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header,
 	now := time.Now()
 	classification := ClassifyCodexUpstreamError(statusCode, body, now)
 	isUsageLimit, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(body, modelLevelCooling)
-	if transientCapacity || isUsageLimit || isAccountQuota {
+	if transientCapacity || isUsageLimit || isAccountQuota || isCodexModelCooldownError(body) {
 		classification.HTTPStatus = http.StatusTooManyRequests
 	}
 	body = classifyCodexStatusError(classification.HTTPStatus, body)
@@ -602,9 +604,27 @@ func isCodexUsageLimitError(errorBody []byte) bool {
 		ojson.GetBytesNoCopy(errorBody, "error.type").String(),
 		ojson.GetBytesNoCopy(errorBody, "type").String(),
 		ojson.GetBytesNoCopy(errorBody, "body.error.type").String(),
+		ojson.GetBytesNoCopy(errorBody, "error.code").String(),
+		ojson.GetBytesNoCopy(errorBody, "code").String(),
+		ojson.GetBytesNoCopy(errorBody, "body.error.code").String(),
 	}
 	for _, candidate := range candidates {
 		if strings.EqualFold(strings.TrimSpace(candidate), "usage_limit_reached") {
+			return true
+		}
+	}
+	return false
+}
+
+func isCodexModelCooldownError(errorBody []byte) bool {
+	if len(errorBody) == 0 {
+		return false
+	}
+	for _, path := range []string{
+		"error.type", "type", "body.error.type", "response.error.type",
+		"error.code", "code", "body.error.code", "response.error.code",
+	} {
+		if strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(errorBody, path).String()), "model_cooldown") {
 			return true
 		}
 	}
@@ -662,7 +682,11 @@ func isCodexRetryAfterQuotaObject(quota ojson.Result) bool {
 	if strings.EqualFold(strings.TrimSpace(quota.Get("type").String()), "usage_limit_reached") {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(quota.Get("code").String()), "subscription_sharing_usage_limit_exceeded")
+	switch strings.ToLower(strings.TrimSpace(quota.Get("code").String())) {
+	case "usage_limit_reached", "subscription_sharing_usage_limit_exceeded":
+		return true
+	}
+	return false
 }
 
 func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time.Duration {

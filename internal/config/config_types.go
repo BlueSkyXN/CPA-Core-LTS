@@ -894,6 +894,21 @@ type QuotaExceeded struct {
 	AntigravityCredits bool `yaml:"antigravity-credits" json:"antigravity-credits"`
 }
 
+// NormalizeRoutingStrategy normalizes a configured routing strategy alias into
+// its canonical name and reports whether the value is supported.
+func NormalizeRoutingStrategy(strategy string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(strategy)) {
+	case "", "round-robin", "roundrobin", "rr":
+		return "round-robin", true
+	case "weighted-round-robin", "weightedroundrobin", "wrr":
+		return "weighted-round-robin", true
+	case "fill-first", "fillfirst", "ff":
+		return "fill-first", true
+	default:
+		return "", false
+	}
+}
+
 // RoutingConfig configures how credentials are selected for requests.
 type RoutingConfig struct {
 	AutoModel AutoModelConfig `yaml:"auto-model,omitempty" json:"auto-model,omitzero"`
@@ -1131,6 +1146,9 @@ type ClaudeKey struct {
 	// CredentialID is an optional stable name for resource allowlists.
 	CredentialID string `yaml:"credential-id,omitempty" json:"credential-id,omitempty"`
 
+	// AccountID is an optional logical account identifier propagated to usage records, request events, and host.auth metadata.
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
+
 	// Priority controls selection preference when multiple credentials match.
 	// Higher values are preferred; defaults to 0.
 	Priority int `yaml:"priority,omitempty" json:"priority,omitempty"`
@@ -1257,6 +1275,9 @@ type CodexKey struct {
 	APIKey string `yaml:"api-key" json:"api-key"`
 	// CredentialID is an optional stable name for resource allowlists.
 	CredentialID string `yaml:"credential-id,omitempty" json:"credential-id,omitempty"`
+
+	// AccountID is an optional logical account identifier propagated to usage records, request events, and host.auth metadata.
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 
 	// Priority controls selection preference when multiple credentials match.
 	// Higher values are preferred; defaults to 0.
@@ -1396,6 +1417,9 @@ type GeminiKey struct {
 	// CredentialID is an optional stable name for resource allowlists.
 	CredentialID string `yaml:"credential-id,omitempty" json:"credential-id,omitempty"`
 
+	// AccountID is an optional logical account identifier propagated to usage records, request events, and host.auth metadata.
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
+
 	// Priority controls selection preference when multiple credentials match.
 	// Higher values are preferred; defaults to 0.
 	Priority int `yaml:"priority,omitempty" json:"priority,omitempty"`
@@ -1494,6 +1518,9 @@ type OpenAICompatibility struct {
 	// Name is the identifier for this OpenAI compatibility configuration.
 	Name string `yaml:"name" json:"name"`
 
+	// AccountID is an optional default logical account identifier propagated to usage records, request events, and host.auth metadata.
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
+
 	// Priority controls selection preference when multiple providers or credentials match.
 	// Higher values are preferred; defaults to 0.
 	Priority int `yaml:"priority,omitempty" json:"priority,omitempty"`
@@ -1546,6 +1573,9 @@ type OpenAICompatibilityAPIKey struct {
 	APIKey string `yaml:"api-key" json:"api-key"`
 	// CredentialID is an optional stable name for resource allowlists.
 	CredentialID string `yaml:"credential-id,omitempty" json:"credential-id,omitempty"`
+
+	// AccountID optionally overrides the provider-level logical account identifier for this key.
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 
 	// Weight controls proportional selection under weighted-round-robin.
 	// An omitted value defaults to 1; non-positive values exclude this credential; maximum 1,000,000.

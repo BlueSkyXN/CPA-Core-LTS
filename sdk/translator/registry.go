@@ -10,12 +10,17 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+type registeredResponse struct {
+	ResponseTransform
+	modelOnly bool
+}
+
 // Registry manages translation functions across schemas.
 type Registry struct {
 	mu              sync.RWMutex
 	requests        map[Format]map[Format]RequestEnvelopeTransform
 	requestDocs     map[Format]map[Format]RequestDocTransform
-	responses       map[Format]map[Format]ResponseTransform
+	responses       map[Format]map[Format]registeredResponse
 	hooks           PluginHooks
 	useDefaultHooks bool
 }
@@ -25,7 +30,7 @@ func NewRegistry() *Registry {
 	return &Registry{
 		requests:    make(map[Format]map[Format]RequestEnvelopeTransform),
 		requestDocs: make(map[Format]map[Format]RequestDocTransform),
-		responses:   make(map[Format]map[Format]ResponseTransform),
+		responses:   make(map[Format]map[Format]registeredResponse),
 	}
 }
 
@@ -50,6 +55,16 @@ func (r *Registry) pluginHooksLocked() PluginHooks {
 
 // Register stores request/response transforms between two formats.
 func (r *Registry) Register(from, to Format, request RequestTransform, response ResponseTransform) {
+	r.register(from, to, request, registeredResponse{ResponseTransform: response})
+}
+
+// RegisterModelOnlyStream is like Register, but permits the stream transform
+// to receive nil request bodies when given the resolved request model.
+func (r *Registry) RegisterModelOnlyStream(from, to Format, request RequestTransform, response ResponseTransform) {
+	r.register(from, to, request, registeredResponse{ResponseTransform: response, modelOnly: true})
+}
+
+func (r *Registry) register(from, to Format, request RequestTransform, response registeredResponse) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -70,7 +85,7 @@ func (r *Registry) Register(from, to Format, request RequestTransform, response 
 	}
 
 	if _, ok := r.responses[from]; !ok {
-		r.responses[from] = make(map[Format]ResponseTransform)
+		r.responses[from] = make(map[Format]registeredResponse)
 	}
 	r.responses[from][to] = response
 }
@@ -205,7 +220,7 @@ func (r *Registry) TranslateRequestEnvelope(ctx context.Context, from, to Format
 		summaryConfig := thinking.ExtractTranslatedSummaryConfig(req.Body, from.String(), to.String())
 		req = fn(ctx, req)
 		req.Body = thinking.ApplySummaryConfigWithModelInfo(req.Body, to.String(), req.Model, req.ModelInfo, summaryConfig)
-		if hooks != nil {
+		if hasActiveRequestNormalizer(hooks) {
 			// Request normalizers run after native translation and own the final
 			// provider payload, including any summary field they remove.
 			before := configurationUpdates(req.Body)
@@ -223,22 +238,28 @@ func (r *Registry) TranslateRequestEnvelope(ctx context.Context, from, to Format
 			req.Body = updated
 		}
 	}
-	if hooks == nil {
+	requestNormalizerActive := hasActiveRequestNormalizer(hooks)
+	requestTranslatorActive := hasActiveRequestTranslator(hooks)
+	if !requestNormalizerActive && !requestTranslatorActive {
 		// No translation occurred. Preserve the documented fallback shape instead
 		// of mixing target-protocol summary fields into the source payload.
 		req.Format = to
 		return req
 	}
 
-	// Plugin request normalizers canonicalize the source before a plugin request
-	// translator gets a chance to handle a missing native route. Extract summary
-	// intent from that normalized source so a normalizer can remove or rewrite it.
-	before := configurationUpdates(req.Body)
-	req.Body = hooks.NormalizeRequest(ctx, from, to, req.Model, req.Body, req.Stream)
-	req.ConfigurationUpdatesChanged = req.ConfigurationUpdatesChanged || updatesChanged(before, configurationUpdates(req.Body))
-	summaryConfig := thinking.ExtractTranslatedSummaryConfig(req.Body, from.String(), to.String())
-	if translated, ok := hooks.TranslateRequest(ctx, from, to, req.Model, req.Body, req.Stream); ok {
-		req.Body = thinking.ApplySummaryConfigWithModelInfo(translated, to.String(), req.Model, req.ModelInfo, summaryConfig)
+	if requestNormalizerActive {
+		// Plugin request normalizers canonicalize the source before a plugin request
+		// translator gets a chance to handle a missing native route. Extract summary
+		// intent from that normalized source so a normalizer can remove or rewrite it.
+		before := configurationUpdates(req.Body)
+		req.Body = hooks.NormalizeRequest(ctx, from, to, req.Model, req.Body, req.Stream)
+		req.ConfigurationUpdatesChanged = req.ConfigurationUpdatesChanged || updatesChanged(before, configurationUpdates(req.Body))
+	}
+	if requestTranslatorActive {
+		summaryConfig := thinking.ExtractTranslatedSummaryConfig(req.Body, from.String(), to.String())
+		if translated, ok := hooks.TranslateRequest(ctx, from, to, req.Model, req.Body, req.Stream); ok {
+			req.Body = thinking.ApplySummaryConfigWithModelInfo(translated, to.String(), req.Model, req.ModelInfo, summaryConfig)
+		}
 	}
 	req.Format = to
 	return req
@@ -343,6 +364,36 @@ func hasActiveRequestTranslator(hooks PluginHooks) bool {
 	return true
 }
 
+func hasActiveResponseBeforeNormalizer(hooks PluginHooks) bool {
+	if hooks == nil {
+		return false
+	}
+	if opt, ok := hooks.(OptionalResponsePluginHooks); ok {
+		return opt.HasActiveResponseBeforeNormalizer()
+	}
+	return true
+}
+
+func hasActiveResponseTranslator(hooks PluginHooks) bool {
+	if hooks == nil {
+		return false
+	}
+	if opt, ok := hooks.(OptionalResponsePluginHooks); ok {
+		return opt.HasActiveResponseTranslator()
+	}
+	return true
+}
+
+func hasActiveResponseAfterNormalizer(hooks PluginHooks) bool {
+	if hooks == nil {
+		return false
+	}
+	if opt, ok := hooks.(OptionalResponsePluginHooks); ok {
+		return opt.HasActiveResponseAfterNormalizer()
+	}
+	return true
+}
+
 // configurationUpdates captures only Responses update items before and after a plugin
 // normalizer. A native cross-protocol translation removing updates is not a plugin edit.
 func configurationUpdates(body []byte) []string {
@@ -391,7 +442,7 @@ func (r *Registry) HasResponseTransformer(from, to Format) bool {
 	defer r.mu.RUnlock()
 
 	if byTarget, ok := r.responses[from]; ok {
-		if fn, isOk := byTarget[to]; isOk && hasAnyResponseTransform(fn) {
+		if fn, isOk := byTarget[to]; isOk && hasAnyResponseTransform(fn.ResponseTransform) {
 			return true
 		}
 	}
@@ -437,6 +488,18 @@ func (r *Registry) HasTokenCountTransformer(from, to Format) bool {
 	return false
 }
 
+// ModelOnlyStream snapshots a translator that needs no request buffers. Never
+// pass reduced input to a custom transform or a hook registered mid-stream.
+func (r *Registry) ModelOnlyStream(from, to Format) ResponseStreamTransform {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	transform := r.responses[to][from]
+	if !transform.modelOnly || r.pluginHooksLocked() != nil {
+		return nil
+	}
+	return transform.Stream
+}
+
 // TranslateStream applies the registered streaming response translator.
 func (r *Registry) TranslateStream(ctx context.Context, from, to Format, model string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) [][]byte {
 	r.mu.RLock()
@@ -448,7 +511,7 @@ func (r *Registry) TranslateStream(ctx context.Context, from, to Format, model s
 	r.mu.RUnlock()
 
 	body := rawJSON
-	if hooks != nil {
+	if hasActiveResponseBeforeNormalizer(hooks) {
 		body = hooks.NormalizeResponseBefore(ctx, from, to, model, originalRequestRawJSON, requestRawJSON, body, true)
 	}
 
@@ -457,7 +520,7 @@ func (r *Registry) TranslateStream(ctx context.Context, from, to Format, model s
 	if stream != nil {
 		usedNativeTransform = true
 		outputs = stream(ctx, model, originalRequestRawJSON, requestRawJSON, body, param)
-	} else if hooks != nil {
+	} else if hasActiveResponseTranslator(hooks) {
 		if translated, ok := hooks.TranslateResponse(ctx, from, to, model, originalRequestRawJSON, requestRawJSON, body, true); ok {
 			outputs = [][]byte{translated}
 		}
@@ -469,7 +532,7 @@ func (r *Registry) TranslateStream(ctx context.Context, from, to Format, model s
 	if outputs == nil && !usedNativeTransform {
 		outputs = [][]byte{body}
 	}
-	if hooks != nil {
+	if hasActiveResponseAfterNormalizer(hooks) {
 		for i, output := range outputs {
 			outputs[i] = hooks.NormalizeResponseAfter(ctx, from, to, model, originalRequestRawJSON, requestRawJSON, output, true)
 		}
@@ -480,7 +543,7 @@ func (r *Registry) TranslateStream(ctx context.Context, from, to Format, model s
 // TranslateNonStream applies the registered non-stream response translator.
 func (r *Registry) TranslateNonStream(ctx context.Context, from, to Format, model string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) []byte {
 	r.mu.RLock()
-	var fn ResponseTransform
+	var fn registeredResponse
 	if byTarget, ok := r.responses[to]; ok {
 		fn = byTarget[from]
 	}
@@ -488,12 +551,12 @@ func (r *Registry) TranslateNonStream(ctx context.Context, from, to Format, mode
 	r.mu.RUnlock()
 
 	body := rawJSON
-	if hooks != nil {
+	if hasActiveResponseBeforeNormalizer(hooks) {
 		body = hooks.NormalizeResponseBefore(ctx, from, to, model, originalRequestRawJSON, requestRawJSON, body, false)
 	}
 	if fn.NonStream != nil {
 		body = fn.NonStream(ctx, model, originalRequestRawJSON, requestRawJSON, body, param)
-	} else if hooks != nil {
+	} else if hasActiveResponseTranslator(hooks) {
 		if translated, ok := hooks.TranslateResponse(ctx, from, to, model, originalRequestRawJSON, requestRawJSON, body, false); ok {
 			body = translated
 		}
@@ -501,7 +564,7 @@ func (r *Registry) TranslateNonStream(ctx context.Context, from, to Format, mode
 	if translationToolInputFailed(param) || (fn.NonStream != nil && body == nil) {
 		return nil
 	}
-	if hooks != nil {
+	if hasActiveResponseAfterNormalizer(hooks) {
 		body = hooks.NormalizeResponseAfter(ctx, from, to, model, originalRequestRawJSON, requestRawJSON, body, false)
 	}
 	return body
@@ -539,7 +602,7 @@ func (r *Registry) NormalizeRequest(ctx context.Context, from, to Format, model 
 	hooks := r.pluginHooksLocked()
 	r.mu.RUnlock()
 
-	if hooks != nil {
+	if hasActiveRequestNormalizer(hooks) {
 		return hooks.NormalizeRequest(ctx, from, to, model, body, stream)
 	}
 	return body

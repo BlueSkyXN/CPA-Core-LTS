@@ -280,6 +280,7 @@ func validateUsageImportRawShape(data []byte, version int) error {
 					"token_breakdown",
 					"source",
 					"auth_index",
+					"account_id",
 					"alias",
 					"upstream_model",
 					"reasoning_effort",

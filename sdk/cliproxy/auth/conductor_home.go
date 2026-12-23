@@ -3223,7 +3223,7 @@ func (m *Manager) antigravityCreditsStateModel(auth *Auth, routeModel string) st
 	return stateModel
 }
 
-func (m *Manager) handleAntigravityCreditsPrepareError(creditsCtx context.Context, c creditsCandidateEntry, routeModel string, creditsOpts cliproxyexecutor.Options, errPrepare error) error {
+func (m *Manager) handleAntigravityCreditsPrepareError(creditsCtx context.Context, c creditsCandidateEntry, routeModel string, creditsOpts cliproxyexecutor.Options, errPrepare error, prepareSeq uint64) error {
 	if errCtx := creditsCtx.Err(); errCtx != nil {
 		return errCtx
 	}
@@ -3232,6 +3232,8 @@ func (m *Manager) handleAntigravityCreditsPrepareError(creditsCtx context.Contex
 	}
 	result := Result{
 		AuthID:            c.auth.ID,
+		AccountID:         c.auth.ConfiguredAccountID(),
+		accountIDCaptured: true,
 		Provider:          c.provider,
 		Model:             m.antigravityCreditsStateModel(c.auth, routeModel),
 		RouteModel:        routeModel,
@@ -3242,6 +3244,7 @@ func (m *Manager) handleAntigravityCreditsPrepareError(creditsCtx context.Contex
 		RefreshToken:      authRefreshToken(c.auth),
 		CredentialVersion: c.auth.CredentialVersion,
 		RegistrationEpoch: c.auth.RegistrationEpoch,
+		ExecutionSeq:      prepareSeq,
 	}
 	if ra := retryAfterFromError(errPrepare); ra != nil {
 		result.RetryAfter = ra
@@ -3342,12 +3345,13 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 		creditsCtx = contextWithRequestedModelAlias(creditsCtx, creditsOpts, routeModel)
 		creditsCtx = coreusage.WithSelectionID(creditsCtx, "")
 		creditsCtx = m.newUpstreamAttemptContext(creditsCtx)
+		prepareSeq := m.nextExecutionSeq()
 		preparedAuth, errPrepare := m.prepareRequestAuth(creditsCtx, c.executor, c.auth)
 		if errPrepare != nil {
 			if preparedAuth != nil {
 				c.auth = preparedAuth
 			}
-			if errAbort := m.handleAntigravityCreditsPrepareError(creditsCtx, c, routeModel, creditsOpts, errPrepare); errAbort != nil {
+			if errAbort := m.handleAntigravityCreditsPrepareError(creditsCtx, c, routeModel, creditsOpts, errPrepare, prepareSeq); errAbort != nil {
 				return cliproxyexecutor.Response{}, false, errAbort
 			}
 			continue
@@ -3464,7 +3468,7 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 			if errCancel := claudeOAuthRequestCancellation(admittedCtx, c.auth, errExec); errCancel != nil {
 				return cliproxyexecutor.Response{}, false, errCancel
 			}
-			result := Result{AuthID: c.auth.ID, Provider: c.provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, CompletedResponse: errExec == nil && !resp.Incomplete && isCompletedExecutionPayload(resp.Payload), Options: execOpts, startedAt: attemptStart, AccessToken: authAccessTokenForRequest(creditsCtx, c.auth, execOpts.Headers), RefreshToken: authRefreshToken(c.auth), CredentialVersion: c.auth.CredentialVersion, RegistrationEpoch: c.auth.RegistrationEpoch, ExecutionSeq: executionSeq}
+			result := Result{AuthID: c.auth.ID, AccountID: c.auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: c.provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, CompletedResponse: errExec == nil && !resp.Incomplete && isCompletedExecutionPayload(resp.Payload), Options: execOpts, startedAt: attemptStart, AccessToken: authAccessTokenForRequest(creditsCtx, c.auth, execOpts.Headers), RefreshToken: authRefreshToken(c.auth), CredentialVersion: c.auth.CredentialVersion, RegistrationEpoch: c.auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 			if errExec != nil {
 				result.Error = resultErrorFromError(errExec)
 				if ra := retryAfterFromError(errExec); ra != nil {
@@ -3571,12 +3575,13 @@ func (m *Manager) tryAntigravityCreditsExecuteStreamCandidates(ctx context.Conte
 		creditsCtx = contextWithRequestedModelAlias(creditsCtx, creditsOpts, routeModel)
 		creditsCtx = coreusage.WithSelectionID(creditsCtx, "")
 		creditsCtx = m.newUpstreamAttemptContext(creditsCtx)
+		prepareSeq := m.nextExecutionSeq()
 		preparedAuth, errPrepare := m.prepareRequestAuth(creditsCtx, c.executor, c.auth)
 		if errPrepare != nil {
 			if preparedAuth != nil {
 				c.auth = preparedAuth
 			}
-			if errAbort := m.handleAntigravityCreditsPrepareError(creditsCtx, c, routeModel, creditsOpts, errPrepare); errAbort != nil {
+			if errAbort := m.handleAntigravityCreditsPrepareError(creditsCtx, c, routeModel, creditsOpts, errPrepare, prepareSeq); errAbort != nil {
 				return nil, false, errAbort
 			}
 			continue

@@ -55,6 +55,7 @@ type UsageReporter struct {
 	expectedUpstreamModel      string
 	authID                     string
 	authIndex                  string
+	accountID                  string
 	authMu                     sync.RWMutex
 	accessTokenHash            string
 	requestScopedCfg           *internalconfig.Config
@@ -195,6 +196,7 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 	if auth != nil {
 		reporter.authID = auth.ID
 		reporter.authIndex = auth.EnsureIndex()
+		reporter.accountID = auth.ConfiguredAccountID()
 		reporter.accessTokenHash = authAccessTokenSHA256(auth)
 		reporter.requestScopedRules = cliproxyauth.ResolveRequestScopedErrorRules(auth, requestScopedCfg)
 	}
@@ -1200,6 +1202,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		ResponseCyberProgram: detail.ResponseCyberProgram,
 		SelectionID:          r.selectionID,
 		HomeSelection:        r.homeSelection,
+		AccountID:            r.accountID,
 		ResponseModel:        responseModel,
 		Generate:             usage.GenerateFlag(r.generate),
 		Stream:               r.stream,
@@ -1569,6 +1572,9 @@ func resolveUsageSource(auth *cliproxyauth.Auth, ctxAPIKey string) string {
 	if auth != nil {
 		if isFileBackedAPIKeyUsageAuth(auth) {
 			return safeFileAPIKeyUsageSource(auth)
+		}
+		if accountID := auth.ConfiguredAccountID(); accountID != "" {
+			return accountID
 		}
 		provider := strings.TrimSpace(auth.Provider)
 		if strings.EqualFold(provider, "vertex") {

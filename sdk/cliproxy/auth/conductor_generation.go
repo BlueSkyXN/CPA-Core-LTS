@@ -55,6 +55,8 @@ func resultForAuth(auth *Auth, provider, model string, success bool, resultErr *
 	}
 	if auth != nil {
 		result.AuthID = auth.ID
+		result.AccountID = auth.ConfiguredAccountID()
+		result.accountIDCaptured = true
 		result.AccessToken = authAccessToken(auth)
 		result.CredentialVersion = auth.CredentialVersion
 		result.RegistrationEpoch = auth.RegistrationEpoch
