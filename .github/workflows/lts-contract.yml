@@ -22,6 +22,7 @@ jobs:
         run: |
           scripts/generate-lts-release-notes_test.sh
           python3 .github/scripts/test_publish_lts_assets.py -v
+          python3 .github/scripts/test_update_pat_release_notes.py -v
 
       - name: Check LTS protected sentinels
         run: scripts/check-lts-contract.sh

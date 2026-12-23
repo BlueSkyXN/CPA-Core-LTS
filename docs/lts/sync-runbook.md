@@ -230,15 +230,22 @@ git diff --check
 
 ## Release note contract
 
-正式发版使用 annotated `v*-lts-*` tag。tag subject 是用户可见摘要，tag body 必须包含且只能包含一条显式配套版本：
+正式发版使用 annotated `v*-lts-*` tag。Release 主标题固定为纯版本号（例如 `v1-lts-0.2.23`）。tag 第 1 行（subject）作为正文顶部副标题（简短一句话，不塞升级步骤或“无需迁移”）；正文第 2 段及以后按需用免 `#` 分段标签写 `升级须知：`（仅在存在破坏性变更、配置变化、插件 Schema 升级顺序或回退要求时填写）与 `本版变化：`，脚本会自动转为 Markdown `##` 标题（避免普通 `git tag -a` 误把 `#` 当注释删掉；若直接写 `##` 标题需加 `git tag -a --cleanup=verbatim`）。末尾必须包含且仅包含一条 `Companion-Panel` trailer（可选 `Upstream-Baseline` 覆盖自动检测的上游基线）：
 
 ```text
-Core LTS: upstream full-sync through ..., retained LTS fixes
+CodeBuddy/Qoder 标准配额查询与 Codex Luna Reserve 回退
 
-Companion-Panel: v1-lts-0.0.13
+升级须知：
+- 移除 `gpt-daybreak-blue-latest` 旧别名，相关客户端请改选可用模型。
+
+本版变化：
+- **新增**：CodeBuddy 0.2.6 与 Qoder 0.3.5 支持标准只读配额查询。
+- **新增**：Codex 确认额度耗尽后立即冷却，并支持按需开启 Luna Reserve 回退。
+
+Companion-Panel: v1-lts-0.2.17
 ```
 
-`scripts/generate-lts-release-notes.sh` 不按发布时间猜测 Panel 版本，也不从 PR 顺序合成摘要。`workflow_dispatch` 重跑已有 Release 时默认保留人工修订过的标题和正文；只有明确启用 `rewrite_release_notes` 才重新生成。发版前运行 `scripts/generate-lts-release-notes_test.sh`，并在发布后回读配套链接、资产和 Latest 状态。
+`scripts/generate-lts-release-notes.sh` 自动从 tag 祖先识别上游 `CLIProxyAPI` 基线并生成配套版本与镜像表、通过 `.github/release.yml` 规范化 `## 变更明细`，并将 Core 下载包与 `checksums.txt` 说明折叠在底部；不按发布时间猜测 Panel 版本，也不从 PR 顺序合成摘要。`pat-provider-delivery.yml` 发布 PAT 插件与镜像后，会由 `.github/scripts/update-pat-release-notes.py` 自动回填 `<!-- sky-cpa-core-lts-pat-providers:start/end -->` 区块。`workflow_dispatch` 重跑已有 Release 时默认保留人工修订过的标题和正文；只有明确启用 `rewrite_release_notes` 才重新生成。发版前运行 `scripts/generate-lts-release-notes_test.sh` 与 `python3 .github/scripts/test_update_pat_release_notes.py -v`，并在发布后回读配套链接、资产和 Latest 状态。
 
 ## PR body checklist
 
