@@ -110,13 +110,14 @@ type modelStats struct {
 
 // RequestDetail stores request-level metadata and token usage for a single request.
 type RequestDetail struct {
-	Execution             *coreusage.Execution        `json:"execution,omitempty"`
-	CacheObservation      *coreusage.CacheObservation `json:"cache_observation,omitempty"`
-	RequestID             string                      `json:"request_id,omitempty"`
-	DiagnosticsID         string                      `json:"diagnostics_id,omitempty"`
-	DiagnosticsInstanceID string                      `json:"diagnostics_instance_id,omitempty"`
-	Timestamp             time.Time                   `json:"timestamp"`
-	LatencyMs             int64                       `json:"latency_ms"`
+	Execution             *coreusage.Execution            `json:"execution,omitempty"`
+	ReasoningObservation  *coreusage.ReasoningObservation `json:"reasoning_observation,omitempty"`
+	CacheObservation      *coreusage.CacheObservation     `json:"cache_observation,omitempty"`
+	RequestID             string                          `json:"request_id,omitempty"`
+	DiagnosticsID         string                          `json:"diagnostics_id,omitempty"`
+	DiagnosticsInstanceID string                          `json:"diagnostics_instance_id,omitempty"`
+	Timestamp             time.Time                       `json:"timestamp"`
+	LatencyMs             int64                           `json:"latency_ms"`
 	// TimingVersion identifies the semantic timing contract used by the
 	// optional timing fields below. Zero is retained for migrated legacy rows.
 	TimingVersion uint32 `json:"timing_version,omitempty"`
@@ -477,7 +478,7 @@ func (snapshot StatisticsSnapshot) ValidateCanonicalV3TokenStats() error {
 	for _, api := range snapshot.APIs {
 		for _, model := range api.Models {
 			for _, detail := range model.Details {
-				if !validTokenBreakdownDetail(detail) || !detail.CacheObservation.Valid() || !detail.Execution.Valid() {
+				if !validTokenBreakdownDetail(detail) || !detail.CacheObservation.Valid() || !detail.ReasoningObservation.Valid(detail.ReasoningEffort, detail.Tokens.ReasoningTokens) || !detail.Execution.Valid() {
 					return ErrInvalidCanonicalTokenStats
 				}
 			}
@@ -689,6 +690,9 @@ func (s *RequestStatistics) Record(ctx context.Context, record coreusage.Record)
 		FailureReason:         failureReason,
 		FailureStatus:         failureStatus,
 		TraceID:               record.TraceID,
+	}
+	if record.ReasoningObservation.Valid(requestDetail.ReasoningEffort, detail.ReasoningTokens) {
+		requestDetail.ReasoningObservation = record.ReasoningObservation.Clone()
 	}
 	requestDetail.setRequestSize(record.Size.Canonical())
 	requestDetail = normaliseRequestSizeFields(requestDetail)
@@ -950,7 +954,7 @@ func (s *RequestStatistics) MergeSnapshot(snapshot StatisticsSnapshot) (MergeRes
 				if !validCanonicalTimingDetail(detail) {
 					return MergeResult{}, ErrInvalidCanonicalTimingStats
 				}
-				if !validTokenBreakdownDetail(detail) || !detail.CacheObservation.Valid() {
+				if !validTokenBreakdownDetail(detail) || !detail.CacheObservation.Valid() || !detail.ReasoningObservation.Valid(detail.ReasoningEffort, detail.Tokens.ReasoningTokens) {
 					return MergeResult{}, ErrInvalidCanonicalTokenStats
 				}
 				key := makeUsageDedupKey(apiName, modelName, detail)
@@ -1556,6 +1560,7 @@ func sumNonNegativeTokenCounts(tokens ...int64) (int64, bool) {
 func cloneRequestDetail(detail RequestDetail) RequestDetail {
 	detail.Execution = detail.Execution.Clone()
 	detail.CacheObservation = detail.CacheObservation.Clone()
+	detail.ReasoningObservation = detail.ReasoningObservation.Clone()
 	detail.Tokens = cloneTokenStats(detail.Tokens)
 	detail.OutputTiming = detail.OutputTiming.Clone()
 	if detail.TokenBreakdown != nil {

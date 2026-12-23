@@ -83,7 +83,11 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		executionID = uuid.NewString()
 	}
 	reasoningEffort := strings.TrimSpace(record.ReasoningEffort)
-	if reasoningEffort == "" {
+	observation := record.ReasoningObservation
+	if !observation.Valid(reasoningEffort, record.Detail.ReasoningTokens) {
+		observation = nil
+	}
+	if reasoningEffort == "" && !observation.DefaultEffort() {
 		reasoningEffort = coreusage.ReasoningEffortFromContext(ctx)
 	}
 	serviceTier := strings.TrimSpace(record.ServiceTier)
@@ -223,6 +227,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		IsFork:                clientRequestMetadata.IsFork,
 		IsCompaction:          clientRequestMetadata.IsCompaction,
 		ReasoningEffort:       reasoningEffort,
+		ReasoningObservation:  observation.Clone(),
 		ServiceTier:           serviceTier,
 		RequestServiceTier:    requestServiceTier,
 		OutboundServiceTier:   outboundServiceTier,
@@ -308,6 +313,8 @@ type queuedUsageDetail struct {
 	Iterations            []coreusage.IterationUsage  `json:"iterations,omitempty"`
 	CostDetails           *coreusage.CostDetails      `json:"cost_details,omitempty"`
 	Measurements          []coreusage.Measurement     `json:"measurements,omitempty"`
+
+	ReasoningObservation *coreusage.ReasoningObservation `json:"reasoning_observation,omitempty"`
 }
 
 type requestDetail struct {

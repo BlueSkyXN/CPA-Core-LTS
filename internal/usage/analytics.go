@@ -142,9 +142,10 @@ type AnalyticsData struct {
 	RequestSize *AnalyticsRequestSize `json:"requestSize,omitempty"`
 }
 type AnalyticsOptions struct {
-	Models     []string        `json:"models"`
-	Identities []QueryIdentity `json:"identities"`
-	Efforts    []string        `json:"efforts"`
+	Models           []string        `json:"models"`
+	Identities       []QueryIdentity `json:"identities"`
+	Efforts          []string        `json:"efforts"`
+	HasDefaultEffort bool            `json:"has_default_effort,omitempty"`
 }
 type QueryAnalyticsResult struct {
 	Version          int               `json:"version"`
@@ -213,7 +214,7 @@ func analyticsAddRequestSize(r *AnalyticsRequestSize, d RequestDetail) {
 // eligibility rules as QueryMetrics: requests with output tokens and
 // a positive latency contribute, the decode-window series additionally needs a
 // measured first byte that arrives before completion, and the visible series
-// needs reasoning tokens that do not exceed the reported output.
+// needs a known reasoning count that does not exceed the reported output.
 func analyticsAddThroughput(p *AnalyticsThroughputPoint, d RequestDetail) {
 	outputCount, reasoningCount, knownOutput := performanceOutputTokens(d)
 	if !knownOutput || outputCount <= 0 || d.LatencyMs <= 0 {
@@ -228,7 +229,7 @@ func analyticsAddThroughput(p *AnalyticsThroughputPoint, d RequestDetail) {
 		p.DecodeDurationMS += duration
 		p.OutputSamples++
 	}
-	if reasoningCount <= outputCount {
+	if d.reasoningTokensKnown() && reasoningCount <= outputCount {
 		p.VisibleTokens += output - float64(reasoningCount)
 		p.VisibleDurationMS += latency
 		p.VisibleSamples++
@@ -390,6 +391,7 @@ func (s *RequestStatistics) buildAnalytics(ctx context.Context, q QueryRequest, 
 	r.Data.Histogram.Counts = make([]int, len(analyticsEdges))
 	models := map[string]bool{}
 	efforts := map[string]bool{}
+	hasDefaultEffort := false
 	identities := map[QueryIdentity]bool{}
 	statuses := map[int]int64{}
 	reasons := map[string]int64{}
@@ -411,7 +413,11 @@ func (s *RequestStatistics) buildAnalytics(ctx context.Context, q QueryRequest, 
 		}
 		if q.IncludeOptions {
 			models[model] = true
-			efforts[strings.ToLower(strings.TrimSpace(d.ReasoningEffort))] = true
+			if d.ReasoningObservation.DefaultEffort() {
+				hasDefaultEffort = true
+			} else {
+				efforts[strings.ToLower(strings.TrimSpace(d.ReasoningEffort))] = true
+			}
 			identities[QueryIdentity{d.Source, d.AuthIndex}] = true
 			if len(models)+len(identities)+len(efforts) > maxAnalyticsGroups {
 				return ErrAnalyticsTooLarge
@@ -605,7 +611,7 @@ func (s *RequestStatistics) buildAnalytics(ctx context.Context, q QueryRequest, 
 		return nil, err
 	}
 	if q.IncludeOptions {
-		r.Options = &AnalyticsOptions{Models: []string{}, Identities: []QueryIdentity{}, Efforts: []string{}}
+		r.Options = &AnalyticsOptions{Models: []string{}, Identities: []QueryIdentity{}, Efforts: []string{}, HasDefaultEffort: hasDefaultEffort}
 		for effort := range efforts {
 			r.Options.Efforts = append(r.Options.Efforts, effort)
 		}

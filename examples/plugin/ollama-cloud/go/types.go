@@ -16,7 +16,7 @@ import (
 
 const (
 	providerID    = "ollama-cloud"
-	pluginVersion = "0.1.2"
+	pluginVersion = "0.1.3"
 )
 
 //go:embed ollama.svg
@@ -50,9 +50,14 @@ func parseAccount(req pluginapi.AuthParseRequest) (pluginapi.AuthParseResponse, 
 	}
 	return pluginapi.AuthParseResponse{Handled: true, Auth: pluginapi.AuthData{
 		Provider: providerID, FileName: req.FileName, Label: label, StorageJSON: req.RawJSON,
-		// Core uses api_key attributes as usage source identifiers. Use its standard
-		// header transport for the secret and keep account attribution on the auth index.
-		Attributes: map[string]string{"base_url": cloudOrigin + "/v1", "auth_kind": "apikey", "header:Authorization": "Bearer " + a.Key},
+		// Use CPA's OAuth routing and aliases for this file-backed account.
+		// Ollama still authenticates with a long-lived key sent only in the header.
+		Attributes: map[string]string{
+			"auth_kind":            "oauth",
+			"auth_mode":            "api_key",
+			"base_url":             cloudOrigin + "/v1",
+			"header:Authorization": "Bearer " + a.Key,
+		},
 	}}, nil
 }
 
@@ -174,7 +179,12 @@ func cloudModels(call hostCall, callback string) (pluginapi.ModelResponse, error
 			continue
 		}
 		seen[name] = true
-		result.Models = append(result.Models, pluginapi.ModelInfo{ID: name, Name: name, DisplayName: name, Object: "model", OwnedBy: "ollama", Type: providerID})
+		// /api/tags does not describe effort levels. Let Ollama resolve them
+		// instead of treating missing metadata as a non-thinking model.
+		result.Models = append(result.Models, pluginapi.ModelInfo{
+			ID: name, Name: name, DisplayName: name, Object: "model",
+			OwnedBy: "ollama", Type: providerID, UserDefined: true,
+		})
 	}
 	return result, nil
 }

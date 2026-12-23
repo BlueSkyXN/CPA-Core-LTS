@@ -66,7 +66,8 @@ type Record struct {
 	// Empty preserves the legacy/unknown meaning for existing executors.
 	UsageProvenance string
 	// ReasoningEffort stores the translated upstream thinking level for request event logs.
-	ReasoningEffort string
+	ReasoningEffort      string
+	ReasoningObservation *ReasoningObservation
 	// ServiceTier stores the client-requested service tier.
 	ServiceTier string
 	// RequestServiceTier explicitly aliases the client-requested service tier for

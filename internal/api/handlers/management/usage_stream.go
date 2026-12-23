@@ -480,7 +480,7 @@ var (
 		"response_service_tier", "effective_service_tier", "response_cyber_program",
 		"tokens", "failed", "generate", "failure_reason", "failure_status",
 		"timing_version", "ttft_ms", "ttfa_ms", "trace_id", "size_version",
-		"cache_observation", "execution", "client_request_bytes", "client_request_encoding", "upstream_transport",
+		"cache_observation", "reasoning_observation", "execution", "client_request_bytes", "client_request_encoding", "upstream_transport",
 		"upstream_request_bytes", "upstream_request_wire_bytes",
 		"upstream_request_encoding", "upstream_response_bytes",
 	}
@@ -1221,7 +1221,7 @@ func (s *usageImportScratch) decodeDetailsArray(dec *json.Decoder, version int) 
 			continue
 		}
 		// 旧版归档也可能携带扩展观测。仅合并能按 v3 再次恢复的记录。
-		if !detail.CacheObservation.Valid() {
+		if !detail.CacheObservation.Valid() || !detail.ReasoningObservation.Valid(detail.ReasoningEffort, detail.Tokens.ReasoningTokens) {
 			recordSem(usage.ErrInvalidCanonicalTokenStats)
 			continue
 		}
@@ -1265,6 +1265,9 @@ func (s *usageImportScratch) validateDetailRawShape(rawDetail []byte, version in
 		return err
 	}
 	if err := s.validateTokenBreakdownRawShape(s.detailObj, version); err != nil {
+		return err
+	}
+	if err := validateUsageReasoningShape(s.detailObj, version); err != nil {
 		return err
 	}
 	if err := validateUsageExecutionShape(s.detailObj, version); err != nil {
