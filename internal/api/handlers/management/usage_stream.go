@@ -475,7 +475,7 @@ var (
 	usageModelFields  = []string{"total_requests", "total_tokens", "details"}
 	usageDetailFields = []string{
 		"timestamp", "latency_ms", "ttfb_ms", "output_timing", "token_breakdown",
-		"source", "auth_index", "alias", "upstream_model", "reasoning_effort",
+		"source", "auth_index", "account_id", "alias", "upstream_model", "reasoning_effort",
 		"service_tier", "request_service_tier", "outbound_service_tier",
 		"response_service_tier", "effective_service_tier", "response_cyber_program",
 		"tokens", "failed", "generate", "failure_reason", "failure_status",

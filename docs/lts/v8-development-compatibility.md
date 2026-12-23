@@ -6,6 +6,10 @@
 
 ## 配置与 API
 
+可用 `-check-config -config <path>` 在启动前只读检查本地配置。命令输出 JSON 检查结果后退出，不启动服务。
+
+上游凭据组和组内各个 Key 可填写可选的 `account-id`。单个 Key 省略该字段时继承组设置。请使用非敏感的逻辑标识，因为它会进入请求事件、插件元数据和用量记录。配置后，用量来源 `source` 优先使用该标识，同时在明细、导出与队列中提供 `account_id`。原有的 `auth_index` 保持独立，旧统计可继续导入，历史记录不回填。
+
 - Go module 为 `github.com/router-for-me/CLIProxyAPI/v8`。模型调用仍使用 `/v1/responses`、`/v1/messages` 等原路径。
 - `/v0/management` 的 LTS 完整 usage、Flow、插件/readiness 和结构化兼容 setters 保留。新增 `/v8/management/config`、`/config.yaml` 与配置子路径。
 - v8 配置请求发送直接 JSON 值：PATCH 对象合并、数组整体替换，DELETE 显式删除，不使用 v0 的 `{"value": ...}` 包装。

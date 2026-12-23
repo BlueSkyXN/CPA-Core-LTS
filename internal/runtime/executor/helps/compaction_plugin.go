@@ -164,7 +164,15 @@ func (spec CompactionPromptSpec) PreparePluginOrDefaultCompactionSummaryPayload(
 	if publicMode {
 		return PrepareAntigravityPublicCompactionSummaryPayloadWithPrompt(sourcePayload, baseModel, customPrompt), nil
 	}
-	return PrepareAntigravityCompactionSummaryPayloadWithPrompt(sourcePayload, baseModel, customPrompt), nil
+	doc := ojson.NewDoc(sourcePayload)
+	// A tool-free summary cannot inherit the client's clock-dependent mode.
+	if doc.Get(sdkPersistentPath).Exists() {
+		if err := removeSDKPersistentSetting(doc, ""); err != nil {
+			return nil, err
+		}
+	}
+	PrepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc, baseModel, customPrompt)
+	return doc.Bytes(), nil
 }
 
 // PrepareRoutedSummary preserves native checkpoints only when the route's

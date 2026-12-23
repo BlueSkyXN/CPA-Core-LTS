@@ -22,6 +22,7 @@ import (
 )
 
 type codexReasoningReplayScope struct {
+	persistent         *helps.CodexPersistentTurn
 	modelName          string
 	sessionKey         string
 	requestFingerprint string
@@ -77,8 +78,36 @@ func resolveCodexReasoningReplayScopeOnly(ctx context.Context, from sdktranslato
 	return codexReasoningReplayScopeFromRequest(ctx, from, req, opts, body)
 }
 
+// 仅跨模型回退需要重建请求。自愈重试保留会话归属，跳过代理缓存注入。
+// 只有本次实际插入了回放项，才允许针对签名拒绝发起自愈重试。
+func prepareCodexReplayDoc(ctx context.Context, from sdktranslator.Format, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, doc *ojson.Doc, items []ojson.Result) ([]ojson.Result, codexReasoningReplayScope, bool, error) {
+	if _, _, fallback := codexModelFallbackMetadata(opts); fallback {
+		body, scope, skipReplay, err := prepareCodexModelFallbackBody(ctx, from, req, opts, doc.Bytes())
+		if err != nil {
+			return nil, scope, false, err
+		}
+		*doc = *ojson.NewDoc(body)
+		items = nil
+		if skipReplay {
+			return items, scope, false, nil
+		}
+	}
+	if req.Metadata[cliproxyexecutor.CodexReplaySelfHealMetadataKey] == true {
+		return items, codexReasoningReplayScopeFromRequestDocWithItems(ctx, from, req, opts, doc, items), false, nil
+	}
+	scope, injected, err := applyCodexReasoningReplayCacheRequiredDocWithItems(ctx, from, req, opts, doc, items)
+	if injected {
+		items = nil
+	}
+	return items, scope, injected, err
+}
+
 func applyCodexReasoningReplayCacheRequiredDoc(ctx context.Context, from sdktranslator.Format, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, doc *ojson.Doc) (codexReasoningReplayScope, bool, error) {
-	scope := codexReasoningReplayScopeFromRequestDoc(ctx, from, req, opts, doc)
+	return applyCodexReasoningReplayCacheRequiredDocWithItems(ctx, from, req, opts, doc, nil)
+}
+
+func applyCodexReasoningReplayCacheRequiredDocWithItems(ctx context.Context, from sdktranslator.Format, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, doc *ojson.Doc, inputItems []ojson.Result) (codexReasoningReplayScope, bool, error) {
+	scope := codexReasoningReplayScopeFromRequestDocWithItems(ctx, from, req, opts, doc, inputItems)
 	if !scope.valid() {
 		return scope, false, nil
 	}
@@ -107,6 +136,10 @@ func codexReasoningReplayScopeFromRequest(ctx context.Context, from sdktranslato
 }
 
 func codexReasoningReplayScopeFromRequestDoc(ctx context.Context, from sdktranslator.Format, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, doc *ojson.Doc) codexReasoningReplayScope {
+	return codexReasoningReplayScopeFromRequestDocWithItems(ctx, from, req, opts, doc, nil)
+}
+
+func codexReasoningReplayScopeFromRequestDocWithItems(ctx context.Context, from sdktranslator.Format, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, doc *ojson.Doc, inputItems []ojson.Result) codexReasoningReplayScope {
 	if !codexReasoningReplayEnabledForSource(from) || doc == nil {
 		return codexReasoningReplayScope{}
 	}
@@ -114,7 +147,9 @@ func codexReasoningReplayScopeFromRequestDoc(ctx context.Context, from sdktransl
 	if modelName == "" {
 		modelName = thinking.ParseSuffix(req.Model).ModelName
 	}
-	inputItems := doc.Get("input").Array()
+	if inputItems == nil {
+		inputItems = doc.Get("input").Array()
+	}
 	return codexReasoningReplayScope{
 		modelName:          modelName,
 		sessionKey:         codexReasoningReplaySessionKeyDoc(ctx, from, req, opts, doc),
@@ -837,6 +872,7 @@ func shortenCodexReplayCallIDIfNeeded(id string) string {
 }
 
 func cacheCodexReasoningReplayFromCompleted(scope codexReasoningReplayScope, completedData []byte) {
+	scope.persistent.RememberToolCall(completedData)
 	if !scope.valid() {
 		return
 	}

@@ -55,6 +55,7 @@ type UsageReporter struct {
 	expectedUpstreamModel      string
 	authID                     string
 	authIndex                  string
+	accountID                  string
 	authMu                     sync.RWMutex
 	accessTokenHash            string
 	requestScopedCfg           *internalconfig.Config
@@ -196,6 +197,7 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 	if auth != nil {
 		reporter.authID = auth.ID
 		reporter.authIndex = auth.EnsureIndex()
+		reporter.accountID = auth.ConfiguredAccountID()
 		reporter.accessTokenHash = authAccessTokenSHA256(auth)
 		reporter.requestScopedRules = cliproxyauth.ResolveRequestScopedErrorRules(auth, requestScopedCfg)
 	}
@@ -514,14 +516,8 @@ func translatedEffortObservation(payload []byte, format, effort string) string {
 			inference = inference || (value.IsArray() || value.Type == ojson.String) && (format == "openai-response" || format == "codex" || format == "xai" || format == "interactions")
 		case "contents":
 			inference = inference || format == "gemini" && value.IsArray()
-		case "reasoning_effort", "thinking", "think", "enable_thinking", "thinking_budget":
-			selector = true
-		case "reasoning":
-			selector = !value.IsObject() || value.Get("effort").Exists()
-		case "output_config":
-			selector = value.Get("effort").Exists()
-		case "generationConfig", "generation_config":
-			selector = value.Get("thinkingConfig").Exists() || value.Get("thinking_level").Exists() || value.Get("thinking_budget").Exists()
+		default:
+			selector = isEffortSelector(key.Str, value)
 		}
 		return !selector
 	})
@@ -529,6 +525,35 @@ func translatedEffortObservation(payload []byte, format, effort string) string {
 		return "absent"
 	}
 	return ""
+}
+
+func isEffortSelector(key string, value ojson.Result) bool {
+	switch key {
+	case "reasoning_effort", "thinking", "think", "enable_thinking", "thinking_budget":
+		return true
+	case "reasoning":
+		return !value.IsObject() || value.Get("effort").Exists()
+	case "output_config":
+		return value.Get("effort").Exists()
+	case "generationConfig", "generation_config":
+		return value.Get("thinkingConfig").Exists() || value.Get("thinking_level").Exists() || value.Get("thinking_budget").Exists()
+	}
+	return false
+}
+
+func codexDocEffortObservation(doc *ojson.Doc, format, effort string, inference bool) string {
+	if effort != "" {
+		return "present"
+	}
+	if !inference || (format != "codex" && format != "openai-response") {
+		return ""
+	}
+	for _, key := range []string{"reasoning_effort", "thinking", "think", "enable_thinking", "thinking_budget", "reasoning", "output_config", "generationConfig", "generation_config"} {
+		if value := doc.Get(key); value.Exists() && isEffortSelector(key, value) {
+			return ""
+		}
+	}
+	return "absent"
 }
 
 // SetTranslatedRequestMetadata captures usage-relevant values from the final
@@ -692,12 +717,57 @@ func (r *UsageReporter) InheritCodexEffort(parentUpdate string) string {
 	return parentUpdate
 }
 
+// SetTranslatedCodexRequestMetadataDoc captures post-finalization Codex usage
+// metadata directly from doc without materializing a contiguous byte slice.
+func (r *UsageReporter) SetTranslatedCodexRequestMetadataDoc(doc *ojson.Doc, inputItems []ojson.Result, format string) {
+	if r == nil {
+		return
+	}
+	// Reuse the existing input scan. Looking up the whole input on an edited
+	// Doc can serialize every image again just to check its JSON type.
+	inference := inputItems != nil
+	r.reasoning = thinking.ExtractCodexTranslatedReasoningEffortDoc(doc, inputItems, format, func(doc *ojson.Doc) string {
+		effort, recognized := scanCodexUsageInput(doc)
+		inference = recognized
+		return effort
+	})
+	r.effortObservation = codexDocEffortObservation(doc, format, r.reasoning, inference)
+	r.outboundTier = extractEffectiveServiceTierDoc(doc)
+	r.execution.mu.Lock()
+	if r.execution.data.CompactionMode == "cpa" && !r.execution.copilot {
+		r.execution.outboundModel = strings.Clone(doc.Get("model").Str)
+	}
+	r.execution.mu.Unlock()
+	r.timingMu.Lock()
+	r.timingFormat = sdktranslator.FromString(format)
+	if doc.Get("stream").Type == ojson.True {
+		r.timingEnabled = true
+	}
+	if r.timing != nil {
+		r.timing.configure(r.timingFormat, r.timingEnabled)
+	}
+	r.timingMu.Unlock()
+}
+
 func extractEffectiveServiceTier(payload []byte) string {
 	if len(payload) == 0 || !ojson.ValidBytes(payload) {
 		return ""
 	}
+	return extractEffectiveServiceTierFromGetter(func(path string) ojson.Result {
+		return ojson.GetBytesNoCopy(payload, path)
+	})
+}
+
+func extractEffectiveServiceTierDoc(doc *ojson.Doc) string {
+	if doc == nil || doc.Len() == 0 {
+		return ""
+	}
+	return extractEffectiveServiceTierFromGetter(doc.Get)
+}
+
+func extractEffectiveServiceTierFromGetter(get func(string) ojson.Result) string {
 	for _, path := range []string{"service_tier", "request.service_tier", "interaction.service_tier"} {
-		if node := ojson.GetBytesNoCopy(payload, path); node.Type == ojson.String {
+		if node := get(path); node.Type == ojson.String {
 			if tier := strings.TrimSpace(node.String()); tier != "" {
 				return strings.Clone(tier)
 			}
@@ -1249,6 +1319,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		ResponseCyberProgram: detail.ResponseCyberProgram,
 		SelectionID:          r.selectionID,
 		HomeSelection:        r.homeSelection,
+		AccountID:            r.accountID,
 		ResponseModel:        responseModel,
 		Generate:             usage.GenerateFlag(r.generate),
 		Stream:               r.stream,
@@ -1627,6 +1698,9 @@ func resolveUsageSource(auth *cliproxyauth.Auth, ctxAPIKey string) string {
 	if auth != nil {
 		if isFileBackedAPIKeyUsageAuth(auth) {
 			return safeFileAPIKeyUsageSource(auth)
+		}
+		if accountID := auth.ConfiguredAccountID(); accountID != "" {
+			return accountID
 		}
 		provider := strings.TrimSpace(auth.Provider)
 		if strings.EqualFold(provider, "vertex") {
@@ -3255,9 +3329,22 @@ func ParseRequestImageDetails(requestPayload []byte, contentType ...string) *usa
 		return nil
 	}
 	root := util.ParseGJSONBytesNoCopy(requestPayload)
+	return parseRequestImageDetailsFromGetter(root.Get)
+}
+
+// ParseRequestImageDetailsDoc extracts requested image parameters directly from a
+// finalized doc without materializing a contiguous byte slice.
+func ParseRequestImageDetailsDoc(doc *ojson.Doc) *usage.ImageDetails {
+	if doc == nil || doc.Len() == 0 {
+		return nil
+	}
+	return parseRequestImageDetailsFromGetter(doc.Get)
+}
+
+func parseRequestImageDetailsFromGetter(get func(string) ojson.Result) *usage.ImageDetails {
 	pick := func(paths ...string) string {
 		for _, p := range paths {
-			if v := root.Get(p); v.Type == ojson.String {
+			if v := get(p); v.Type == ojson.String {
 				if s := cloneTrimmedString(v.String()); s != "" {
 					return s
 				}
@@ -3278,7 +3365,7 @@ func ParseRequestImageDetails(requestPayload []byte, contentType ...string) *usa
 		InputFidelity:  pick("input_fidelity"),
 	}
 	if isEmptyImageDetails(out) {
-		for _, tool := range root.Get("tools").Array() {
+		for _, tool := range get("tools").Array() {
 			if strings.TrimSpace(tool.Get("type").String()) != "image_generation" {
 				continue
 			}

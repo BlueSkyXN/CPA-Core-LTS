@@ -543,6 +543,28 @@ func TestFinalizeExcludesUnrouted404FromForceLog(t *testing.T) {
 	}
 }
 
+type deferredRequestSourceFixture []logging.DeferredAPIRequest
+
+func (s deferredRequestSourceFixture) SnapshotDeferredAPIRequests() []logging.DeferredAPIRequest {
+	return s
+}
+
+func TestDeferredRequestSourceReachesBothErrorLogWriters(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set(logging.DeferredAPIRequestContextKey, deferredRequestSourceFixture{
+		func() []byte { return []byte("first") }, nil, func() []byte { return []byte("second") },
+	})
+	w := &ResponseWriterWrapper{}
+	writer := w.extractDeferredAPIRequestWriter(c)
+	if !hasRecordedUpstreamActivity(c) || writer == nil {
+		t.Fatal("deferred upstream attempts lost in error-only logging")
+	}
+	var buf bytes.Buffer
+	if _, err := writer.WriteTo(&buf); err != nil || buf.String() != "firstsecond" || !bytes.Equal(buf.Bytes(), w.extractDeferredAPIRequest(c)) {
+		t.Fatalf("inconsistent deferred request writers: %q, %v", buf.String(), err)
+	}
+}
+
 func TestFinalizeLogsUnrouted404WhenUpstreamEvidenceOrPanicExists(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

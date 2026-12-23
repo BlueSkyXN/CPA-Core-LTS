@@ -13,6 +13,8 @@ CPA Core LTS は `router-for-me/CLIProxyAPI` の長期メンテナンス fork �
 - Companion Web UI: <https://github.com/BlueSkyXN/CPA-Panel-LTS>
 - Default panel release source: `https://github.com/BlueSkyXN/CPA-Panel-LTS`
 
+[Ollama Cloud ガイド（中国語）](docs/lts/ollama-cloud.md) では、モデルの別名、`xhigh` と `max` の指定方法、推論トークン数の未報告と 0 の見分け方を説明します。
+
 ## メンテナンスモデル
 
 この fork は、選択したベースライン以降の upstream が完全な usage statistics フローを変更または削除したため存在します。本リポジトリの目的は、CLI proxy core をメンテナンス可能な状態に保ちながら、`v6.9.49` 時代の統計機能を保持することです。

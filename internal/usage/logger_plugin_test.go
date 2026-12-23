@@ -460,6 +460,7 @@ func TestRequestStatisticsMergeSnapshotDedupIgnoresLatencyAndServiceTiers(t *tes
 							LatencyMs:            2500,
 							Source:               "user@example.com",
 							AuthIndex:            "0",
+							AccountID:            "new-account",
 							ServiceTier:          "priority",
 							RequestServiceTier:   "priority",
 							ResponseServiceTier:  "standard",

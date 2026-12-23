@@ -35,6 +35,7 @@ docs/*
 !docs/lts/*.md
 !docs/lts/*.yaml
 !docs/lts/*.yml
+!docs/codex-persistent.md
 !docs/management-api-v8.md
 !docs/websocket-tunnel.md
 !docs/websocket-tunnel_CN.md

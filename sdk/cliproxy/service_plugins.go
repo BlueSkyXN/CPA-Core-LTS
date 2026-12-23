@@ -51,6 +51,8 @@ var registerPluginExecutors = func(host *pluginhost.Host, manager *coreauth.Mana
 	host.RegisterExecutors(manager, registry.GetGlobalRegistry())
 }
 
+var supportPluginHeaderValue = pluginhost.SupportPluginHeaderValue
+
 // modelRegistrationTaskHook, if set, runs after auth-update commits and before
 // model registration workers start. Tests use it to prove registration no longer
 // holds authUpdateMu. authID is empty for tasks not tied to one auth update.
@@ -67,7 +69,7 @@ var modelRegistrationTaskPostRunHook func(authID string)
 // Parameters:
 //   - plugin: The usage plugin to register
 func (s *Service) RegisterUsagePlugin(plugin usage.Plugin) {
-	usage.RegisterPlugin(plugin)
+	s.usageMgr().Register(plugin)
 }
 
 func (s *Service) registerPluginAuthParser() {
@@ -122,6 +124,7 @@ func (s *Service) syncPluginRuntimeConfigForConfig(ctx context.Context, cfg *con
 	}
 	s.registerPluginAuthParser()
 	if s.pluginHost == nil {
+		sdktranslator.SetPluginHooks(nil)
 		return false
 	}
 	s.pluginHost.RegisterFrontendAuthProviders()
@@ -131,8 +134,12 @@ func (s *Service) syncPluginRuntimeConfigForConfig(ctx context.Context, cfg *con
 	if s.accessManager != nil {
 		s.accessManager.SetProviders(sdkaccess.RegisteredProviders())
 	}
-	s.pluginHost.RegisterUsagePlugins()
-	sdktranslator.SetPluginHooks(s.pluginHost)
+	s.pluginHost.RegisterUsagePluginsTo(s.usageMgr())
+	if cfg != nil && cfg.Plugins.Enabled && supportPluginHeaderValue() == "1" {
+		sdktranslator.SetPluginHooks(s.pluginHost)
+	} else {
+		sdktranslator.SetPluginHooks(nil)
+	}
 	if s.server != nil {
 		s.server.RefreshPluginManagementRoutes()
 	}

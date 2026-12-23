@@ -1219,7 +1219,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						// 保留活动请求的连接失败，已完成请求由 reporter 的单次发布保护。
 						reporter.PublishFailure(ctx, credentialErr)
 					}
-					if send(cliproxyexecutor.StreamChunk{Payload: payload}) {
+					if send(cliproxyexecutor.StreamChunk{Payload: payload, PairedTerminalError: true}) {
 						send(cliproxyexecutor.StreamChunk{Err: credentialErr})
 					}
 					return

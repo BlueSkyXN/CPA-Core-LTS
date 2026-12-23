@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -76,31 +77,31 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	if len(opts.OriginalRequest) > 0 {
 		originalPayload = opts.OriginalRequest
 	}
-	hasPayloadRules := helps.HasConfiguredPayloadRules(e.cfg)
+	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
+	translateOriginal, useDocForOriginalTools := prepareCodexOriginalPayloadMode(e.cfg, e.Identifier(), baseModel, to.String(), originalPayload, req.Payload, req, opts, auth, !useSIWC)
 	var translateOriginalPayload []byte
-	if hasPayloadRules {
+	if translateOriginal {
 		translateOriginalPayload = originalPayload
 	}
 	targetModel := resolveResponsesSignatureTargetModel(baseModel, req, opts)
-	originalTranslated, body, updatesChanged, err := translateCodexRequestPairWithUpdateIntentContext(ctx, from, codexRequestTarget(from, nativeAPI), targetModel, translateOriginalPayload, req.Payload, true, isCompat)
+	originalTranslated, doc, inputItems, updatesChanged, err := translateCodexRequestPairDocWithUpdateIntentContext(ctx, from, codexRequestTarget(from, nativeAPI), targetModel, translateOriginalPayload, req.Payload, true, isCompat)
 	if err != nil {
 		return nil, err
 	}
-	if hasPayloadRules {
+	if translateOriginal {
 		originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
 	}
-	doc := ojson.NewDoc(body)
 	if shouldPreserveFullCodexOpenAIInclude(ctx, auth, baseURL, opts.Headers) {
-		if hasPayloadRules {
+		if translateOriginal {
 			originalTranslated = helps.PreserveCodexOpenAIResponsesInclude(originalTranslated, originalPayload, from)
 		}
 		helps.PreserveCodexOpenAIResponsesIncludeDoc(doc, req.Payload, from)
 	}
 	if shouldNormalizeCodexInputAudioToDataURL(ctx, auth, baseURL, opts.Headers) {
-		if hasPayloadRules {
+		if translateOriginal {
 			originalTranslated = helps.NormalizeCodexInputAudio(originalTranslated)
 		}
-		helps.NormalizeCodexInputAudioDoc(doc)
+		inputItems, _ = helps.NormalizeCodexInputAudioDocWithItems(doc, inputItems)
 	}
 	if !nativeAPI {
 		normalizeCodexOutputBudgetDoc(doc)
@@ -109,36 +110,25 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	abnormalRetry := newCodexAbnormalReasoningRetryPolicy(e.cfg, auth, requestedModel, req.Model, baseModel)
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
+	persistent, inputItems, err := helps.ApplyCodexRequestThinkingDocWithItems(doc, inputItems, req, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
+	if err != nil {
 		return nil, err
 	}
 
-	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts, auth))
+	var originalDoc *ojson.Doc
+	if useDocForOriginalTools {
+		originalDoc = doc
+	}
+	requestCtx := helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizerWithOriginalDoc(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, originalDoc, req, opts, auth))
 	if !nativeAPI {
 		_ = doc.Delete("previous_response_id")
 		normalizeCodexHTTPOptionsDoc(doc, true)
 	}
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
-	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
 	if !nativeAPI {
-		_ = doc.Delete("previous_response_id")
-		_ = doc.Delete("generate")
-		_ = doc.Delete("prompt_cache_retention")
-		_ = doc.Delete("safety_identifier")
-		reasoningSummaryDelivery := doc.Get("stream_options.reasoning_summary_delivery")
-		hasReasoningSummaryDelivery := reasoningSummaryDelivery.Exists()
-		var reasoningSummaryDeliveryVal any
-		if hasReasoningSummaryDelivery {
-			reasoningSummaryDeliveryVal = reasoningSummaryDelivery.Value()
-		}
-		_ = doc.Delete("stream_options")
-		if hasReasoningSummaryDelivery {
-			_ = doc.Set("stream_options.reasoning_summary_delivery", reasoningSummaryDeliveryVal)
-		}
-		helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 		instructionsResult := ojson.GetBytesNoCopy(req.Payload, "instructions")
 		hasExplicitInstructions := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""
-		ensureWebSearchToolForHistoryDoc(doc, opts.Headers)
+		inputItems, _ = ensureWebSearchToolForHistoryDocWithItems(doc, inputItems, opts.Headers)
 		if !useSIWC {
 			normalizeCodexInstructionsDoc(doc, preserveNativeOutput)
 			if helps.ResolveCodexDisableImageGenerationMode(e.cfg, auth) == config.DisableImageGenerationOff {
@@ -146,97 +136,82 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				if strings.TrimSpace(checkModel) == "" {
 					checkModel = baseModel
 				}
-				ensureImageGenerationToolDoc(doc, checkModel, auth, opts.Headers)
+				ensureImageGenerationToolDocWithItems(doc, inputItems, checkModel, auth, opts.Headers)
 				if !codexAuthUsesAPIKey(auth) {
-					normalizeCodexImageGenerationToolsDoc(doc)
+					inputItems, _ = normalizeCodexImageGenerationToolsDocWithItems(doc, inputItems)
 				}
 			}
 		} else {
-			applyCodexSIWCRequestBodyRulesDoc(doc, hasExplicitInstructions, cliproxyexecutor.Options{KeepTopLevelEffort: thinking.HasThinkingSuffix(req.Model)})
+			inputItems, _ = applyCodexSIWCRequestBodyRulesDocWithItems(doc, inputItems, hasExplicitInstructions, cliproxyexecutor.Options{KeepTopLevelEffort: thinking.HasThinkingSuffix(req.Model)})
 		}
 		normalizeCodexParallelToolCallsDoc(doc, opts.Headers)
 		helps.NormalizeCodexToolSchemasDoc(doc)
 	}
-	var optimizeMultiAgentV2 bool
-	body, optimizeMultiAgentV2, err = optimizeCodexMultiAgentV2Doc(ctx, doc, opts.Headers, e.cfg, auth, isCompat)
+	inputItems, optimizeMultiAgentV2, err := optimizeCodexMultiAgentV2Doc(ctx, doc, inputItems, opts.Headers, e.cfg, auth, isCompat)
 	if err != nil {
 		return nil, err
 	}
-	var skipReplay bool
-	body, replayScope, skipReplay, err = prepareCodexModelFallbackBody(ctx, from, req, opts, body)
+	inputItems, replayScope, injectedReplay, err := prepareCodexReplayDoc(ctx, from, req, opts, doc, inputItems)
 	if err != nil {
 		return nil, err
 	}
-	// injectedReplay mirrors the non-stream path: the injection helper's changed
-	// outcome, not cache presence, gates the self-heal. A self-heal retry skips
-	// the injection itself but still resolves the scope so a successful response
-	// stores fresh replay content.
-	selfHealRetry := req.Metadata != nil && req.Metadata[cliproxyexecutor.CodexReplaySelfHealMetadataKey] == true
-	injectedReplay := false
-	if selfHealRetry {
-		replayScope = resolveCodexReasoningReplayScopeOnly(ctx, from, req, opts, body)
-	} else if !skipReplay {
-		var errReplay error
-		var replayResult applyCodexReasoningReplayCacheResult
-		body, replayResult, errReplay = applyCodexReasoningReplayCacheWithResult(ctx, from, req, opts, body)
-		if errReplay != nil {
-			return nil, errReplay
-		}
-		replayScope = replayResult.scope
-		injectedReplay = replayResult.injected
-	}
-	doc = ojson.NewDoc(body)
-	inputItems, _ := sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLItemsDoc(ctx, "codex executor", doc, isCompat, targetModel, baseURL)
-	body = doc.Bytes()
-	body, err = thinking.NormalizeCodexReasoningEffortForWire(body, baseModel)
-	if err != nil {
+	inputItems, _ = sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLItemsDocWithItems(ctx, "codex executor", doc, inputItems, isCompat, targetModel, baseURL)
+	if err = normalizeCodexWireEffortDoc(doc, baseModel); err != nil {
 		return nil, err
 	}
-
-	doc = ojson.NewDoc(body)
+	replayScope.persistent = persistent
 	sessionInstructions, errSession := helps.PrepareCodexSessionInstructions(ctx, doc, req, opts, nil, nil, codexCompactionSummaryFromContext(ctx))
 	if errSession != nil {
 		return nil, errSession
 	}
-	body = doc.Bytes()
-	if sessionInstructions.Managed() {
+	if !codexCompactionSummaryFromContext(ctx) {
+		if err = persistent.Apply(ctx, doc, req, opts, false); err != nil {
+			return nil, err
+		}
+	}
+	// Developer messages can shift the indices used for input ID normalization.
+	if sessionInstructions.Managed() || persistent != nil {
 		inputItems = nil
 	}
 	url := strings.TrimSuffix(baseURL, "/") + "/responses"
 	var identityState codexIdentityConfuseState
-	httpReq, upstreamBody, identityState, err := e.cacheHelperWithInputItems(ctx, from, url, auth, req, originalPayload, body, inputItems, opts.Headers)
+	httpReq, upstreamBody, identityState, err := e.prepareCodexUpload(requestCtx, from, url, auth, req, originalPayload, doc, inputItems, opts.Headers)
 	if err != nil {
 		return nil, err
 	}
 	affinityGuard := newCodexAffinityGuard(&identityState)
 	defer affinityGuard.Close()
-	reporter.SetOutboundServiceTier(upstreamBody)
-	if errFinal := sessionInstructions.ValidateFinal(upstreamBody, from); errFinal != nil {
+	if errMarker := helps.ValidateCodexSessionInstructionMarkerDoc(doc, from); errMarker != nil {
+		return nil, errMarker
+	}
+	if errFinal := sessionInstructions.CheckFinalDoc(doc); errFinal != nil {
 		return nil, errFinal
 	}
-	body = upstreamBody
-	upstreamModel := strings.TrimSpace(ojson.GetBytesNoCopy(upstreamBody, "model").String())
-	if upstreamModel == "" {
-		upstreamModel = strings.TrimSpace(doc.Get("model").String())
+	if upstreamBody != nil || helps.PayloadFinalizerMutated(requestCtx) {
+		inputItems = nil
 	}
+	// 释放请求级 payload finalizer，同时保留压缩前的字节数供 usage 统计。
+	uploadCtx := ctx
+	if httpReq.Header.Get("Content-Encoding") == "zstd" {
+		uploadCtx = helps.WithUpstreamPayloadBytes(ctx, doc.Len())
+	}
+	httpReq = httpReq.WithContext(uploadCtx)
+	upstreamModel := strings.Clone(strings.TrimSpace(doc.Get("model").String()))
 	if upstreamModel != "" && upstreamModel != baseModel {
 		reporter.SetUpstreamModel(upstreamModel)
 	}
-	reporter.SetTranslatedReasoningEffort(upstreamBody, to.String())
+	reporter.SetTranslatedCodexRequestMetadataDoc(doc, inputItems, to.String())
+	serviceTier := codexRoutingServiceTierDoc(doc)
 	prepareHeaders := func(request *http.Request) {
 		applyCodexHeaders(request, auth, apiKey, true, e.cfg, opts.Headers)
-		applyCodexRoutingHint(ctx, request.Header, auth, upstreamModel, upstreamBody, opts.Headers)
+		applyCodexRoutingHintWithServiceTier(ctx, request.Header, auth, upstreamModel, serviceTier, opts.Headers)
 		applyFinalCodexClientHeaders(request.Header, modelHeaderProfile, auth)
 		applyCodexOutboundMetadataHeaders(request.Header, &identityState)
 		alignCodexContentEncoding(request)
 	}
 	prepareHeaders(httpReq)
-	// Validate the final wire payload: payload rules applied in cacheHelper may
-	// strip or filter the hosted image tool before this point.
-	if bytes.Contains(upstreamBody, []byte(`"image_generation"`)) {
-		if errValidate := helps.ValidateCodexHostedImageGenerationDoc(ojson.NewDoc(upstreamBody), httpReq.Header, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
-			return nil, errValidate
-		}
+	if errValidate := helps.ValidateCodexHostedImageGenerationDocWithItems(doc, inputItems, httpReq.Header, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
+		return nil, errValidate
 	}
 	identityState.verifyAffinityHeader(httpReq.Header)
 	httpReq, _ = prepareCodexOutboundHTTPRequest(e.cfg, auth, url, httpReq, upstreamBody, true)
@@ -246,17 +221,41 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		authLabel = auth.Label
 		authType, authValue = auth.AccountInfo()
 	}
-	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
+	logReq := helps.UpstreamRequestLog{
 		URL:       url,
 		Method:    http.MethodPost,
 		Headers:   httpReq.Header.Clone(),
-		Body:      sessionInstructions.LogBody(upstreamBody),
 		Provider:  e.Identifier(),
 		AuthID:    authID,
 		AuthLabel: authLabel,
 		AuthType:  authType,
 		AuthValue: authValue,
-	})
+	}
+	if upstreamBody != nil {
+		logReq.Body = sessionInstructions.LogBody(upstreamBody)
+	} else if !sessionInstructions.Managed() {
+		logReq.BodyWriter = doc
+		logReq.BodyLen = doc.Len()
+	}
+	helps.RecordAPIRequest(ctx, e.cfg, logReq)
+
+	model := req.Model
+	var modelOnly sdktranslator.ResponseStreamTransform
+	var imageModel string
+	var imageDetails *usage.ImageDetails
+	if !abnormalRetry.StreamBuffer() && from == sdktranslator.FormatOpenAIResponse && responseFormat == from {
+		modelOnly = sdktranslator.Default().ModelOnlyStream(to, responseFormat)
+	}
+	if modelOnly != nil {
+		// Extract model fallback and image accounting from doc before upload so
+		// no Doc.Get runs concurrently with upload and no inline inputs stay live.
+		if requested := requestModelNameWithDoc(originalPayload, doc); requested != "" {
+			model = requested
+		}
+		imageModel = codexImageGenerationToolModelDoc(doc)
+		imageDetails = helps.ParseRequestImageDetailsDoc(doc)
+	}
+	inputItems = nil
 
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
@@ -272,7 +271,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			bootstrapStart = nowCodexBootstrap()
 		}
 	}
-	httpResp, err := doCodexRequest(httpClient, httpReq, upstreamBody, prepareHeaders, responseReady)
+	httpResp, err := doCodexRequestWithDoc(helps.StreamRequestClient{Client: httpClient}, httpReq, doc, prepareHeaders, responseReady)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return nil, err
@@ -301,6 +300,14 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		err = newCodexStatusErrWithHeadersAndCooling(httpResp.StatusCode, httpResp.Header, data, e.modelLevelCooling())
 		return nil, err
 	}
+	var body []byte
+	if modelOnly == nil {
+		body = upstreamBody
+		if body == nil {
+			body = docBytes(doc)
+		}
+	}
+	doc = nil
 	abnormalStreamBuffering := abnormalRetry.StreamBuffer()
 	bufferMaxBytes := abnormalRetry.StreamBufferMaxBytes()
 	scannerMaxTokenBytes := int64(52_428_800) // 50 MiB compatibility ceiling.
@@ -319,12 +326,14 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	// identical to the unbuffered path instead of silently turning into a credential failover.
 	var bootstrapTerminalErr error
 
+	responseBody := httpResp.Body
+	responseHeaders := httpResp.Header.Clone()
 	closeResponseBody := func() {
-		if errClose := httpResp.Body.Close(); errClose != nil {
+		if errClose := responseBody.Close(); errClose != nil {
 			log.Errorf("codex executor: close response body error: %v", errClose)
 		}
 	}
-	scanner := helps.NewCodexSSEScanner(ctx, httpResp.Body, int(scannerMaxTokenBytes))
+	scanner := helps.NewCodexSSEScanner(ctx, responseBody, int(scannerMaxTokenBytes))
 	scanner.SetOnLine(func(line []byte) {
 		helps.AppendAPIResponseChunk(ctx, e.cfg, applyCodexIdentityConfuseResponsePayload(line, identityState))
 	})
@@ -439,7 +448,13 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			}
 
 			translatedLine = applyCodexIdentityExposeResponsePayload(translatedLine, identityState)
-			translatedChunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, body, translatedLine, &bootstrapParam, bootstrapClaudeInputTokens)
+			var translatedChunks [][]byte
+			if modelOnly != nil {
+				translatedChunks = modelOnly(ctx, model, nil, nil, translatedLine, &bootstrapParam)
+				translatedChunks = bootstrapClaudeInputTokens.FinalizeTranslatedUsage(ctx, responseFormat, translatedChunks, &bootstrapParam)
+			} else {
+				translatedChunks = helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, model, originalPayload, body, translatedLine, &bootstrapParam, bootstrapClaudeInputTokens)
+			}
 			frameBytes := scanner.RawBytes()
 			for i := range translatedChunks {
 				frameBytes += len(translatedChunks[i])
@@ -509,12 +524,12 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		// stream and delivers this failure in-stream, exactly as the unbuffered path would.
 		out <- cliproxyexecutor.StreamChunk{Err: bootstrapTerminalErr}
 		close(out)
-		return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+		return &cliproxyexecutor.StreamResult{Headers: responseHeaders.Clone(), Chunks: out}, nil
 	}
 	if immediateTerminal {
 		closeResponseBody()
 		close(out)
-		return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+		return &cliproxyexecutor.StreamResult{Headers: responseHeaders.Clone(), Chunks: out}, nil
 	}
 
 	emittedCount := 0
@@ -528,12 +543,16 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			emittedCount++
 		}
 	}
+	if modelOnly != nil {
+		originalPayload, body = nil, nil
+	}
+	streamMetadata := opts.Metadata
 	var qualityRecorder *codexAbnormalReasoningRetryStreamRecorder
 	if abnormalStreamBuffering {
 		qualityRecorder = newCodexAbnormalReasoningRetryStreamRecorder(bufferMaxBytes)
 	}
 	streamFinalizer := cliproxyexecutor.RetryWithoutPenaltyStreamFinalizer(func(headers http.Header, chunks []cliproxyexecutor.StreamChunk, previous cliproxyexecutor.RetryWithoutPenaltyUsageSnapshot) *cliproxyexecutor.StreamResult {
-		if result := finalizeCodexAbnormalReasoningRetryStreamFromRaw(ctx, to, responseFormat, req.Model, originalPayload, body, identityState, qualityRecorder, headers, previous, abnormalRetry.clientUsageAggregation); result != nil {
+		if result := finalizeCodexAbnormalReasoningRetryStreamFromRaw(ctx, to, responseFormat, model, originalPayload, body, identityState, qualityRecorder, headers, previous, abnormalRetry.clientUsageAggregation); result != nil {
 			return result
 		}
 		return finalizeCodexAbnormalReasoningRetryStream(headers, chunks, previous, abnormalRetry.clientUsageAggregation)
@@ -548,6 +567,15 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		var param any
 		outputItemsByIndex := make(map[int64][]byte)
 		var outputItemsFallback [][]byte
+		publishImageUsage := func(data []byte) {
+			if modelOnly == nil {
+				publishCodexImageToolUsage(ctx, reporter, body, data)
+			} else if detail, ok := helps.ParseCodexImageToolUsageWithOutputItems(nil, data, outputItemsByIndex, outputItemsFallback); ok {
+				detail.RequestedImageDetails = imageDetails
+				reporter.EnsurePublished(ctx)
+				reporter.PublishAdditionalModel(ctx, imageModel, detail)
+			}
+		}
 		var outputItemsBytes int64
 		var bufferedBytes int64
 		var bufferedChunks []cliproxyexecutor.StreamChunk
@@ -720,7 +748,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					outputItemsByIndex = nil
 					outputItemsFallback = nil
 					outputItemsBytes = 0
-					data = patchCodexAbnormalReasoningClientUsage(completedData, opts.Metadata, abnormalRetry.clientUsageAggregation)
+					data = patchCodexAbnormalReasoningClientUsage(completedData, streamMetadata, abnormalRetry.clientUsageAggregation)
 					cacheReasoningReplay = eventType == "response.completed" || eventType == "response.done"
 					translatedLine = append([]byte("data: "), data...)
 					flushAfterLine = buffering
@@ -735,7 +763,13 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			} else {
 				qualityRecorder.recordLine(translatedLine)
 			}
-			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, body, translatedLine, &param, claudeInputTokens)
+			var chunks [][]byte
+			if modelOnly != nil {
+				chunks = modelOnly(ctx, model, nil, nil, translatedLine, &param)
+				chunks = claudeInputTokens.FinalizeTranslatedUsage(ctx, responseFormat, chunks, &param)
+			} else {
+				chunks = helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, model, originalPayload, body, translatedLine, &param, claudeInputTokens)
+			}
 			if retryErr != nil {
 				var fallbackChunks []cliproxyexecutor.StreamChunk
 				if !bufferLimitExceeded {
@@ -745,12 +779,12 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					}
 				}
 				if usageDetailOK {
-					if errWithFallback := abnormalRetry.RetryErrorWithFallbackStreamChunksAndFinalizer(usageDetail, reporter.ReasoningEffort(), httpResp.Header.Clone(), fallbackChunks, streamFinalizer); errWithFallback != nil {
+					if errWithFallback := abnormalRetry.RetryErrorWithFallbackStreamChunksAndFinalizer(usageDetail, reporter.ReasoningEffort(), responseHeaders.Clone(), fallbackChunks, streamFinalizer); errWithFallback != nil {
 						retryErr = errWithFallback
 					}
 					reporter.PublishFailureWithDetail(ctx, usageDetail, retryErr)
 					if len(completedData) > 0 {
-						publishCodexImageToolUsage(ctx, reporter, body, completedData)
+						publishImageUsage(completedData)
 					}
 				}
 				bufferedChunks = nil
@@ -769,7 +803,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				}
 			}
 			if len(completedData) > 0 {
-				publishCodexImageToolUsage(ctx, reporter, body, completedData)
+				publishImageUsage(completedData)
 				if cacheReasoningReplay {
 					if !bufferLimitExceeded {
 						identityState.affinity.complete(completedData)
@@ -837,8 +871,24 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		emitError(streamErr)
 	}()
 	return &cliproxyexecutor.StreamResult{
-		Headers:  httpResp.Header.Clone(),
+		Headers:  responseHeaders.Clone(),
 		Chunks:   out,
 		Metadata: codexAbnormalReasoningRetryStreamMetadata(streamUsage, streamFinalizer),
 	}, nil
+}
+
+func requestModelNameWithDoc(originalPayload []byte, doc *ojson.Doc) string {
+	if modelName := translatorcommon.RequestModelName(originalPayload, nil); modelName != "" {
+		return modelName
+	}
+	if doc == nil || doc.Len() == 0 {
+		return ""
+	}
+	for _, path := range []string{"model", "request.model"} {
+		model := doc.Get(path)
+		if model.Type == ojson.String && strings.TrimSpace(model.String()) != "" {
+			return strings.Clone(model.String())
+		}
+	}
+	return ""
 }

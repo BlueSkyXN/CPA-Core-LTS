@@ -13,6 +13,8 @@ CPA Core LTS 是基于 `router-for-me/CLIProxyAPI` 的长期维护分支。
 - 配套 Web 管理面板：<https://github.com/BlueSkyXN/CPA-Panel-LTS>
 - 默认面板发布源：`https://github.com/BlueSkyXN/CPA-Panel-LTS`
 
+[Ollama Cloud 使用指南](docs/lts/ollama-cloud.md)介绍如何设置模型别名、指定 `xhigh` 或 `max`，以及如何区分推理 Token 未上报和明确为 0。
+
 ## 维护模型
 
 本仓库存在的原因是：上游在所选基线之后调整或移除了完整的使用统计链路。本仓库的目标是在继续维护 CLI 代理核心能力的同时，保留 `v6.9.49` 已具备的统计能力。

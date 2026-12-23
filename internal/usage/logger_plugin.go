@@ -131,6 +131,7 @@ type RequestDetail struct {
 	Source               string                    `json:"source"`
 	UsageProvenance      string                    `json:"usage_provenance,omitempty"`
 	AuthIndex            string                    `json:"auth_index"`
+	AccountID            string                    `json:"account_id,omitempty"`
 	Alias                string                    `json:"alias,omitempty"`
 	UpstreamModel        string                    `json:"upstream_model,omitempty"`
 	ReasoningEffort      string                    `json:"reasoning_effort,omitempty"`
@@ -673,6 +674,7 @@ func (s *RequestStatistics) Record(ctx context.Context, record coreusage.Record)
 		Source:                record.Source,
 		UsageProvenance:       coreusage.CanonicalUsageProvenance(record.UsageProvenance),
 		AuthIndex:             record.AuthIndex,
+		AccountID:             strings.TrimSpace(record.AccountID),
 		Alias:                 strings.TrimSpace(record.Alias),
 		UpstreamModel:         strings.TrimSpace(record.UpstreamModel),
 		ReasoningEffort:       strings.TrimSpace(record.ReasoningEffort),

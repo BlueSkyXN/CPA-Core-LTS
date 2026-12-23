@@ -228,6 +228,9 @@ func TestUsageManagementResponseShapeAndImportExportRoundTrip(t *testing.T) {
 	}
 	requireCanonicalReasoningEffortJSON(t, reimportedJSON, "usage re-exported after import")
 	for name, data := range map[string][]byte{"GET": getJSON, "export": exportedJSON, "reimport": reimportedJSON} {
+		if !bytes.Contains(data, []byte(`"account_id":"team-example"`)) {
+			t.Fatalf("%s lost configured account_id", name)
+		}
 		if !bytes.Contains(data, []byte(`"response_cyber_program":"daybreak_blue"`)) {
 			t.Fatalf("%s lost response_cyber_program", name)
 		}
@@ -1422,6 +1425,7 @@ func recordPanelContractUsage(stats *usage.RequestStatistics) {
 		UpstreamModel:        "gpt-5.4-2026-0806",
 		Source:               "auths/openai.json",
 		AuthIndex:            "1",
+		AccountID:            "team-example",
 		ReasoningEffort:      "medium",
 		ServiceTier:          "priority",
 		RequestServiceTier:   "priority",

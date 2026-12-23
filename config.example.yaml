@@ -352,7 +352,7 @@ upstream:
         # header-defaults 共享 Claude CLI 指纹基线与操作员覆盖。未测量的客户端版本使用该基线；
         # 验证过的原生 Claude Code 请求仅在版本线匹配时保留其实测 entrypoint。
         # header-defaults:
-        #     user-agent: "claude-cli/2.1.351 (external, cli)"
+        #     user-agent: "claude-cli/2.1.354 (external, cli)"
         #     package-version: "0.128.0"
         #     runtime-version: "v26.12.1"
         #     os: "MacOS"
@@ -389,7 +389,7 @@ upstream:
         # the entire credential across all sibling models. Default is false.
         model-level-cooling: false
         # When true, inject Anthropic server-side refusal fallbacks on cloaked Claude requests
-        # when the request body does not already specify fallbacks (claude-opus-5-5 -> claude-opus-4-8,
+        # when the request body does not already specify fallbacks (claude-opus-5-5 / claude-opus-5-6 -> claude-opus-4-8,
         # claude-fable-5-1 -> claude-opus-5). Default false never opts requests into cross-model
         # fallback unless the caller or requests.payload rules explicitly provide fallbacks.
         # When fallback occurs, translated OpenAI Chat Completions and Responses payloads report
@@ -1101,6 +1101,7 @@ observability:
 #
 #   gemini:
 #     - name: gemini-1
+#       account-id: "team-a" # optional usage attribution for all keys in this group
 #       priority: 0 # larger values take precedence when selecting credentials
 #       prefix: "test" # optional: require calls like "test/gemini-3-pro-preview" to target this credential
 #       disable-cooling: false # optional override: true disables cooling, false enables it; omit to inherit global
@@ -1147,6 +1148,7 @@ observability:
 #           weight: 5 # optional: weighted-round-robin share; omitted defaults to 1; maximum 1,000,000
 #         # A second key shares this group's endpoint, headers, and models.
 #         - api-key: "replace-with-second-gemini-key"
+#           account-id: "team-b" # optional per-key override; omit to inherit the group account-id
 #           weight: 2
 #           priority: null # inherit the group priority
 #           prefix: null # inherit the group prefix
