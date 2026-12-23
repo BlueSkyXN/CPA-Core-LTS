@@ -516,14 +516,8 @@ func translatedEffortObservation(payload []byte, format, effort string) string {
 			inference = inference || (value.IsArray() || value.Type == ojson.String) && (format == "openai-response" || format == "codex" || format == "xai" || format == "interactions")
 		case "contents":
 			inference = inference || format == "gemini" && value.IsArray()
-		case "reasoning_effort", "thinking", "think", "enable_thinking", "thinking_budget":
-			selector = true
-		case "reasoning":
-			selector = !value.IsObject() || value.Get("effort").Exists()
-		case "output_config":
-			selector = value.Get("effort").Exists()
-		case "generationConfig", "generation_config":
-			selector = value.Get("thinkingConfig").Exists() || value.Get("thinking_level").Exists() || value.Get("thinking_budget").Exists()
+		default:
+			selector = isEffortSelector(key.Str, value)
 		}
 		return !selector
 	})
@@ -531,6 +525,35 @@ func translatedEffortObservation(payload []byte, format, effort string) string {
 		return "absent"
 	}
 	return ""
+}
+
+func isEffortSelector(key string, value ojson.Result) bool {
+	switch key {
+	case "reasoning_effort", "thinking", "think", "enable_thinking", "thinking_budget":
+		return true
+	case "reasoning":
+		return !value.IsObject() || value.Get("effort").Exists()
+	case "output_config":
+		return value.Get("effort").Exists()
+	case "generationConfig", "generation_config":
+		return value.Get("thinkingConfig").Exists() || value.Get("thinking_level").Exists() || value.Get("thinking_budget").Exists()
+	}
+	return false
+}
+
+func codexDocEffortObservation(doc *ojson.Doc, format, effort string, inference bool) string {
+	if effort != "" {
+		return "present"
+	}
+	if !inference || (format != "codex" && format != "openai-response") {
+		return ""
+	}
+	for _, key := range []string{"reasoning_effort", "thinking", "think", "enable_thinking", "thinking_budget", "reasoning", "output_config", "generationConfig", "generation_config"} {
+		if value := doc.Get(key); value.Exists() && isEffortSelector(key, value) {
+			return ""
+		}
+	}
+	return "absent"
 }
 
 // SetTranslatedRequestMetadata captures usage-relevant values from the final
@@ -700,7 +723,15 @@ func (r *UsageReporter) SetTranslatedCodexRequestMetadataDoc(doc *ojson.Doc, inp
 	if r == nil {
 		return
 	}
-	r.reasoning = thinking.ExtractCodexTranslatedReasoningEffortDoc(doc, inputItems, format, docExtractLastConfigurationUpdateEffort)
+	// Reuse the existing input scan. Looking up the whole input on an edited
+	// Doc can serialize every image again just to check its JSON type.
+	inference := inputItems != nil
+	r.reasoning = thinking.ExtractCodexTranslatedReasoningEffortDoc(doc, inputItems, format, func(doc *ojson.Doc) string {
+		effort, recognized := scanCodexUsageInput(doc)
+		inference = recognized
+		return effort
+	})
+	r.effortObservation = codexDocEffortObservation(doc, format, r.reasoning, inference)
 	r.outboundTier = extractEffectiveServiceTierDoc(doc)
 	r.execution.mu.Lock()
 	if r.execution.data.CompactionMode == "cpa" && !r.execution.copilot {

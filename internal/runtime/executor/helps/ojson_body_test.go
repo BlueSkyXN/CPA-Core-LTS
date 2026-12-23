@@ -204,18 +204,18 @@ func TestDocJSONScannerEdgeCases(t *testing.T) {
 	t.Run("configuration_update_effort", func(t *testing.T) {
 		large := strings.Repeat("I", 64<<10)
 		doc := ojson.NewDoc([]byte(`{"input":[{"type":"message","content":"` + large + `"},{"type":"configuration_update","reasoning":{"effort":"low"}},{"reasoning":{"effort":"HIGH"},"type":"configuration_update"},{"type":"configuration_update","reasoning":{"effort":"   "}}],"reasoning":{"effort":"minimal"}}`))
-		if got := docExtractLastConfigurationUpdateEffort(doc); got != "high" {
-			t.Fatalf("docExtractLastConfigurationUpdateEffort = %q, want high", got)
+		if got, _ := scanCodexUsageInput(doc); got != "high" {
+			t.Fatalf("scanCodexUsageInput = %q, want high", got)
 		}
 
 		// Duplicate reasoning parent keys must continue past objects lacking effort,
 		// matching ojson.Result.Get("reasoning.effort").
 		dupParent := ojson.NewDoc([]byte(`{"input":[{"type":"configuration_update","reasoning":{},"reasoning":{"effort":"high"}}]}`))
-		if got := docExtractLastConfigurationUpdateEffort(dupParent); got != "high" {
+		if got, _ := scanCodexUsageInput(dupParent); got != "high" {
 			t.Fatalf("duplicate reasoning parent = %q, want high", got)
 		}
 		firstEmptyEffort := ojson.NewDoc([]byte(`{"input":[{"type":"configuration_update","reasoning":{"effort":""},"reasoning":{"effort":"high"}}]}`))
-		if got := docExtractLastConfigurationUpdateEffort(firstEmptyEffort); got != "" {
+		if got, _ := scanCodexUsageInput(firstEmptyEffort); got != "" {
 			t.Fatalf("first empty effort = %q, want empty", got)
 		}
 	})

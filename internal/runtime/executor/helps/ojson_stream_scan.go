@@ -298,15 +298,12 @@ func docHasCodexSessionInstructionMarker(doc *ojson.Doc) (bool, error) {
 	return found, errScan
 }
 
-// docExtractLastConfigurationUpdateEffort streams doc to extract the last non-empty
-// reasoning.effort string from input items with type == "configuration_update",
-// skipping large input payloads in O(1) memory.
-func docExtractLastConfigurationUpdateEffort(doc *ojson.Doc) string {
-	if doc == nil || doc.Len() == 0 {
-		return ""
-	}
-	lastEffort := ""
-	_ = withDocScanner(doc, func(s *docJSONScanner) error {
+// scanCodexUsageInput identifies an inference input and its last applicable
+// configuration update without building a contiguous copy of a large input.
+func scanCodexUsageInput(doc *ojson.Doc) (string, bool) {
+	var lastEffort string
+	var inference bool
+	err := withDocScanner(doc, func(s *docJSONScanner) error {
 		first, errFirst := s.skipSpace()
 		if errFirst != nil || first != '{' {
 			return errFirst
@@ -315,6 +312,7 @@ func docExtractLastConfigurationUpdateEffort(doc *ojson.Doc) string {
 			if truncated || key != "input" {
 				return false, s.skipValue(valFirst)
 			}
+			inference = valFirst == '[' || valFirst == '"'
 			if valFirst != '[' {
 				return true, nil
 			}
@@ -403,7 +401,7 @@ func docExtractLastConfigurationUpdateEffort(doc *ojson.Doc) string {
 			}
 		})
 	})
-	return lastEffort
+	return lastEffort, inference && err == nil
 }
 
 // scanToolTypesArray scans a JSON tools array whose opening '[' has already been
