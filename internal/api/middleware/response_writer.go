@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -533,16 +534,56 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 		return nil
 	}
 
+	inputLogger, supportsStreamingInput := w.logger.(interface {
+		LogRequestInput(logging.NonStreamingLogInput) error
+	})
+
 	apiRequest := w.extractAPIRequest(c)
+	var apiRequestWriter io.WriterTo
 	if forceLog && len(apiRequest) == 0 {
-		apiRequest = w.extractDeferredAPIRequest(c)
+		if supportsStreamingInput {
+			apiRequestWriter = w.extractDeferredAPIRequestWriter(c)
+		} else {
+			apiRequest = w.extractDeferredAPIRequest(c)
+		}
 	}
 	apiResponse := w.extractAPIResponse(c)
 	if forceLog {
 		// An upstream attempt without a response must not fall back to a synthesized handler error.
-		if deferredResponse := w.extractDeferredAPIResponse(c); len(deferredResponse) > 0 || len(apiRequest) > 0 {
+		if deferredResponse := w.extractDeferredAPIResponse(c); len(deferredResponse) > 0 || len(apiRequest) > 0 || apiRequestWriter != nil {
 			apiResponse = deferredResponse
 		}
+	}
+	if supportsStreamingInput {
+		if w.requestInfo == nil {
+			cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
+			return nil
+		}
+		requestBody, requestBodyWriter := w.extractRequestBodyOrWriter(c)
+		return inputLogger.LogRequestInput(logging.NonStreamingLogInput{
+			URL:                        w.requestInfo.URL,
+			Method:                     w.requestInfo.Method,
+			RequestHeaders:             w.requestInfo.Headers,
+			RequestBody:                requestBody,
+			RequestBodyWriter:          requestBodyWriter,
+			StatusCode:                 finalStatusCode,
+			ResponseHeaders:            w.cloneHeaders(),
+			Response:                   w.extractResponseBody(c),
+			WebsocketTimeline:          w.extractWebsocketTimeline(c),
+			WebsocketTimelineSource:    websocketTimelineSource,
+			APIRequest:                 apiRequest,
+			APIRequestSource:           apiRequestSource,
+			APIRequestWriter:           apiRequestWriter,
+			APIResponse:                apiResponse,
+			APIResponseSource:          apiResponseSource,
+			APIWebsocketTimeline:       w.extractAPIWebsocketTimeline(c),
+			APIWebsocketTimelineSource: apiWebsocketTimelineSource,
+			APIResponseErrors:          slicesAPIResponseError,
+			Force:                      forceLog,
+			RequestID:                  w.requestInfo.RequestID,
+			RequestTimestamp:           w.requestInfo.Timestamp,
+			APIResponseTimestamp:       w.extractAPIResponseTimestamp(c),
+		})
 	}
 	return w.logRequest(w.extractRequestBody(c), finalStatusCode, w.cloneHeaders(), w.extractResponseBody(c), w.extractWebsocketTimeline(c), websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, w.extractAPIWebsocketTimeline(c), apiWebsocketTimelineSource, w.extractAPIResponseTimestamp(c), slicesAPIResponseError, forceLog)
 }
@@ -572,6 +613,18 @@ func (w *ResponseWriterWrapper) extractAPIRequest(c *gin.Context) []byte {
 	return data
 }
 
+func snapshotDeferredRequests(c *gin.Context) []logging.DeferredAPIRequest {
+	value, _ := c.Get(logging.DeferredAPIRequestContextKey)
+	switch source := value.(type) {
+	case logging.DeferredAPIRequestSource:
+		return source.SnapshotDeferredAPIRequests()
+	case []logging.DeferredAPIRequest:
+		return source
+	default:
+		return nil
+	}
+}
+
 func (w *ResponseWriterWrapper) extractDeferredAPIRequest(c *gin.Context) []byte {
 	if w != nil && w.deferredAPICapture != nil && w.deferredAPICapture.HasRequests() {
 		return w.deferredAPICapture.RenderAPIRequests()
@@ -584,19 +637,7 @@ func (w *ResponseWriterWrapper) extractDeferredAPIRequest(c *gin.Context) []byte
 			return capture.RenderAPIRequests()
 		}
 	}
-	value, exists := c.Get(logging.DeferredAPIRequestContextKey)
-	if !exists {
-		return nil
-	}
-	var requests []logging.DeferredAPIRequest
-	switch source := value.(type) {
-	case logging.DeferredAPIRequestSource:
-		requests = source.SnapshotDeferredAPIRequests()
-	case []logging.DeferredAPIRequest:
-		requests = source
-	default:
-		return nil
-	}
+	requests := snapshotDeferredRequests(c)
 	if len(requests) == 0 {
 		return nil
 	}
@@ -630,6 +671,57 @@ func (w *ResponseWriterWrapper) extractDeferredAPIRequest(c *gin.Context) []byte
 		out = append(out, chunk...)
 	}
 	return out
+}
+
+type deferredAPIRequestSliceWriter struct {
+	requests []logging.DeferredAPIRequest
+}
+
+func (s *deferredAPIRequestSliceWriter) WriteTo(dst io.Writer) (int64, error) {
+	if s == nil || dst == nil {
+		return 0, nil
+	}
+	var total int64
+	for _, buildRequest := range s.requests {
+		if buildRequest == nil {
+			continue
+		}
+		chunk := buildRequest()
+		if len(chunk) == 0 {
+			continue
+		}
+		n, errWrite := dst.Write(chunk)
+		total += int64(n)
+		if errWrite != nil {
+			return total, errWrite
+		}
+	}
+	return total, nil
+}
+
+func (w *ResponseWriterWrapper) extractDeferredAPIRequestWriter(c *gin.Context) io.WriterTo {
+	if w != nil && w.deferredAPICapture != nil {
+		if writer := w.deferredAPICapture.APIRequestsWriter(); writer != nil {
+			return writer
+		}
+	}
+	if c == nil {
+		return nil
+	}
+	if value, exists := c.Get(logging.DeferredAPIResponseContextKey); exists {
+		if capture, ok := value.(*logging.DeferredAPICapture); ok && capture != nil {
+			if writer := capture.APIRequestsWriter(); writer != nil {
+				return writer
+			}
+		}
+	}
+	requests := snapshotDeferredRequests(c)
+	for _, buildRequest := range requests {
+		if buildRequest != nil {
+			return &deferredAPIRequestSliceWriter{requests: requests}
+		}
+	}
+	return nil
 }
 
 func (w *ResponseWriterWrapper) extractDeferredAPIResponse(c *gin.Context) []byte {
@@ -728,6 +820,29 @@ func (w *ResponseWriterWrapper) extractAPIResponseTimestamp(c *gin.Context) time
 	return time.Time{}
 }
 
+func (w *ResponseWriterWrapper) extractRequestBodyOrWriter(c *gin.Context) ([]byte, io.WriterTo) {
+	if body := extractBodyOverride(c, requestBodyOverrideContextKey); len(body) > 0 {
+		return body, nil
+	}
+	if w.requestInfo == nil {
+		return nil, nil
+	}
+	if len(w.requestInfo.Body) > 0 {
+		return w.requestInfo.Body, nil
+	}
+	capture := w.requestInfo.deferredBodyCapture
+	if capture == nil {
+		return nil, nil
+	}
+	encoding := requestContentEncoding(w.requestInfo.Headers)
+	if needsRequestBodyLogDecoding(encoding) {
+		return w.extractRequestBody(c), nil
+	}
+	// LTS 只保留内存中的受限预览。与缓冲写入使用同一脱敏策略。
+	body := redactCapturedRequestBodyForLog(w.requestInfo.URL, encoding, capture.buffer.Bytes())
+	return nil, &deferredRequestBodyWriter{memBytes: body, statusMarker: capture.statusMarker()}
+}
+
 func (w *ResponseWriterWrapper) extractRequestBody(c *gin.Context) []byte {
 	if body := extractBodyOverride(c, requestBodyOverrideContextKey); len(body) > 0 {
 		return body
@@ -746,13 +861,7 @@ func (w *ResponseWriterWrapper) extractRequestBody(c *gin.Context) []byte {
 		log.WithError(errRead).Warn("failed to read deferred request body capture")
 		return nil
 	}
-	encoding := ""
-	for key, values := range w.requestInfo.Headers {
-		if strings.EqualFold(key, "Content-Encoding") && len(values) > 0 {
-			encoding = values[0]
-			break
-		}
-	}
+	encoding := requestContentEncoding(w.requestInfo.Headers)
 	body = decodeCapturedRequestBodyForLogWithLimit(body, encoding, maxDeferredErrorRequestBodyBytes)
 	body = redactCapturedRequestBodyForLog(w.requestInfo.URL, encoding, body)
 	if statusMarker == "" {
@@ -1095,10 +1204,8 @@ func hasRecordedUpstreamActivity(c *gin.Context) bool {
 			}
 		}
 	}
-	if value, exists := c.Get(logging.DeferredAPIRequestContextKey); exists {
-		if requests, ok := value.([]logging.DeferredAPIRequest); ok && len(requests) > 0 {
-			return true
-		}
+	if len(snapshotDeferredRequests(c)) > 0 {
+		return true
 	}
 	if value, exists := c.Get(logging.APIResponseSnapshotterContextKey); exists {
 		if snapshotter, ok := value.(logging.APIResponseSnapshotter); ok && snapshotter != nil && len(snapshotter.SnapshotAPIResponse()) > 0 {

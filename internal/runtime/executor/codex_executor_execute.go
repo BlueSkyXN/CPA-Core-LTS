@@ -157,9 +157,11 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 	if len(opts.OriginalRequest) > 0 {
 		originalPayload = opts.OriginalRequest
 	}
-	hasPayloadRules := helps.HasConfiguredPayloadRules(e.cfg)
+	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
+	isCompactionSummary := codexCompactionSummaryFromContext(ctx)
+	translateOriginal, useDocForOriginalTools := prepareCodexOriginalPayloadMode(e.cfg, e.Identifier(), baseModel, to.String(), originalPayload, req.Payload, req, opts, auth, !useSIWC && video == nil && !isCompactionSummary)
 	var translateOriginalPayload []byte
-	if hasPayloadRules {
+	if translateOriginal {
 		translateOriginalPayload = originalPayload
 	}
 	targetModel := resolveResponsesSignatureTargetModel(baseModel, req, opts)
@@ -169,17 +171,17 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 	if err != nil {
 		return resp, err
 	}
-	if hasPayloadRules {
+	if translateOriginal {
 		originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
 	}
 	if shouldPreserveFullCodexOpenAIInclude(ctx, auth, baseURL, opts.Headers) {
-		if hasPayloadRules {
+		if translateOriginal {
 			originalTranslated = helps.PreserveCodexOpenAIResponsesInclude(originalTranslated, originalPayload, from)
 		}
 		helps.PreserveCodexOpenAIResponsesIncludeDoc(doc, req.Payload, from)
 	}
 	if shouldNormalizeCodexInputAudioToDataURL(ctx, auth, baseURL, opts.Headers) {
-		if hasPayloadRules {
+		if translateOriginal {
 			originalTranslated = helps.NormalizeCodexInputAudio(originalTranslated)
 		}
 		inputItems, _ = helps.NormalizeCodexInputAudioDocWithItems(doc, inputItems)
@@ -194,15 +196,17 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 		return resp, err
 	}
 
-	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts, auth))
+	var originalDoc *ojson.Doc
+	if useDocForOriginalTools {
+		originalDoc = doc
+	}
+	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizerWithOriginalDoc(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, originalDoc, req, opts, auth))
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	helps.SetBoolIfDifferentDoc(doc, "stream", true)
 	if !nativeAPI {
 		_ = doc.Delete("previous_response_id")
 		normalizeCodexHTTPOptionsDoc(doc, false)
 	}
-	isCompactionSummary := codexCompactionSummaryFromContext(ctx)
-	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
 	if !nativeAPI {
 		instructionsResult := ojson.GetBytesNoCopy(req.Payload, "instructions")
 		hasExplicitInstructions := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""
@@ -257,38 +261,36 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 	}
 	url := strings.TrimSuffix(baseURL, "/") + "/responses"
 	var identityState codexIdentityConfuseState
-	httpReq, upstreamBody, identityState, err := e.cacheHelperLTSWithDoc(ctx, from, url, auth, req, originalPayload, doc, inputItems, opts.Headers)
+	httpReq, upstreamBody, identityState, err := e.prepareCodexUpload(ctx, from, url, auth, req, originalPayload, doc, inputItems, opts.Headers)
 	if err != nil {
 		return resp, err
 	}
 	defer identityState.affinity.close()
-	reporter.SetOutboundServiceTier(upstreamBody)
-	if errFinal := sessionInstructions.ValidateFinal(upstreamBody, from); errFinal != nil {
+	if errMarker := helps.ValidateCodexSessionInstructionMarkerDoc(doc, from); errMarker != nil {
+		return resp, errMarker
+	}
+	if errFinal := sessionInstructions.CheckFinalDoc(doc); errFinal != nil {
 		return resp, errFinal
 	}
-	body := upstreamBody
-	upstreamModel := strings.TrimSpace(ojson.GetBytesNoCopy(upstreamBody, "model").String())
-	if upstreamModel == "" {
-		upstreamModel = strings.TrimSpace(doc.Get("model").String())
+	if upstreamBody != nil || helps.PayloadFinalizerMutated(ctx) {
+		inputItems = nil
 	}
+	upstreamModel := strings.Clone(strings.TrimSpace(doc.Get("model").String()))
 	if upstreamModel != "" && upstreamModel != baseModel {
 		reporter.SetUpstreamModel(upstreamModel)
 	}
-	reporter.SetTranslatedReasoningEffort(upstreamBody, to.String())
+	reporter.SetTranslatedCodexRequestMetadataDoc(doc, inputItems, to.String())
+	serviceTier := codexRoutingServiceTierDoc(doc)
 	prepareHeaders := func(request *http.Request) {
 		applyCodexHeaders(request, auth, apiKey, true, e.cfg, opts.Headers)
-		applyCodexRoutingHint(ctx, request.Header, auth, upstreamModel, upstreamBody, opts.Headers)
+		applyCodexRoutingHintWithServiceTier(ctx, request.Header, auth, upstreamModel, serviceTier, opts.Headers)
 		applyFinalCodexClientHeaders(request.Header, modelHeaderProfile, auth)
 		applyCodexOutboundMetadataHeaders(request.Header, &identityState)
 		alignCodexContentEncoding(request)
 	}
 	prepareHeaders(httpReq)
-	// Validate the final wire payload: payload rules applied in cacheHelper may
-	// strip or filter the hosted image tool before this point.
-	if bytes.Contains(upstreamBody, []byte(`"image_generation"`)) {
-		if errValidate := helps.ValidateCodexHostedImageGenerationDoc(ojson.NewDoc(upstreamBody), httpReq.Header, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
-			return resp, errValidate
-		}
+	if errValidate := helps.ValidateCodexHostedImageGenerationDocWithItems(doc, inputItems, httpReq.Header, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
+		return resp, errValidate
 	}
 	identityState.verifyAffinityHeader(httpReq.Header)
 	httpReq, _ = prepareCodexOutboundHTTPRequest(e.cfg, auth, url, httpReq, upstreamBody, true)
@@ -298,7 +300,16 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 		authLabel = auth.Label
 		authType, authValue = auth.AccountInfo()
 	}
-	var logBody []byte
+	logReq := helps.UpstreamRequestLog{
+		URL:       url,
+		Method:    http.MethodPost,
+		Headers:   httpReq.Header.Clone(),
+		Provider:  e.Identifier(),
+		AuthID:    authID,
+		AuthLabel: authLabel,
+		AuthType:  authType,
+		AuthValue: authValue,
+	}
 	if video != nil {
 		// Custom auth headers and model overrides must not move frames to another account.
 		account, _ := auth.Metadata["account_id"].(string)
@@ -306,31 +317,45 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 			httpReq.Header.Get("ChatGPT-Account-ID") != strings.TrimSpace(account) {
 			return resp, codexvideo.ErrUnsupported
 		}
-		if errPrepare := video.Prepare(ctx, ojson.NewDoc(upstreamBody)); errPrepare != nil {
+		if errPrepare := video.Prepare(ctx, doc); errPrepare != nil {
 			return resp, errPrepare
 		}
 		// The uncompressed retry clones the verified headers. Do not reapply overrides.
 		prepareHeaders = nil
-	} else {
-		logBody = sessionInstructions.LogBody(upstreamBody)
+	} else if upstreamBody != nil {
+		logReq.Body = sessionInstructions.LogBody(upstreamBody)
+	} else if !sessionInstructions.Managed() {
+		logReq.BodyWriter = doc
+		logReq.BodyLen = doc.Len()
 	}
-	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
-		URL:       url,
-		Method:    http.MethodPost,
-		Headers:   httpReq.Header.Clone(),
-		Body:      logBody,
-		Provider:  e.Identifier(),
-		AuthID:    authID,
-		AuthLabel: authLabel,
-		AuthType:  authType,
-		AuthValue: authValue,
-	})
+	helps.RecordAPIRequest(ctx, e.cfg, logReq)
+
+	var modelOnlyNonStream sdktranslator.ResponseNonStreamTransform
+	if from == sdktranslator.FormatOpenAIResponse && responseFormat == from {
+		modelOnlyNonStream = sdktranslator.Default().ModelOnlyNonStream(to, responseFormat)
+	}
+	var imageModel string
+	var imageDetails *usage.ImageDetails
+	if modelOnlyNonStream != nil {
+		imageModel = codexImageGenerationToolModelDoc(doc)
+		imageDetails = helps.ParseRequestImageDetailsDoc(doc)
+	}
+	inputItems = nil
+
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
 	if video != nil {
 		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
-	httpResp, err := doCodexRequest(httpClient, httpReq, upstreamBody, prepareHeaders, nil)
+	httpResp, err := doCodexRequestWithDoc(httpClient, httpReq, doc, prepareHeaders, nil)
+	var body []byte
+	if modelOnlyNonStream == nil {
+		body = upstreamBody
+		if body == nil {
+			body = docBytes(doc)
+		}
+	}
+	doc = nil
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
@@ -434,6 +459,15 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 		}
 
 		completedData := patchCodexCompletedOutput(eventData, outputItemsByIndex, outputItemsFallback)
+		publishImageUsage := func() {
+			if modelOnlyNonStream == nil {
+				publishCodexImageToolUsageWithOutputItems(ctx, reporter, body, completedData, outputItemsByIndex, outputItemsFallback)
+			} else if detail, ok := helps.ParseCodexImageToolUsageWithOutputItems(nil, completedData, outputItemsByIndex, outputItemsFallback); ok {
+				detail.RequestedImageDetails = imageDetails
+				reporter.EnsurePublished(ctx)
+				reporter.PublishAdditionalModel(ctx, imageModel, detail)
+			}
+		}
 		var completedUsage usage.Detail
 		var completedUsageOK bool
 		var responseFinalizer cliproxyexecutor.RetryWithoutPenaltyResponseFinalizer
@@ -445,7 +479,7 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 				finalCompletedData = applyCodexIdentityExposeResponsePayload(finalCompletedData, identityState)
 				// base already carries a validated translation; keep it rather than
 				// delivering an empty or partially converted aggregate.
-				if out, ok := translateCodexNonStreamChecked(ctx, to, responseFormat, req.Model, originalPayload, body, finalCompletedData); ok {
+				if out, ok := translateCodexNonStreamChecked(ctx, modelOnlyNonStream, to, responseFormat, req.Model, originalPayload, body, finalCompletedData); ok {
 					base.Payload = out
 				}
 				return base
@@ -455,7 +489,7 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 				clientCompletedData = applyCodexIdentityExposeResponsePayload(clientCompletedData, identityState)
 				// Only a validated translation may become a pass-through fallback;
 				// otherwise exhaustion must surface an error, not an empty success.
-				if out, ok := translateCodexNonStreamChecked(ctx, to, responseFormat, req.Model, originalPayload, body, clientCompletedData); ok {
+				if out, ok := translateCodexNonStreamChecked(ctx, modelOnlyNonStream, to, responseFormat, req.Model, originalPayload, body, clientCompletedData); ok {
 					fallbackResp := cliproxyexecutor.Response{
 						Payload:  out,
 						Headers:  httpResp.Header.Clone(),
@@ -467,7 +501,7 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 				}
 				reporter.PublishFailureWithDetail(ctx, detail, errRetry)
 				// The image tool ran upstream regardless of the reasoning retry.
-				publishCodexImageToolUsage(ctx, reporter, body, eventData)
+				publishImageUsage()
 				err = errRetry
 				return resp, err
 			}
@@ -480,11 +514,11 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 
 		clientCompletedData := patchCodexAbnormalReasoningClientUsage(completedData, opts.Metadata, abnormalRetry.clientUsageAggregation)
 		clientCompletedData = applyCodexIdentityExposeResponsePayload(clientCompletedData, identityState)
-		out, translated := translateCodexNonStreamChecked(ctx, to, responseFormat, req.Model, originalPayload, body, clientCompletedData)
+		out, translated := translateCodexNonStreamChecked(ctx, modelOnlyNonStream, to, responseFormat, req.Model, originalPayload, body, clientCompletedData)
 		if !translated {
 			err = statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 			reporter.PublishFailureWithDetail(ctx, completedUsage, err)
-			publishCodexImageToolUsage(ctx, reporter, body, eventData)
+			publishImageUsage()
 			return cliproxyexecutor.Response{}, err
 		}
 		detail, hasDetail := helps.ParseCodexUsageWithOutputItems(completedData, outputItemsByIndex, outputItemsFallback)
@@ -516,7 +550,7 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 			} else {
 				reporter.EnsurePublished(ctx)
 			}
-			publishCodexImageToolUsageWithOutputItems(ctx, reporter, body, completedData, outputItemsByIndex, outputItemsFallback)
+			publishImageUsage()
 			resp = cliproxyexecutor.Response{
 				Payload: compactedPayload,
 				Headers: helps.MergeCompactionHeaders(httpResp.Header.Clone(), summaryState.decision.Headers),
@@ -531,7 +565,7 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 			// A completed response without usage is still a successful request.
 			reporter.EnsurePublished(ctx)
 		}
-		publishCodexImageToolUsageWithOutputItems(ctx, reporter, body, completedData, outputItemsByIndex, outputItemsFallback)
+		publishImageUsage()
 		resp = cliproxyexecutor.Response{Payload: out, Incomplete: eventType == "response.incomplete", Headers: httpResp.Header.Clone()}
 		if video == nil && completedUsageOK {
 			resp.Metadata = codexAbnormalReasoningRetryResponseMetadata(completedUsage, responseFinalizer, abnormalRetry)
@@ -629,9 +663,9 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	if len(opts.OriginalRequest) > 0 {
 		originalPayload = opts.OriginalRequest
 	}
-	hasPayloadRules := helps.HasConfiguredPayloadRules(e.cfg)
+	translateOriginal, _ := prepareCodexOriginalPayloadMode(e.cfg, e.Identifier(), baseModel, to.String(), originalPayload, req.Payload, req, opts, auth, false)
 	var translateOriginalPayload []byte
-	if hasPayloadRules {
+	if translateOriginal {
 		translateOriginalPayload = originalPayload
 	}
 	isCompat := e.resolveCodexModelIsCompat(auth, req, baseModel)
@@ -640,12 +674,12 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	if err != nil {
 		return resp, err
 	}
-	if hasPayloadRules {
+	if translateOriginal {
 		originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
 	}
 
 	if shouldNormalizeCodexInputAudioToDataURL(ctx, auth, baseURL, opts.Headers) {
-		if hasPayloadRules {
+		if translateOriginal {
 			originalTranslated = helps.NormalizeCodexInputAudio(originalTranslated)
 		}
 		inputItems, _ = helps.NormalizeCodexInputAudioDocWithItems(doc, inputItems)
@@ -679,19 +713,23 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	inputItems, _ = sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLItemsDocWithItems(ctx, "codex executor", doc, inputItems, isCompat, targetModel, baseURL)
 	url := strings.TrimSuffix(baseURL, "/") + "/responses/compact"
 	var identityState codexIdentityConfuseState
-	httpReq, upstreamBody, identityState, err := e.cacheHelperLTSWithDoc(ctx, from, url, auth, req, originalPayload, doc, inputItems, opts.Headers)
+	httpReq, upstreamBody, identityState, err := e.prepareCodexUpload(ctx, from, url, auth, req, originalPayload, doc, inputItems, opts.Headers)
 	if err != nil {
 		return resp, err
 	}
 	defer newCodexAffinityGuard(&identityState).Close()
-	if errMarker := helps.ValidateCodexSessionInstructionMarker(upstreamBody, from); errMarker != nil {
+	if errMarker := helps.ValidateCodexSessionInstructionMarkerDoc(doc, from); errMarker != nil {
 		return resp, errMarker
 	}
-	reporter.SetOutboundServiceTier(upstreamBody)
-	reporter.SetTranslatedReasoningEffort(upstreamBody, to.String())
+	if upstreamBody != nil || helps.PayloadFinalizerMutated(ctx) {
+		inputItems = nil
+	}
+	reporter.SetTranslatedCodexRequestMetadataDoc(doc, inputItems, to.String())
+	serviceTier := codexRoutingServiceTierDoc(doc)
+	modelOnlyCompact := sdktranslator.Default().ModelOnlyNonStream(to, responseFormat)
 	prepareHeaders := func(request *http.Request) {
 		applyCodexHeaders(request, auth, apiKey, false, e.cfg, opts.Headers)
-		applyCodexRoutingHint(ctx, request.Header, auth, baseModel, upstreamBody, opts.Headers)
+		applyCodexRoutingHintWithServiceTier(ctx, request.Header, auth, baseModel, serviceTier, opts.Headers)
 		applyFinalCodexClientHeaders(request.Header, modelHeaderProfile, auth)
 		applyCodexOutboundMetadataHeaders(request.Header, &identityState)
 		alignCodexContentEncoding(request)
@@ -704,20 +742,29 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 		authLabel = auth.Label
 		authType, authValue = auth.AccountInfo()
 	}
-	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
+	logReq := helps.UpstreamRequestLog{
 		URL:       url,
 		Method:    http.MethodPost,
 		Headers:   httpReq.Header.Clone(),
-		Body:      upstreamBody,
 		Provider:  e.Identifier(),
 		AuthID:    authID,
 		AuthLabel: authLabel,
 		AuthType:  authType,
 		AuthValue: authValue,
-	})
+	}
+	if upstreamBody != nil {
+		logReq.Body = upstreamBody
+	} else if doc != nil && doc.Len() > 0 {
+		logReq.BodyWriter = doc
+		logReq.BodyLen = doc.Len()
+	}
+	helps.RecordAPIRequest(ctx, e.cfg, logReq)
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, err := doCodexRequest(httpClient, httpReq, upstreamBody, prepareHeaders, nil)
+	httpResp, err := doCodexRequestWithDoc(httpClient, httpReq, doc, prepareHeaders, nil)
+	if modelOnlyCompact != nil {
+		doc = nil
+	}
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
@@ -749,7 +796,15 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	upstreamData = helps.RestoreCodexMultiAgentV2Response(upstreamData, optimizeMultiAgentV2)
 	var param any
 	clientData := applyCodexIdentityExposeResponsePayload(upstreamData, identityState)
-	out := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, originalPayload, upstreamBody, clientData, &param)
+	var out []byte
+	if modelOnlyCompact != nil {
+		out = modelOnlyCompact(ctx, req.Model, nil, nil, clientData, &param)
+	} else {
+		if upstreamBody == nil {
+			upstreamBody = docBytes(doc)
+		}
+		out = sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, originalPayload, upstreamBody, clientData, &param)
+	}
 	if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
 		err = statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 		reporter.PublishFailureWithDetail(ctx, helps.ParseOpenAIUsage(upstreamData), err)
@@ -766,9 +821,14 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 // translateCodexNonStreamChecked converts a completed Codex response and
 // reports whether the result is deliverable. Empty output or a translator
 // tool-input failure means the conversion must not be treated as success.
-func translateCodexNonStreamChecked(ctx context.Context, from, to sdktranslator.Format, model string, originalPayload, body, completed []byte) ([]byte, bool) {
+func translateCodexNonStreamChecked(ctx context.Context, modelOnly sdktranslator.ResponseNonStreamTransform, from, to sdktranslator.Format, model string, originalPayload, body, completed []byte) ([]byte, bool) {
 	var param any
-	out := sdktranslator.TranslateNonStream(ctx, from, to, model, originalPayload, body, completed, &param)
+	var out []byte
+	if modelOnly != nil {
+		out = modelOnly(ctx, model, nil, nil, completed, &param)
+	} else {
+		out = sdktranslator.TranslateNonStream(ctx, from, to, model, originalPayload, body, completed, &param)
+	}
 	if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
 		return nil, false
 	}

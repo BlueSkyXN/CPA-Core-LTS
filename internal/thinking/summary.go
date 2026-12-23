@@ -218,7 +218,12 @@ func applySummaryConfigForModel(body []byte, format, model string, modelInfo *re
 
 // ApplySummaryConfigForModelDoc writes canonical summary intent onto doc in place.
 func ApplySummaryConfigForModelDoc(doc *ojson.Doc, format, model string, config SummaryConfig) {
-	_ = applySummaryConfigForProviderDoc(doc, true, format, model, "", nil, config)
+	ApplySummaryConfigDocWithModelInfo(doc, format, model, nil, config)
+}
+
+// ApplySummaryConfigDocWithModelInfo uses the selected credential's model capabilities.
+func ApplySummaryConfigDocWithModelInfo(doc *ojson.Doc, format, model string, modelInfo *registry.ModelInfo, config SummaryConfig) {
+	_ = applySummaryConfigForProviderDoc(doc, true, format, model, "", modelInfo, config)
 }
 
 // CanRepresentSummaryConfigForModelDoc reports whether ApplySummaryConfigForModelDoc

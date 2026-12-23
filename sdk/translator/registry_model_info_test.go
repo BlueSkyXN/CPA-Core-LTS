@@ -57,6 +57,20 @@ func TestRegistrySummaryUsesAuthoritativeModelInfo(t *testing.T) {
 	}
 }
 
+func TestRegistryDocSummaryUsesAuthoritativeModelInfo(t *testing.T) {
+	r := NewRegistry()
+	r.RegisterRequestDoc(FormatOpenAIResponse, FormatClaude, func(context.Context, RequestEnvelope) RequestDocEnvelope {
+		return RequestDocEnvelope{Doc: ojson.NewDoc([]byte(`{"messages":[],"max_tokens":32000}`))}
+	})
+	selected := &modelregistry.ModelInfo{ID: "selected-doc", Thinking: &modelregistry.ThinkingSupport{Levels: []string{"max"}}}
+	out := r.TranslateRequestEnvelopeDoc(context.Background(), FormatOpenAIResponse, FormatClaude, RequestEnvelope{
+		Model: selected.ID, ModelInfo: selected, Body: []byte(`{"input":"hello","reasoning":{"summary":"auto"}}`),
+	})
+	if out.ModelInfo != selected || out.Doc.Get("thinking.type").String() != "adaptive" || !out.Doc.Get("thinking.display").Exists() {
+		t.Fatal("doc translation lost the selected model's summary capability")
+	}
+}
+
 func TestRegistryModelInfoPreservesNormalizerAuthority(t *testing.T) {
 	selected := &modelregistry.ModelInfo{ID: "selected-normalizer", Thinking: &modelregistry.ThinkingSupport{Levels: []string{"max"}}}
 	for _, pluginTranslation := range []bool{false, true} {

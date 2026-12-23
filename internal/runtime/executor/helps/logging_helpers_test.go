@@ -700,6 +700,21 @@ func TestAPIResponseAttemptsAreSeparated(t *testing.T) {
 	}
 }
 
+func TestDeferredUpgradeRejectionKeepsPriorAttempts(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx := context.WithValue(context.Background(), "gin", c)
+	cfg := &config.Config{}
+	RecordAPIRequest(ctx, cfg, UpstreamRequestLog{Body: []byte("first")})
+	RecordAPIResponseMetadata(ctx, cfg, http.StatusBadGateway, nil)
+	RecordAPIRequest(ctx, cfg, UpstreamRequestLog{Body: []byte("pending")})
+	RecordAPIWebsocketUpgradeRejection(ctx, cfg, UpstreamRequestLog{Body: []byte("rejected")}, http.StatusForbidden, nil, nil)
+	state := deferredAPIRequestStateFor(c)
+	requests := state.SnapshotDeferredAPIRequests()
+	if len(requests) != 2 || !bytes.Contains(requests[0](), []byte("first")) || !bytes.Contains(requests[1](), []byte("rejected")) || state.bytesUsed != len("firstrejected") {
+		t.Fatalf("unexpected attempt history after upgrade rejection: %d attempts, %d bytes", len(requests), state.bytesUsed)
+	}
+}
+
 func TestRecordAPIRequestDeferredCapturePolicy(t *testing.T) {
 	for _, tt := range []struct {
 		name      string

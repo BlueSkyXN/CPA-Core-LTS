@@ -549,12 +549,15 @@ func (m *Manager) executeRequestUncontrolled(ctx context.Context, providers []st
 	ctx = contextWithInFlightScope(ctx, scope)
 	scope.attachLiveDiagnostics(ctx)
 	ctx = m.withCodexRateLimitContinuityLifecycle(ctx)
-	ctx = withRequestRefusedAuths(ctx)
-	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
-	ctx = withAntigravityAttemptedModels(ctx)
 	normalized := m.normalizeProviders(providers)
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
+	}
+	ctx = withRequestRefusedAuths(ctx)
+	ctx = m.withRequestCredentialTrackingForProviders(ctx, normalized, req, opts)
+	ctx = withAntigravityAttemptedModels(ctx)
+	if slices.Contains(normalized, "antigravity") {
+		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
 	}
 	if m.codexModelFallbackEnabled(providers) {
 		opts = ensureRequestedModelMetadata(opts, req.Model)
@@ -591,13 +594,13 @@ func (m *Manager) executeCountRequestUncontrolled(ctx context.Context, providers
 	ctx = withPreDispatchSelection(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	scope.attachLiveDiagnostics(ctx)
-	ctx = withRequestRefusedAuths(ctx)
-	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
-	ctx = withAntigravityAttemptedModels(ctx)
 	normalized := m.normalizeProviders(providers)
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	ctx = withRequestRefusedAuths(ctx)
+	ctx = m.withRequestCredentialTrackingForProviders(ctx, normalized, req, opts)
+	ctx = withAntigravityAttemptedModels(ctx)
 	if slices.Contains(normalized, "antigravity") {
 		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
 	}
@@ -719,13 +722,20 @@ func (m *Manager) executeStreamRequestUncontrolled(ctx context.Context, provider
 	ctx = withPreDispatchSelection(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	scope.attachLiveDiagnostics(ctx)
+	normalized := m.normalizeProviders(providers)
+	if len(normalized) == 0 {
+		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
+	}
 	ctx = withRequestRefusedAuths(ctx)
-	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
+	ctx = m.withRequestCredentialTrackingForProviders(ctx, normalized, req, opts)
 	ctx = withAntigravityAttemptedModels(ctx)
 	if m.HomeEnabled() {
 		if unlockSession := m.lockHomeWebsocketSession(ctx, opts); unlockSession != nil {
 			defer unlockSession()
 		}
+	}
+	if slices.Contains(normalized, "antigravity") {
+		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
 	}
 	ctx = m.withCodexRateLimitContinuityLifecycle(ctx)
 	if m.codexModelFallbackEnabled(providers) {
@@ -873,16 +883,17 @@ type requestAuthIDSet struct {
 	mu  sync.Mutex
 	ids map[string]struct{}
 
-	dispatched             map[string]dispatchedAuthInfo
-	verifiedScrubbingIDs   map[string]struct{}
-	executedIDs            map[string]struct{}
-	creditsEligibleIDs     map[string]struct{}
-	provider               string
-	credential             *Auth
-	antigravityCredentials map[string]*Auth
-	boundRequestMaterial   bool
-	signedRequestMaterial  bool
-	allowOrdinaryFailover  bool
+	dispatched              map[string]dispatchedAuthInfo
+	verifiedScrubbingIDs    map[string]struct{}
+	executedIDs             map[string]struct{}
+	creditsEligibleIDs      map[string]struct{}
+	provider                string
+	credential              *Auth
+	antigravityCredentials  map[string]*Auth
+	boundRequestMaterial    bool
+	signedRequestMaterial   bool
+	allowOrdinaryFailover   bool
+	skipAntigravityMaterial bool
 }
 
 func (s *requestAuthIDSet) add(authID string) {
@@ -1703,7 +1714,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		if len(keepalivePayload) == 0 {
 			keepalivePayload = req.Payload
 		}
-		isAntigravityKeepalive := cliproxysession.IsAntigravityPromptCacheKeepalivePayload(keepalivePayload) && mayRouteAntigravityKeepalive(providers)
+		isAntigravityKeepalive := mayRouteAntigravityKeepalive(providers) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(keepalivePayload)
 		setAntigravityKeepaliveMetadata(&opts, isAntigravityKeepalive)
 		setCountTokensOperationMetadata(&opts, false)
 		if !homeMode && lastAttemptedAuthID != "" {
@@ -2632,7 +2643,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		if len(keepalivePayload) == 0 {
 			keepalivePayload = req.Payload
 		}
-		isAntigravityKeepalive := cliproxysession.IsAntigravityPromptCacheKeepalivePayload(keepalivePayload) && mayRouteAntigravityKeepalive(providers)
+		isAntigravityKeepalive := mayRouteAntigravityKeepalive(providers) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(keepalivePayload)
 		setAntigravityKeepaliveMetadata(&opts, isAntigravityKeepalive)
 		setCountTokensOperationMetadata(&opts, false)
 		if !homeMode && lastAttemptedAuthID != "" {
