@@ -36,6 +36,7 @@ type Event struct {
 	Method       string    `json:"method"`
 	Result       string    `json:"result"`
 	Reason       string    `json:"reason,omitempty"`
+	Resolution   string    `json:"resolution,omitempty"`
 	AuthIndex    string    `json:"auth_index,omitempty"`
 	SourceModel  string    `json:"source_model,omitempty"`
 	TargetModel  string    `json:"target_model,omitempty"`
@@ -47,6 +48,7 @@ type Event struct {
 	IdentityHash string    `json:"identity_hash,omitempty"`
 	ScopeHash    string    `json:"scope_hash,omitempty"`
 	PrefixLength int       `json:"prefix_length,omitempty"`
+	InputLength  int       `json:"input_length,omitempty"`
 	PrefixUnit   string    `json:"prefix_unit,omitempty"`
 	Examined     *int      `json:"examined,omitempty"`
 	Changes      []string  `json:"changes,omitempty"`
@@ -279,6 +281,7 @@ func (r *Ref) Record(event Event) {
 	event.Method = bounded(event.Method)
 	event.Result = bounded(event.Result)
 	event.Reason = bounded(event.Reason)
+	event.Resolution = bounded(event.Resolution)
 	event.AuthIndex = bounded(event.AuthIndex)
 	event.SourceModel = bounded(event.SourceModel)
 	event.TargetModel = bounded(event.TargetModel)

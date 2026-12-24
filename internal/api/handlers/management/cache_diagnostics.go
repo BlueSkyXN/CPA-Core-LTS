@@ -2,10 +2,13 @@ package management
 
 import (
 	"encoding/hex"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/diagnostics"
-	"net/http"
-	"strings"
 )
 
 func validDiagnosticHash(value string) bool {
@@ -45,9 +48,65 @@ func (h *Handler) GetCacheDiagnosticsCapabilities(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{
 		"version": 1, "recording_enabled": enabled, "request_details": true, "session_snapshot": true,
-		"trace_search_version": 1, "lookup_id_types": diagnostics.LookupIDTypes,
+		"trace_search_version": 1, "inventory_version": 1, "lookup_id_types": diagnostics.LookupIDTypes,
 		"retention_seconds": int(diagnostics.Retention.Seconds()), "store": h.authManager.CacheDiagnosticsOverview(),
 	})
+}
+
+func (h *Handler) GetCacheInventory(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	if h.authManager == nil {
+		c.JSON(http.StatusNotImplemented, gin.H{"code": "cache_diagnostics_unavailable"})
+		return
+	}
+	invalid := func() { c.JSON(http.StatusBadRequest, gin.H{"code": "cache_inventory_query_invalid"}) }
+	if len(c.Request.URL.RawQuery) > 1024 {
+		invalid()
+		return
+	}
+	values, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err != nil {
+		invalid()
+		return
+	}
+	offset, limit := 0, 30
+	for key, entries := range values {
+		if len(entries) != 1 {
+			invalid()
+			return
+		}
+		switch key {
+		case "kind", "instance_id":
+		case "offset":
+			offset, err = strconv.Atoi(entries[0])
+		case "limit":
+			limit, err = strconv.Atoi(entries[0])
+		default:
+			invalid()
+			return
+		}
+		if err != nil {
+			invalid()
+			return
+		}
+	}
+	kind := values.Get("kind")
+	switch kind {
+	case "session_binding", "lcp", "oauth_binding", "oauth_trajectory":
+	default:
+		invalid()
+		return
+	}
+	if limit < 1 || limit > maxCacheTracePage || offset < 0 || offset > 1<<31-1 {
+		invalid()
+		return
+	}
+	page := h.authManager.SnapshotCacheInventory(kind, offset, limit)
+	if id := values.Get("instance_id"); id != "" && id != page.InstanceID {
+		c.JSON(http.StatusConflict, gin.H{"code": "cache_inventory_instance_changed"})
+		return
+	}
+	c.JSON(http.StatusOK, page)
 }
 
 func (h *Handler) QueryCacheSession(c *gin.Context) {

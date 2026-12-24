@@ -3,9 +3,10 @@ package diagnostics
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/MoeForge/moego/ojson"
 	"sort"
 	"strings"
+
+	"github.com/MoeForge/moego/ojson"
 )
 
 const MaxPayloadBytes = 32 << 20
@@ -16,14 +17,20 @@ type Field struct {
 	Value  string `json:"value,omitempty"`
 }
 type Payload struct {
-	Known  bool             `json:"known"`
-	Reason string           `json:"reason,omitempty"`
-	Bytes  int              `json:"bytes"`
-	Fields map[string]Field `json:"fields,omitempty"`
+	Known    bool                      `json:"known"`
+	Reason   string                    `json:"reason,omitempty"`
+	Bytes    int                       `json:"bytes"`
+	Fields   map[string]Field          `json:"fields,omitempty"`
+	Markers  *CacheMarkers             `json:"cache_markers,omitempty"`
+	Sections map[string]ContentSection `json:"sections,omitempty"`
 }
 
 // 摘要仅用于事后对比，不加入候选索引，也不证明上游 token 前缀相同。
 func Snapshot(body []byte) Payload {
+	return snapshot(body, true)
+}
+
+func snapshot(body []byte, details bool) Payload {
 	out := Payload{Bytes: len(body)}
 	if len(body) > MaxPayloadBytes {
 		out.Reason = "payload_limit"
@@ -40,7 +47,12 @@ func Snapshot(body []byte) Payload {
 	}
 	out.Known = true
 	out.Fields = make(map[string]Field)
+	if details {
+		out.Markers = &CacheMarkers{}
+	}
 	selected := map[string]bool{}
+	selected["cache_control"] = true
+	selected["prompt_cache_breakpoint"] = true
 	for _, key := range []string{"model", "input", "instructions", "tools", "reasoning", "text", "max_output_tokens", "service_tier", "store", "stream", "generate", "previous_response_id", "prompt_cache_key", "prompt_cache_retention", "prompt_cache_options", "context_management", "truncation"} {
 		selected[key] = true
 	}
@@ -79,6 +91,9 @@ func Snapshot(body []byte) Payload {
 			return false
 		}
 		add(path, value)
+		if details {
+			out.scanSection(path, value)
+		}
 		switch path {
 		case "reasoning":
 			add("reasoning.effort", value.Get("effort"))
@@ -91,6 +106,9 @@ func Snapshot(body []byte) Payload {
 		}
 		return out.Known
 	})
+	if !out.Known {
+		out.Markers, out.Sections = nil, nil
+	}
 	return out
 }
 
@@ -119,7 +137,7 @@ func ObserveTransform(ctxRef *Ref, stage string, before, after []byte) {
 	if ctxRef == nil || bytes.Equal(before, after) {
 		return
 	}
-	a, b := Snapshot(before), Snapshot(after)
+	a, b := snapshot(before, false), snapshot(after, false)
 	changes := Differences(a, b)
 	if len(changes) > 0 {
 		ctxRef.Record(Event{Layer: "transform", Method: stage, Result: "changed", Changes: changes})

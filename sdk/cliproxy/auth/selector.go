@@ -3586,10 +3586,19 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		return nil, true, errBound
 	}
 	if ok {
-		diagnostics.Record(ctx, diagnostics.Event{Layer: "account", Method: "lcp", Result: "candidate_found", ObjectHash: diagnostics.Hash(match.SessionID), PrefixLength: match.PrefixLength, PrefixUnit: "canonical_turns"})
+		if ref := diagnostics.FromContext(ctx); ref != nil {
+			event := diagnostics.Event{Layer: "account", Method: "lcp", Result: "candidate_found", ObjectHash: diagnostics.Hash(match.SessionID),
+				PrefixLength: match.PrefixLength, InputLength: len(fingerprints), PrefixUnit: "canonical_turns", AuthIndex: cacheDiagnosticAuthIndex(auths, match.AuthID)}
+			if match.IsCompaction {
+				event.Reason = "compaction"
+			} else if match.IsFork {
+				event.Reason = "fork"
+			}
+			ref.Record(event)
+		}
 		diagnostics.FromContext(ctx).SetSession(match.SessionID)
 	} else {
-		diagnostics.Record(ctx, diagnostics.Event{Layer: "account", Method: "lcp", Result: "no_candidate"})
+		diagnostics.Record(ctx, diagnostics.Event{Layer: "account", Method: "lcp", Result: "no_candidate", InputLength: len(fingerprints), PrefixUnit: "canonical_turns"})
 	}
 	if ok {
 		matchedCrossAccount = match.CrossAccount
@@ -3638,9 +3647,13 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 				entry.Infof("session-affinity: LCP cache hit | session=%s prefix=%d auth_index=%s provider=%s model=%s", sessionLogIdentity(match.SessionID), match.PrefixLength, sessionAffinityAuthLogID(auth), provider, model)
 			}
 			picked, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, reservation)
+			if errPick == nil && picked != nil && picked.ID == match.AuthID {
+				diagnostics.Record(ctx, diagnostics.Event{Layer: "account", Method: "lcp_binding", Result: "reused", AuthIndex: sessionAffinityAuthLogID(picked)})
+			}
 			return picked, true, errPick
 		}
 
+		diagnostics.Record(ctx, diagnostics.Event{Layer: "account", Method: "lcp_binding", Result: "unavailable"})
 		if !match.IsFork && s.rebindNeverForModel(model) && match.AuthID != "" {
 			if bindRes, boundOK := s.matcher.BindFingerprintsWithSessionIDIfNotReleased(matchedNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, match.AuthID, match.SessionID, startGen); boundOK && bindRes.SessionID != "" {
 				opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey] = bindRes.SessionID

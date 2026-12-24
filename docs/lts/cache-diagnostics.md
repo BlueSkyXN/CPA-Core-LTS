@@ -53,6 +53,16 @@ sequenceDiagram
 
 观测信息经过 SDK usage、内存统计、导入导出和 usage queue 保留，不改变 token 总量、计费口径或去重身份。
 
+## 插件渠道与缓存标记
+
+开启用量统计后，通过宿主 HTTP 回调发送的插件推理请求按实际发送记录。每次发送保留执行 ID、凭据、`plugin_id`、出站协议 `protocol`、请求摘要和该次响应的用量。插件内部重试时，执行用量可能是多次发送的合计，排查单次读取要看对应的 `attempts` 项。凭据交换、签名握手、模型目录、token 计数、Copilot 路由规划和插件声明的敏感端点不计入缓存诊断。
+
+诊断识别 Messages、Chat Completions、Responses、Gemini 内容生成、Interactions、Qoder COSY 以及带 Qoder 直连标识的自定义 Chat 请求。Messages 的总输入按普通输入、缓存读取、缓存写入相加。流式增量只在同一次发送内合并。Qoder COSY 的编码请求体不做还原，可查看传输结果和可解析的响应计量。未经过宿主 HTTP、没有诊断上下文或无法识别的插件请求可能只有用量记录。
+
+对照 `input`、插件接收到的 `attempts[].input` 和实际发出的 `attempts[].request`，可定位 `cache_control`、`copilot_cache_control`、`prompt_cache_breakpoint` 在哪个阶段出现。每个 `cache_markers` 最多保存 16 个位置和已识别的模式、有效期。空对象表示没有观察到标记，字段缺失表示未采集，`truncated` 表示列表不完整。
+
+入站与出站的 `sections` 记录各字段的条目数和有限的逐项摘要。`messages`、`input`、`contents` 各保留前 64 项，工具及系统指令字段各保留前 16 项。JSON 表示变化也可能改变摘要。标记和相同前缀只能解释请求结构，实际命中量以缓存读取字段为准。
+
 ## 官方诊断
 
 分别记录最终比较 ID 是否发送、上游是否返回诊断对象以及原始诊断类型。
@@ -103,6 +113,7 @@ Responses／Codex 入口已有 Responses 请求形状，原厂出口保留其控
 使用既有 Management 鉴权，路径均在 `/v0/management`：
 
 - `GET /cache-diagnostics/capabilities`：版本、记录开关、本实例 ID、保存数量与序列化 JSON 字节。
+- `GET /cache-diagnostics/inventory`：`inventory_version: 1` 提供当前实例的只读匹配清单。必传 `kind`，支持会话绑定 `session_binding`、账号前缀 `lcp`、Codex OAuth 绑定 `oauth_binding` 和严格前缀轨迹 `oauth_trajectory`。按 `offset` 和 `limit` 翻页，默认 30 行、最多 100 行。可用 `instance_id` 防止跨实例读取，实例不符返回 409。各页独立采样，记录可能在翻页期间变化。总数包含仍未清理的过期项。调度器或执行器不支持时返回 `unsupported`，可用索引没有记录时返回空列表。
 - `GET /cache-diagnostics/requests/:id` 返回逻辑请求的入口摘要、事件和发送尝试。可传 `instance_id` 校验来源。无可用记录时返回 404。
 - `GET /cache-diagnostics/traces` 使用 `trace_search_version: 1`。省略参数可浏览近期请求，`q` 精确查找执行、日志、诊断、逻辑请求或上游响应 ID。重复 ID 返回多个候选。也支持 `instance_id`、`kind/digest/scope`、`from_ms/to_ms`、`focus` 和 `limit/cursor`。可用焦点为 `zero_read`、`retry`、`official_loss`。默认 30 条，最大 100 条。快照失效返回 409。
 - ID 和关联检索只访问当前实例的近期诊断，`history_included` 返回 `false`。只有同一出站作用域的已完成响应被明确引用，且前序唯一时，返回 `previous` 和 `previous_source`。Claude 进一步核对凭据，优先使用实际出站的 `thread.previous_message_id`，其次使用 `diagnostics.previous_message_id` 作为上游比较引用。
@@ -110,7 +121,9 @@ Responses／Codex 入口已有 Responses 请求形状，原厂出口保留其控
 
 `usage-statistics-enabled` 控制新增诊断记录。每个 Manager 实例最多保存 512 条，单条最多 128 个事件、32 次发送、64 KiB。保存的序列化 JSON 总量最多 8 MiB，最后更新后最多保留 1 小时。容量淘汰和过期均使详情不可用。单个请求摘要扫描上限 32 MiB，响应 JSON／SSE 事件上限 2 MiB，超限显示不完整证据。
 
-账号绑定/LCP 快照最多 64 行，OAuth 快照另外最多 64 行。OAuth 查询仅根据该请求实际记录的作用域和明确身份执行；没有身份时返回 unavailable。查询不创建索引、不更新访问顺序、不清理过期对象。返回仍留在内存的过期对象时标记 expired；已被清理的对象无法据此还原。
+指定会话的账号绑定/LCP 快照最多 64 行，OAuth 快照另外最多 64 行。指定会话的 OAuth 查询仅根据该请求实际记录的作用域和明确身份执行；没有身份时返回 unavailable。实例清单按类型列出已保留的本地索引记录，仅返回标识摘要和可用的元数据。查询不创建索引、不更新访问顺序、不清理过期对象。返回仍留在内存的过期对象时标记 expired；已被清理的对象无法据此还原。
+
+匹配过程来自当时的决策事件，不能从当前清单倒推历史选择。`input_length` 和 `prefix_length` 采用同一个 `prefix_unit`，账号 LCP 按规范化对话轮次计，OAuth 严格前缀按输入项计。命中候选、最终选择、真实发送和上游缓存读数分别记录。插件可以产生缓存读取而没有本地会话绑定。
 
 用量记录新增 `request_id`（现有执行 UUID）、`diagnostics_id` 与 `diagnostics_instance_id`。Panel 必须核对实例 ID，避免旧导入数据或服务重启后错误关联。事件携带 `decision_id` 和可取得的 `execution_id`；插件 `selection_id` 仍可选。每次传输携带同一个决定 ID 和该执行 UUID。`body_consumed` 只表示 HTTP 响应体读完，HTTP 状态、模型响应状态和用量分别呈现。
 

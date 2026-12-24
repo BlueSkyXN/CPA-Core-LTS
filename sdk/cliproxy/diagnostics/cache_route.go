@@ -108,7 +108,7 @@ func (a *Attempt) captureCacheRoute(payload []byte, headers http.Header) {
 	if a.Request.Known {
 		root = ojson.ParseBytes(payload)
 		comparisonPath := "prompt_cache_options.comparison_response_id"
-		if a.Provider == "claude" {
+		if a.isMessages() {
 			comparisonPath = "diagnostics.previous_message_id"
 		}
 		a.ComparisonIDSent = "absent"
@@ -139,7 +139,7 @@ func (a *Attempt) captureCacheRoute(payload []byte, headers http.Header) {
 			break
 		}
 	}
-	if a.Provider == "claude" && root.IsObject() {
+	if a.isMessages() && root.IsObject() {
 		a.CacheControl = claudeCacheControl(root)
 		if root.Get("thread.type").String() == "continue" {
 			a.PreviousResponse = cacheDigest(root.Get("thread.previous_message_id"))

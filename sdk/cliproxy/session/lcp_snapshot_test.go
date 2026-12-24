@@ -18,6 +18,10 @@ func TestPrefixSnapshotDoesNotTouchTTLOrLRU(t *testing.T) {
 	operations, counter := m.operations, m.accessCounter
 	now = now.Add(2 * time.Hour)
 	rows, _ := m.SnapshotSession(snapshotHash(id), "namespace", 1)
+	page, total, at := m.SnapshotPrefixes(0, 1)
+	if total != 1 || len(page) != 1 || page[0].SessionHash != snapshotHash(id) || !page[0].Expired || !at.Equal(now) {
+		t.Fatal("inventory lost the expired, retained prefix")
+	}
 	if len(rows) != 1 || !rows[0].Expired {
 		t.Fatalf("rows=%+v", rows)
 	}

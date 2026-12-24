@@ -21,6 +21,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/diagnostics"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
@@ -190,7 +191,15 @@ func (c *hostHTTPClient) doHTTP(ctx context.Context, req pluginapi.HTTPRequest) 
 		if transport == nil {
 			transport = http.DefaultTransport
 		}
-		copyClient.Transport = hostHTTPUsageRoundTripper{base: transport, reporter: reporter, model: strings.Clone(ojson.GetBytesNoCopy(req.Body, "model").Str)}
+		execution, _ := ctx.Value(pluginDiagnosticsKey{}).(*diagnostics.Execution)
+		if execution != nil && c.matchCredentialExchange(httpReq.Method, httpReq.URL.String()) {
+			// 凭据请求的重定向也不采集。
+			execution = nil
+		}
+		copyClient.Transport = hostHTTPUsageRoundTripper{
+			base: transport, reporter: reporter, model: strings.Clone(ojson.GetBytesNoCopy(req.Body, "model").Str),
+			client: c, execution: execution,
+		}
 		client = &copyClient
 	}
 	cliproxyexecutor.MarkUpstreamAttempt(ctx)
@@ -205,17 +214,43 @@ func (c *hostHTTPClient) doHTTP(ctx context.Context, req pluginapi.HTTPRequest) 
 	return resp, cfg, cleanup, nil
 }
 
+type pluginDiagnosticsKey struct{}
+
+func withPluginDiagnostics(ctx context.Context, pluginID string, payload []byte) context.Context {
+	if execution := helps.UsageReporterFromContext(ctx).PluginDiagnostics(pluginID, payload); execution != nil {
+		return context.WithValue(ctx, pluginDiagnosticsKey{}, execution)
+	}
+	return ctx
+}
+
 type hostHTTPUsageRoundTripper struct {
-	model    string
-	base     http.RoundTripper
-	reporter *helps.UsageReporter
+	client    *hostHTTPClient
+	execution *diagnostics.Execution
+	model     string
+	base      http.RoundTripper
+	reporter  *helps.UsageReporter
 }
 
 func (t hostHTTPUsageRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	// 每次实际发送都建立独立计数，重定向后的请求也遵守最终尝试语义。
 	t.reporter.ObserveExecutionHTTP(req, t.model)
 	addResponseBytes := t.reporter.ObserveUpstreamHTTPRequest(req)
+	// 只跟踪执行器实际发出的模型请求。签名、换票、目录、计数和规划调用
+	// 也会经过这座桥，重定向后仍需逐次检查目标。
+	var attempt *diagnostics.AttemptRef
+	if t.execution != nil && req.Method == http.MethodPost && req.URL != nil &&
+		(req.Response == nil || !t.client.matchCredentialExchange(req.Method, req.URL.String())) {
+		attempt = t.execution.BeginHTTP(req)
+	}
 	resp, err := t.base.RoundTrip(req)
+	if attempt != nil {
+		if err != nil || resp == nil {
+			attempt.Status(0, true)
+		} else {
+			attempt.Status(resp.StatusCode, false)
+			resp.Body = attempt.WrapResponse(resp.Body, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"))
+		}
+	}
 	if err == nil && resp != nil && resp.Body != nil {
 		resp.Body = &hostHTTPUsageReadCloser{ReadCloser: resp.Body, add: addResponseBytes}
 	}

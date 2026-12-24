@@ -13,6 +13,50 @@ import (
 	"time"
 )
 
+func TestNativeMessagesCacheDiagnostics(t *testing.T) {
+	if isolateDynamic(t) {
+		return
+	}
+	f := newV2Fixture(t, "glm-5.4")
+	cfg := f.cfg.CloneForRuntime()
+	cfg.UsageStatisticsEnabled = true
+	f.manager.SetConfig(cfg)
+	f.transport.mode = "cache-read"
+	const route = "/v0/management/cache-diagnostics/requests/"
+	f.router.GET(route+":id", f.management.GetCacheDiagnostics)
+	for _, stream := range []bool{false, true} {
+		body := fmt.Sprintf(`{"model":"glm-5.4","max_tokens":500,"stream":%t,"system":[{"type":"text","text":"private-prefix","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"test"}]}`, stream)
+		req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		f.router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("Messages status %d", rec.Code)
+		}
+		select {
+		case usage := <-f.usage.records:
+			if usage.Detail.InputTokens != 20000 || usage.Detail.CacheReadTokens != 19008 || usage.DiagnosticsID == "" {
+				t.Fatal("unexpected execution usage or missing trace")
+			}
+			detail := httptest.NewRecorder()
+			f.router.ServeHTTP(detail, httptest.NewRequest("GET", route+usage.DiagnosticsID+"?instance_id="+usage.DiagnosticsInstanceID, nil))
+			trace := ojson.ParseBytes(detail.Body.Bytes())
+			send := trace.Get("attempts.0")
+			if detail.Code != http.StatusOK || trace.Get("attempts.#").Int() != 1 ||
+				send.Get("plugin_id").Str != "zcode-coding-plan" || send.Get("execution_id").Str != usage.RequestID ||
+				send.Get("protocol").Str != "messages" || send.Get("input_tokens").Int() != 20000 ||
+				send.Get("cache_observation.read.value").Int() != 19008 || send.Get("cache_observation.write.state").Str != "absent" ||
+				send.Get("request.cache_markers.items.0.path").Str != "system[0].cache_control" ||
+				send.Get("input.cache_markers.items.0.path").Str != "system[0].cache_control" ||
+				send.Get("session_header_hash").Str == "" || strings.Contains(detail.Body.String(), "private-prefix") {
+				t.Fatalf("stream=%v: incomplete or unsafe plugin trace, sends=%d, protocol=%q, read=%d", stream, trace.Get("attempts.#").Int(), send.Get("protocol").Str, send.Get("cache_observation.read.value").Int())
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("usage missing")
+		}
+	}
+}
+
 func TestNativeMessagesSystemHistoryPassthrough(t *testing.T) {
 	if isolateDynamic(t) {
 		return

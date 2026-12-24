@@ -437,6 +437,9 @@ func TestCodexCacheAffinityXSIDCheckedButNotMerged(t *testing.T) {
 		if n > 0 && state.affinity.check != "eligible" {
 			t.Fatal("cross XSID continuity was not checked")
 		}
+		if n == 1 && state.affinity.resolution != "identity_guard" || n == 2 && state.affinity.resolution != "existing_binding" {
+			t.Fatalf("unexpected reason for retaining the group at step %d: %s", n, state.affinity.resolution)
+		}
 		if request.Header.Get("Session-Id") != affinityUUID("caller", "x-session-id", id) {
 			t.Fatal("reliable XSID merged by prefix")
 		}
