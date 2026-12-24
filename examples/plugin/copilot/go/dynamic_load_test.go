@@ -274,6 +274,8 @@ func TestDynamicCopilotPluginLoadHelper(t *testing.T) {
 		}
 	}
 	// 真实 HTTP Responses → auth manager → 动态插件 → 本地 CAPI；先空流再工具调用。
+	cfg.UsageStatisticsEnabled = true
+	manager.SetConfig(cfg)
 	if _, err := manager.Register(ctx, auth); err != nil {
 		t.Fatal(err)
 	}
@@ -333,6 +335,18 @@ func TestDynamicCopilotPluginLoadHelper(t *testing.T) {
 	case record := <-sink.records:
 		if record.Failed || record.AuthIndex != auth.Index || record.Detail.TotalTokens != 23 || record.Detail.ReasoningTokens != 2 || record.Detail.TokenBreakdown.Quality != coreusage.TokenAccountingQualityComplete {
 			t.Fatalf("recovery usage = %#v", record)
+		}
+		trace, ok := manager.CacheDiagnostics(record.DiagnosticsID)
+		if !ok || len(trace.Attempts) != 2 {
+			t.Fatalf("expected two Copilot model sends, got %d", len(trace.Attempts))
+		}
+		for i, attempt := range trace.Attempts {
+			if attempt.ExecutionID != record.RequestID || attempt.InputTokens == nil || *attempt.InputTokens != []int64{7, 11}[i] ||
+				attempt.Input == nil || attempt.Input.Markers == nil || len(attempt.Input.Markers.Items) != 0 ||
+				attempt.Request.Markers == nil || len(attempt.Request.Markers.Items) != 1 ||
+				attempt.Request.Markers.Items[0].Path != "messages[0].copilot_cache_control" {
+				t.Fatalf("attempt %d lost the plugin marker or used aggregate counts", i+1)
+			}
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("recovery usage missing")

@@ -1208,6 +1208,7 @@ func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, au
 		ctx = helps.WithUsageReporter(ctx, reporter)
 		ctx = context.WithValue(ctx, partialUsageContextKey{}, &partial)
 	}
+	ctx = withPluginDiagnostics(ctx, a.pluginID, pluginReq.Payload)
 	pluginResp, errExecute := a.executor.Execute(ctx, pluginReq)
 	if ctx != nil && ctx.Err() != nil {
 		errExecute = ctx.Err()
@@ -1360,6 +1361,7 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		// accepted emit/close measurements before any failure or post-terminal abort.
 		streamCtx, streamCollector = helps.WithPluginUsageMeasurementCollector(streamCtx)
 	}
+	streamCtx = withPluginDiagnostics(streamCtx, a.pluginID, pluginReq.Payload)
 	pluginResp, errExecuteStream := a.executor.ExecuteStream(streamCtx, pluginReq)
 	if ctx != nil && ctx.Err() != nil {
 		publishStreamSetupFailure(ctx.Err())

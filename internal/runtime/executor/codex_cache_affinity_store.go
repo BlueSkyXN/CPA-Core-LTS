@@ -241,6 +241,7 @@ type codexAffinityDecision struct {
 	frozen                                      *codexAffinityFrozen
 	coldFrozen                                  *codexAffinityFrozen
 	check                                       string
+	resolution                                  string
 	examined                                    int
 	matchedPrefix                               int
 }
@@ -295,6 +296,7 @@ func (s *codexAffinityStore) decide(ctx context.Context, scope, identity, parent
 	if requestID != "" {
 		d.requestKey = affinityDigest("logical-request", requestID)
 		if r := s.requests[d.requestKey]; r != nil {
+			d.resolution = "frozen_request"
 			r.refs++
 			r.touched = now
 			d.group, d.adopted, d.frozen = r.group, r.adopted, r
@@ -326,10 +328,12 @@ func (s *codexAffinityStore) decide(ctx context.Context, scope, identity, parent
 	// Once the request budget is full, retain the deterministic temporary
 	// fallback instead of allocating an unrecorded random decision on retries.
 	if (d.requestKey != "" && len(s.requests) >= codexAffinityMaxTrajectories) || len(s.cold) >= codexAffinityMaxTrajectories || (reliable && !established && len(s.bindings) >= codexAffinityMaxTrajectories) {
+		d.resolution = "capacity"
 		return s.freeze(d, now)
 	}
 	// Unknown is never treated as mismatch or an empty/full prefix.
 	if !snap.known {
+		d.resolution = "unknown_input"
 		return s.freeze(d, now)
 	}
 	d.check = "mismatch"
@@ -345,6 +349,7 @@ func (s *codexAffinityStore) decide(ctx context.Context, scope, identity, parent
 			}
 			if len(checked) >= codexAffinityMaxCandidates {
 				d.check = "unknown"
+				d.resolution = "candidate_limit"
 				return s.freeze(d, now)
 			}
 			checked[k] = struct{}{}
@@ -381,9 +386,16 @@ func (s *codexAffinityStore) decide(ctx context.Context, scope, identity, parent
 		}
 	}
 	if established {
+		d.resolution = "existing_binding"
 		return s.freeze(d, now)
 	}
+	if len(groups) > 1 {
+		d.resolution = "tied_groups"
+	} else if reliable && len(groups) == 0 && d.check == "eligible" {
+		d.resolution = "identity_guard"
+	}
 	if len(groups) == 1 {
+		d.resolution = "unique_group"
 		for g := range groups {
 			d.group = g
 		}

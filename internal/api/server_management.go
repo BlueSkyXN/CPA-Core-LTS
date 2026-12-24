@@ -36,6 +36,7 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.GET("/live-requests", s.mgmt.GetLiveRequests)
 		mgmt.GET("/cache-diagnostics/capabilities", s.mgmt.GetCacheDiagnosticsCapabilities)
 		mgmt.GET("/cache-diagnostics/traces", s.mgmt.QueryCacheTraces)
+		mgmt.GET("/cache-diagnostics/inventory", s.mgmt.GetCacheInventory)
 		mgmt.GET("/cache-diagnostics/requests/:id", s.mgmt.GetCacheDiagnostics)
 		mgmt.POST("/cache-diagnostics/session", s.mgmt.QueryCacheSession)
 		mgmt.GET("/usage/export", usageCompression(), s.mgmt.ExportUsageStatistics)

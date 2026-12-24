@@ -129,6 +129,21 @@ func (r *UsageReporter) SetDiagnosticsInput(body []byte) {
 	r.diagnosticExecution.Input = &snapshot
 }
 
+// PluginDiagnostics 只把当前执行身份交给宿主 HTTP 回调。插件可能合并多次
+// 发送的用量，不能让单次诊断覆写正式计量，或把合计回填给最后一次发送。
+func (r *UsageReporter) PluginDiagnostics(pluginID string, body []byte) *diagnostics.Execution {
+	if r == nil || r.diagnosticExecution == nil || r.diagnosticExecution.Ref == nil {
+		return nil
+	}
+	execution := *r.diagnosticExecution
+	execution.PluginID = pluginID
+	input := diagnostics.Snapshot(body)
+	// 中间转换边界只对照字段和断点，分段摘要留给实际入站、出站。
+	input.Sections = nil
+	execution.Input = &input
+	return &execution
+}
+
 // 调用方先确定帧所属的执行，再观察原始上游数据；模型或计时观察不隐式写诊断。
 func (r *UsageReporter) ObserveWebsocketDiagnostics(payload []byte) {
 	r.observeWebsocketDiagnostics(payload)

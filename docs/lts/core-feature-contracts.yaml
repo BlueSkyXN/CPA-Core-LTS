@@ -130,6 +130,7 @@ features:
       - cache_route
       - /cache-diagnostics/session
       - /cache-diagnostics/traces
+      - /cache-diagnostics/inventory
     validation:
       - go test ./sdk/cliproxy/diagnostics ./sdk/cliproxy/session ./sdk/cliproxy/auth
       - go test ./internal/runtime/executor/... ./internal/usage ./internal/redisqueue ./internal/api/handlers/management

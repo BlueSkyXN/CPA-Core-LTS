@@ -104,7 +104,7 @@ func TestCodeBuddyDynamicHelper(t *testing.T) {
 			if mode == 5 || mode == 6 {
 				fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n")
 			} else {
-				fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n")
+				fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":7},\"completion_tokens\":2,\"total_tokens\":12}}\n\n")
 			}
 			if mode != 1 {
 				fmt.Fprint(w, "data: [DONE]\n\n")
@@ -245,6 +245,8 @@ func TestCodeBuddyDynamicHelper(t *testing.T) {
 	cfg.APIKeys = []string{"fixture-client-key"}
 	cfg.LoggingToFile = false
 	cfg.RequestLog = false
+	cfg.UsageStatisticsEnabled = true
+	manager.SetConfig(cfg)
 	t.Setenv("MANAGEMENT_PASSWORD", "quota-fixture")
 	server := coreapi.NewServer(cfg, manager, sdkaccess.NewManager(), filepath.Join(t.TempDir(), "config.yaml"), coreapi.WithPluginHost(host))
 	t.Run("v8 discovers and queries the registered quota plugin", func(t *testing.T) {
@@ -302,6 +304,13 @@ func TestCodeBuddyDynamicHelper(t *testing.T) {
 			case record := <-sink.records:
 				if record.Failed || record.AuthIndex != auth.Index || record.Detail.TotalTokens != 12 {
 					t.Fatalf("HTTP stream=%t usage attribution failed: %+v", stream, record)
+				}
+				trace, found := manager.CacheDiagnostics(record.DiagnosticsID)
+				if !found || len(trace.Attempts) != 1 || trace.Attempts[0].PluginID != "cpa-provider-codebuddy" ||
+					trace.Attempts[0].Protocol != "chat_completions" || trace.Attempts[0].ExecutionID != record.RequestID ||
+					trace.Attempts[0].CacheObservation == nil || trace.Attempts[0].CacheObservation.Read.Value == nil ||
+					*trace.Attempts[0].CacheObservation.Read.Value != 7 || record.Detail.CacheReadTokens != 7 {
+					t.Fatalf("%s stream=%t lost CodeBuddy cache reads", tc.path, stream)
 				}
 			case <-time.After(2 * time.Second):
 				t.Fatalf("HTTP stream=%t did not publish usage", stream)

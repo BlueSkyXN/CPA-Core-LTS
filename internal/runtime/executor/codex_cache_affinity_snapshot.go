@@ -1,10 +1,60 @@
 package executor
 
 import (
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/diagnostics"
 	"sort"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/diagnostics"
 )
+
+func (e *CodexAutoExecutor) SnapshotAffinityPage(kind string, offset, limit int) ([]diagnostics.InventoryRow, int, time.Time) {
+	if e == nil {
+		return nil, 0, time.Time{}
+	}
+	return e.httpExec.SnapshotAffinityPage(kind, offset, limit)
+}
+
+// 仅复制索引里的标量，排序和脱敏在锁外进行。查询不会创建索引或淘汰对象。
+func (e *CodexExecutor) SnapshotAffinityPage(kind string, offset, limit int) ([]diagnostics.InventoryRow, int, time.Time) {
+	if e == nil || e.affinity == nil || offset < 0 || limit < 1 || limit > 100 || (kind != "oauth_binding" && kind != "oauth_trajectory") {
+		return nil, 0, time.Time{}
+	}
+	type item struct {
+		key, group string
+		length     int
+		touched    time.Time
+	}
+	s := e.affinity
+	s.mu.Lock()
+	now := s.now()
+	var items []item
+	if kind == "oauth_binding" {
+		items = make([]item, 0, len(s.bindings))
+		for key, b := range s.bindings {
+			items = append(items, item{key, b.group, 0, b.touched})
+		}
+	} else {
+		items = make([]item, 0, len(s.trajectories))
+		for key, t := range s.trajectories {
+			items = append(items, item{key, t.group, len(t.snapshot.items), t.touched})
+		}
+	}
+	s.mu.Unlock()
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].touched.Equal(items[j].touched) {
+			return items[i].key < items[j].key
+		}
+		return items[i].touched.After(items[j].touched)
+	})
+	offset = min(offset, len(items))
+	rows := make([]diagnostics.InventoryRow, 0, limit)
+	for _, v := range items[offset:min(offset+limit, len(items))] {
+		expires := v.touched.Add(codexAffinityTTL)
+		rows = append(rows, diagnostics.InventoryRow{Provider: "codex", ObjectHash: diagnostics.Hash(v.key), GroupHash: diagnostics.Hash(v.group),
+			PrefixLength: v.length, LastActivity: v.touched, ExpiresAt: expires, Expired: now.After(expires)})
+	}
+	return rows, len(items), now
+}
 
 func (e *CodexAutoExecutor) SnapshotCacheAffinity(scope, identity string, limit int) diagnostics.AffinitySnapshot {
 	if e == nil {

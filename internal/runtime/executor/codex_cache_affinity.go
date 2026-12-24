@@ -275,7 +275,9 @@ func (e *CodexExecutor) adaptOAuthCache(ctx context.Context, auth *authpkg.Auth,
 		if reason == "mismatch" && decision.examined == 0 {
 			reason = "no_candidate"
 		}
-		diagnostics.Record(ctx, diagnostics.Event{Layer: "oauth_group", Method: "strict_prefix", Result: result, Reason: reason, ObjectHash: diagnostics.Hash(decision.group), IdentityHash: identity, ScopeHash: scope, Examined: &decision.examined, PrefixLength: decision.matchedPrefix, PrefixUnit: "strict_input_items"})
+		diagnostics.Record(ctx, diagnostics.Event{Layer: "oauth_group", Method: "strict_prefix", Result: result,
+			Reason: reason, Resolution: decision.resolution, ObjectHash: diagnostics.Hash(decision.group), IdentityHash: identity, ScopeHash: scope,
+			Examined: &decision.examined, PrefixLength: decision.matchedPrefix, InputLength: len(snap.items), PrefixUnit: "strict_input_items"})
 		key = decision.group
 		state.affinity = decision
 		if decision.adopted {

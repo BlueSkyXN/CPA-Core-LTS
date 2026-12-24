@@ -24,6 +24,8 @@ type Attempt struct {
 	DecisionID           string                  `json:"decision_id,omitempty"`
 	ExecutionID          string                  `json:"execution_id"`
 	Provider             string                  `json:"provider"`
+	PluginID             string                  `json:"plugin_id,omitempty"`
+	Protocol             string                  `json:"protocol,omitempty"`
 	Model                string                  `json:"model"`
 	AuthIndex            string                  `json:"auth_index,omitempty"`
 	AuthType             string                  `json:"auth_type,omitempty"`
@@ -70,6 +72,7 @@ func (a Attempt) hasOfficialCacheLoss() bool {
 }
 
 type Execution struct {
+	PluginID                                 string
 	Input                                    *Payload
 	Ref                                      *Ref
 	ID, Provider, Model, AuthIndex, AuthType string
@@ -170,6 +173,9 @@ type AttemptRef struct {
 	ref                *Ref
 	number             int
 	provider           string
+	protocol           string
+	plugin             bool
+	pluginInput        *int64
 	observeUsage       func(*usage.CacheObservation)
 	reasoningState     string
 	reasoningCount     int64
@@ -194,14 +200,33 @@ func (e *Execution) Begin(transport, endpoint string, payload []byte, headers ht
 	if e == nil || e.Ref == nil {
 		return nil
 	}
-	a := Attempt{ExecutionID: e.ID, Provider: bounded(e.Provider), Model: bounded(e.Model), AuthIndex: bounded(e.AuthIndex), AuthType: bounded(e.AuthType), Transport: transport, Endpoint: endpoint, Outcome: "started", ObservationState: "not_observed", Request: Snapshot(payload), ComparisonIDSent: "unknown"}
+	a := Attempt{ExecutionID: e.ID, Provider: bounded(e.Provider), Model: bounded(e.Model), AuthIndex: bounded(e.AuthIndex), AuthType: bounded(e.AuthType), Transport: transport, Endpoint: endpoint, Outcome: "started", ObservationState: "not_observed", ComparisonIDSent: "unknown"}
 	if strings.Contains(endpoint, "://") {
 		a.Endpoint = EndpointKind(endpoint)
+		if u, err := url.Parse(endpoint); err == nil {
+			a.Protocol = inferenceProtocol(u.Path)
+		}
+	}
+	a.PluginID = safeToken(e.PluginID)
+	if e.PluginID != "" && a.Protocol == "" {
+		// Qoder 的自定义 Chat 地址允许任意路径，只认插件写入的请求标识。
+		if e.Provider != "qoder" || len(payload) > MaxPayloadBytes ||
+			ojson.GetBytesNoCopy(payload, "metadata.context.client_type").Str != "cpa-qoder-direct" ||
+			!ojson.GetBytesNoCopy(payload, "messages").IsArray() {
+			return nil
+		}
+		a.Protocol = "chat_completions"
+	}
+	a.Request = Snapshot(payload)
+	if a.PluginID != "" && a.Request.Known {
+		if model := safeToken(a.Request.Fields["model"].Value); model != "" {
+			a.Model = model
+		}
 	}
 	a.DecisionID = e.Ref.decisionID
 	a.Input = e.Input
 	a.captureCacheRoute(payload, headers)
-	ref := &AttemptRef{ref: e.Ref, provider: a.Provider}
+	ref := &AttemptRef{ref: e.Ref, provider: a.Provider, protocol: a.Protocol, plugin: a.PluginID != ""}
 	ref.state.syncFromAttempt(&a)
 	retained := e.Ref.update(func(t *Trace) bool {
 		if len(t.Attempts) >= MaxAttempts {
@@ -225,6 +250,10 @@ func (e *Execution) Begin(transport, endpoint string, payload []byte, headers ht
 }
 func (e *Execution) BeginHTTP(req *http.Request) *AttemptRef {
 	if e == nil || e.Ref == nil || req == nil {
+		return nil
+	}
+	if e.PluginID != "" && (req.Method != http.MethodPost || req.URL == nil ||
+		(e.Provider != "qoder" && inferenceProtocol(req.URL.Path) == "")) {
 		return nil
 	}
 	var body []byte
@@ -477,6 +506,12 @@ func (a *AttemptRef) Observe(data []byte) {
 		return
 	}
 	root := ojson.ParseBytes(data)
+	// COSY 可用一层 JSON 字符串封装实际响应，禁止递归解包。
+	if a.protocol == "qoder_cosy" {
+		if nested := root.Get("body"); nested.Type == ojson.String && json.Valid([]byte(nested.Str)) {
+			root = ojson.Parse(nested.Str)
+		}
+	}
 	eventType := root.Get("type").String()
 	if r := root.Get("response"); r.IsObject() {
 		root = r
@@ -488,6 +523,9 @@ func (a *AttemptRef) Observe(data []byte) {
 		root = interaction
 	}
 	usageNode := root.Get("usage")
+	if a.plugin && !usageNode.IsObject() && root.Get("raw_usage").IsObject() {
+		usageNode = root.Get("raw_usage")
+	}
 	gemini := root.Get("usageMetadata")
 	if !gemini.Exists() {
 		gemini = root.Get("usage_metadata")
@@ -506,6 +544,10 @@ func (a *AttemptRef) Observe(data []byte) {
 	observeUsage := a.observeUsage
 	hasRef := a.ref != nil
 	claude := provider == "claude" || strings.HasPrefix(eventType, "message_")
+	if a.plugin {
+		// 同一插件可在多种协议间切换。原生执行器的用量观察仍沿用原有解析规则。
+		claude = a.protocol == "messages"
+	}
 	interaction := strings.Contains(eventType, "interaction.") || ojson.GetBytesNoCopy(data, "interaction").IsObject()
 	switch {
 	case gemini.IsObject():
@@ -534,6 +576,10 @@ func (a *AttemptRef) Observe(data []byte) {
 		observation = usage.ObserveClaudeCache(usageNode)
 	case interaction:
 		observation = usage.ObserveInteractionsCache(usageNode)
+	case a.plugin:
+		observation = usage.ObserveCacheTokens(usageNode,
+			[]string{"prompt_tokens_details.cached_tokens", "input_tokens_details.cached_tokens", "prompt_tokens_details.cache_read_tokens", "input_tokens_details.cache_read_tokens", "cache_read_input_tokens", "cached_tokens"},
+			[]string{"prompt_tokens_details.cache_creation_tokens", "input_tokens_details.cache_creation_tokens", "prompt_tokens_details.cache_write_tokens", "input_tokens_details.cache_write_tokens", "cache_creation_input_tokens", "cache_creation_tokens"})
 	default:
 		observation = usage.ObserveOpenAICache(usageNode)
 	}
@@ -581,6 +627,10 @@ func (a *AttemptRef) Observe(data []byte) {
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	input := a.state.inputTokens
+	if a.plugin {
+		input = a.pluginInputTokens(usageNode, gemini, observation, claude)
+	}
 	if a.state.initialized {
 		nextObsState := a.state.observationState
 		if nextObsState != "observed" {
@@ -612,7 +662,7 @@ func (a *AttemptRef) Observe(data []byte) {
 		}
 		// Claude supplies the ID in message_start. A consumed partial stream
 		// cannot serve as a predecessor until its message_stop is observed.
-		if a.state.provider == "claude" && eventType == "message_stop" && nextRespID != "" {
+		if (a.protocol == "messages" || a.protocol == "" && a.state.provider == "claude") && eventType == "message_stop" && nextRespID != "" {
 			nextObsState = "observed"
 			nextStatus = "completed"
 		}
@@ -637,6 +687,7 @@ func (a *AttemptRef) Observe(data []byte) {
 			nextTransforms = transformsCount
 		}
 		if nextObsState == a.state.observationState &&
+			int64PtrEqual(input, a.state.inputTokens) &&
 			nextRespID == a.state.responseID &&
 			!appendID &&
 			nextRespTruncated == a.state.responseTruncated &&
@@ -682,7 +733,7 @@ func (a *AttemptRef) Observe(data []byte) {
 		}
 		// Claude supplies the ID in message_start. A consumed partial stream
 		// cannot serve as a predecessor until its message_stop is observed.
-		if v.Provider == "claude" && eventType == "message_stop" && nextRespID != "" {
+		if v.isMessages() && eventType == "message_stop" && nextRespID != "" {
 			nextObsState = "observed"
 			nextStatus = "completed"
 		}
@@ -709,6 +760,7 @@ func (a *AttemptRef) Observe(data []byte) {
 			nextTransforms = transformsCount
 		}
 		changed := nextObsState != v.ObservationState ||
+			!int64PtrEqual(input, v.InputTokens) ||
 			nextRespID != v.ResponseID ||
 			appendID ||
 			nextRespTruncated != v.ResponseTruncated ||
@@ -723,6 +775,7 @@ func (a *AttemptRef) Observe(data []byte) {
 			return false
 		}
 		v.ObservationState = nextObsState
+		v.InputTokens = input
 		v.ResponseID = nextRespID
 		if appendID {
 			v.ResponseIDs = append(v.ResponseIDs, id)

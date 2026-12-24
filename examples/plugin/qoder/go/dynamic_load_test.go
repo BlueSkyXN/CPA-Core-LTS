@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/diagnostics"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -134,9 +135,11 @@ func TestDynamicPluginLoadHelper(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		options := coreexecutor.Options{Stream: stream, SourceFormat: sdktranslator.FormatOpenAI, Metadata: map[string]any{coreexecutor.RequestIDMetadataKey: fmt.Sprintf("fixture-%v", stream)}}
 		request := coreexecutor.Request{Model: "qmodel_38max", Payload: []byte(`{"model":"qmodel_38max","messages":[{"role":"user","content":"fixture"}]}`)}
+		store := diagnostics.NewStore()
+		execCtx := store.Begin(ctx, "qoder", "fixture", "", request.Model, "openai", request.Payload)
 		var output []byte
 		if stream {
-			result, err := executor.ExecuteStream(ctx, auth, request, options)
+			result, err := executor.ExecuteStream(execCtx, auth, request, options)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -147,7 +150,7 @@ func TestDynamicPluginLoadHelper(t *testing.T) {
 				output = append(output, chunk.Payload...)
 			}
 		} else {
-			result, err := executor.Execute(ctx, auth, request, options)
+			result, err := executor.Execute(execCtx, auth, request, options)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -160,6 +163,12 @@ func TestDynamicPluginLoadHelper(t *testing.T) {
 		case record := <-sink.records:
 			if record.Failed || record.AuthIndex != "fixture-index" || record.Detail.TotalTokens != 12 || record.UsageProvenance != "provider_reported_unverified" {
 				t.Fatal("dynamic host usage attribution failed")
+			}
+			trace, ok := store.Get(record.DiagnosticsID)
+			if !ok || len(trace.Attempts) != 1 || trace.Attempts[0].Protocol != "chat_completions" ||
+				trace.Attempts[0].ExecutionID != record.RequestID || trace.Attempts[0].InputTokens == nil ||
+				*trace.Attempts[0].InputTokens != 10 {
+				t.Fatal("custom Qoder Chat send missing or mixed with auxiliary requests")
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("dynamic host did not publish usage")

@@ -27,6 +27,7 @@ func TestCacheDiagnosticsManagementAuthAndBounds(t *testing.T) {
 	group := router.Group("/v0/management", h.Middleware())
 	group.GET("/cache-diagnostics/capabilities", h.GetCacheDiagnosticsCapabilities)
 	group.GET("/cache-diagnostics/traces", h.QueryCacheTraces)
+	group.GET("/cache-diagnostics/inventory", h.GetCacheInventory)
 	group.GET("/cache-diagnostics/requests/:id", h.GetCacheDiagnostics)
 	group.POST("/cache-diagnostics/session", h.QueryCacheSession)
 	for _, tc := range []struct {
@@ -40,6 +41,13 @@ func TestCacheDiagnosticsManagementAuthAndBounds(t *testing.T) {
 		{"GET", "/traces", "", true, 200},
 		{"GET", "/traces?limit=101", "", true, 400},
 		{"GET", "/traces?scope=invalid", "", true, 400},
+		{"GET", "/inventory?kind=lcp", "", false, 401},
+		{"GET", "/inventory?kind=lcp&offset=0&limit=1", "", true, 200},
+		{"GET", "/inventory?kind=oauth_binding&instance_id=other", "", true, 409},
+		{"GET", "/inventory?kind=unrecognized", "", true, 400},
+		{"GET", "/inventory?kind=lcp&limit=101", "", true, 400},
+		{"GET", "/inventory?kind=lcp&offset=-1", "", true, 400},
+		{"GET", "/inventory?kind=session_binding&kind=lcp", "", true, 400},
 		{"GET", "/requests/bad", "", true, 400},
 		{"GET", "/requests/" + strings.Repeat("a", 64), "", true, 404},
 		{"POST", "/session", `{"provider":"codex","model":"model","session_hash":"` + strings.Repeat("a", 64) + `"}`, false, 401},

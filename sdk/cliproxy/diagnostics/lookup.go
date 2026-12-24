@@ -21,6 +21,8 @@ type TraceRow struct {
 	TraceLocation
 	At               time.Time               `json:"at"`
 	Model            string                  `json:"model"`
+	Provider         string                  `json:"provider,omitempty"`
+	PluginID         string                  `json:"plugin_id,omitempty"`
 	AuthIndex        string                  `json:"auth_index,omitempty"`
 	TraceID          string                  `json:"trace_id,omitempty"`
 	LogicalRequestID string                  `json:"logical_request_id,omitempty"`
@@ -61,7 +63,7 @@ func (s *Store) Lookup(query TraceQuery) ([]TraceRow, string) {
 	type responseKey struct{ scope, credential, digest string }
 	keyForResponse := func(attempt Attempt, digest string) responseKey {
 		key := responseKey{scope: attempt.RouteScope, digest: digest}
-		if attempt.Provider == "claude" {
+		if attempt.isMessages() {
 			key.credential = attempt.AuthIndex
 			if key.credential == "" {
 				key.scope = ""
@@ -190,7 +192,7 @@ func (t *Trace) row(a Attempt) TraceRow {
 	if model == "" {
 		model = a.Model
 	}
-	return TraceRow{TraceLocation: t.location(a), At: at, Model: model, AuthIndex: a.AuthIndex, Available: true, AttemptCount: len(t.Attempts), Status: a.Status, Outcome: a.Outcome,
+	return TraceRow{TraceLocation: t.location(a), At: at, Model: model, Provider: a.Provider, PluginID: a.PluginID, AuthIndex: a.AuthIndex, Available: true, AttemptCount: len(t.Attempts), Status: a.Status, Outcome: a.Outcome,
 		TraceID: t.TraceID, LogicalRequestID: t.LogicalRequestID, InputTokens: usage.CloneInt64Ptr(a.InputTokens),
 		CacheObservation: a.CacheObservation.Clone(), CacheRoute: t.cacheRoute(a.ExecutionID, a.DecisionID)}
 }

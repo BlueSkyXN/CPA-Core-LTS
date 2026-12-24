@@ -163,6 +163,7 @@ lts_owned_features:
       - diagnostics_instance_id
       - cache_observation
       - /cache-diagnostics/session
+      - /cache-diagnostics/inventory
     validation:
       - go test ./sdk/cliproxy/diagnostics ./sdk/cliproxy/auth ./internal/runtime/executor/... ./internal/usage
     conflict_policy: retain_presence_attempt_links_instance_scope_and_nonmutating_queries

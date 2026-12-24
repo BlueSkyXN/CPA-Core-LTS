@@ -98,7 +98,7 @@ func TestCacheDiagnosticsLCPNoCandidate(t *testing.T) {
 	found := false
 	for _, event := range trace.Events {
 		if event.Method == "lcp" {
-			if event.Result != "no_candidate" || event.ObjectHash != "" {
+			if event.Result != "no_candidate" || event.ObjectHash != "" || event.InputLength == 0 {
 				t.Fatalf("invented candidate: %+v", event)
 			}
 			found = true
@@ -109,6 +109,31 @@ func TestCacheDiagnosticsLCPNoCandidate(t *testing.T) {
 	}
 	if trace.SessionHash == "" {
 		t.Fatal("new LCP session was not linked")
+	}
+
+	// 新请求沿用相同前缀，但不携带上一轮选择过程中写入的会话标识。
+	next := diagnostics.BeginSelection(store.Begin(t.Context(), "followup", "caller", "", "model", "openai", opts.OriginalRequest))
+	nextOpts := exec.Options{OriginalRequest: opts.OriginalRequest, Metadata: map[string]any{exec.CallerScopeMetadataKey: "caller"}}
+	picked, err := s.Pick(next, "openai", "model", nextOpts, []*Auth{{ID: "auth", Provider: "openai"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	followup, _ := store.Get(diagnostics.FromContext(next).ID())
+	var candidate, reused diagnostics.Event
+	for _, event := range followup.Events {
+		if event.Method == "lcp" && event.Result == "candidate_found" {
+			candidate = event
+		}
+		if event.Method == "lcp_binding" && event.Result == "reused" {
+			reused = event
+		}
+	}
+	if candidate.ObjectHash != trace.SessionHash || candidate.PrefixLength <= 0 || candidate.PrefixLength != candidate.InputLength || candidate.PrefixUnit != "canonical_turns" {
+		t.Fatalf("wrong matching prefix: %+v", candidate)
+	}
+	if candidate.DecisionID == "" || candidate.DecisionID != reused.DecisionID || candidate.Sequence >= reused.Sequence ||
+		candidate.AuthIndex == "" || candidate.AuthIndex != reused.AuthIndex || reused.AuthIndex != sessionAffinityAuthLogID(picked) {
+		t.Fatalf("candidate and binding were not linked to the same selection: %+v", followup.Events)
 	}
 }
 

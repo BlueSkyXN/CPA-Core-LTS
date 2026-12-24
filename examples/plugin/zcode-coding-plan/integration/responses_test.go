@@ -119,6 +119,9 @@ func (f *v2Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			text += "event: error\ndata: " + f.errorBody + "\n\n"
 		}
 	}
+	if f.mode == "cache-read" {
+		text = strings.Replace(text, `"input_tokens":10`, `"input_tokens":992,"cache_read_input_tokens":19008`, 1)
+	}
 	if f.mode == "invalid" {
 		text = "invalid"
 	}
