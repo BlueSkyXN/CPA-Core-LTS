@@ -1803,6 +1803,59 @@ patches:
     state: required
     retire_when: Upstream handles explicitly completed response.done frames for both output recovery and delivery acknowledgment without changing wire types or promoting non-terminal events, and the listed regressions pass without this delta.
 
+  - id: responses-sse-split-error-header
+    reason: Splitting an event field at its colon or inside a trailing failure name must not turn a failed response into a successful delivery, restore tool output, or record success.
+    introduced_in: 62d8f06896e46a92d2e8d58407de89cf4dfb5002
+    affected_upstream_range: Through v8.1.38 (41c5a7007). LTS 0.2.25 and 0.2.26 already lost the split header for response.completed. With 3ad206004 a completed response.done body could also override the lost failure.
+    files:
+      - sdk/api/handlers/openai/openai_responses_handlers.go
+      - sdk/api/handlers/openai/openai_responses_boundaries_test.go
+      - sdk/api/handlers/openai/openai_responses_done_test.go
+    regression_tests:
+      - TestResponsesSSESplitFailureHeader
+      - TestResponsesSSEDoneRequiresCompletedStatus
+    upstream_issue_or_pr: not-filed
+    state: required
+    retire_when: Upstream preserves error precedence for split event names in either field order and both tests pass without this delta.
+
+  - id: responses-sse-split-data-delivery
+    reason: Preserve the final blank line of a data-only response and validate multiline JSON across transport boundaries without consuming a following event or inserting a line break inside a string.
+    introduced_in: 62d8f06896e46a92d2e8d58407de89cf4dfb5002
+    affected_upstream_range: Through v8.1.38 (41c5a7007). The validator in both LTS 0.2.25 and 0.2.26 drops a standalone final newline after forwarding a partial frame.
+    files:
+      - sdk/api/handlers/handlers_stream.go
+      - sdk/api/handlers/openai/openai_responses_handlers.go
+      - internal/runtime/executor/helps/sse_json_assembler.go
+      - sdk/api/handlers/openai/openai_responses_boundaries_test.go
+      - sdk/api/handlers/stream_forwarder_test.go
+    regression_tests:
+      - TestResponsesSSESplitDataOnlyTerminator
+      - TestResponsesSSESplitAfterEmptyMetadata
+      - TestResponsesSSESplitAfterSeparateEvent
+      - TestResponsesSSESplitPluginUsage
+      - TestSSEJSONValidationStateSplitCRLFVariants
+    upstream_issue_or_pr: not-filed
+    state: required
+    retire_when: Upstream delivers the same Responses events across byte boundaries, including data-only completions before producer EOF and separately supplied fields, and the listed tests pass without this delta.
+
+  - id: responses-direct-plugin-split-usage
+    reason: Read complete original Responses events before stream interception so token fields crossing chunks retain their values. Publish once using the existing delivery outcome.
+    introduced_in: 62d8f06896e46a92d2e8d58407de89cf4dfb5002
+    affected_upstream_range: Through v8.1.38 (41c5a7007). LTS 0.2.25 and 0.2.26 both parse each direct plugin chunk independently and can lose otherwise valid usage.
+    files:
+      - sdk/api/handlers/handlers_plugin_executor_usage.go
+      - sdk/api/handlers/handlers_stream.go
+      - sdk/api/handlers/handlers_plugin_executor_usage_test.go
+      - sdk/api/handlers/openai/openai_responses_boundaries_test.go
+    regression_tests:
+      - TestResponsesSSESplitPluginUsage
+      - TestHandlerPluginExecutorSplitResponsesUsageBeforeInterception
+      - TestHandlerPluginExecutorPublishesUsageStreamCodex
+      - TestHandlerPluginExecutorPublishesStreamCancellation
+    upstream_issue_or_pr: not-filed
+    state: required
+    retire_when: Upstream preserves original direct plugin usage for split, multiline and intercepted Responses events on success and failure, and the listed tests pass without this delta.
+
   - id: responses-stream-error-flat-compatibility
     reason: Existing clients consume top-level code and message in Responses error events. Preserve them additively while accepting nested details and exact sequence numbers.
     introduced_in: d59402803da4e46a2300a4947aba96cd153ab64e
