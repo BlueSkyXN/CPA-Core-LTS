@@ -353,6 +353,9 @@ upstream:
         # 验证过的原生 Claude Code 请求仅在版本线匹配时保留其实测 entrypoint。
         # header-defaults:
         #     user-agent: "claude-cli/2.1.354 (external, cli)"
+        #     # 仅接受与 user-agent 主、次版本相同的 X.Y.Z，含该版本。此项不修改出站基线。
+        #     # 留空、无效或版本线不符时沿用基线，2.1.351 和 2.1.354 默认兼容至 2.1.321。
+        #     min-native-version: "2.1.321"
         #     package-version: "0.128.0"
         #     runtime-version: "v26.12.1"
         #     os: "MacOS"
@@ -360,6 +363,8 @@ upstream:
         #     timeout: "600"
         #     timezone: "Asia/Singapore"  # cloaked currentDate 的回退 IANA 时区；凭据 JSON 的 "timezone" 优先
         #     stabilize-device-profile: false  # 默认 false；true 时按凭据固定 OS/arch 指纹
+        #     # 原生透传沿用客户端的 cache_control。需要一小时缓存时，可在 Claude Code 设置
+        #     # CLAUDE_CODE_PROMPT_CACHE_TTL=1h 或 ENABLE_PROMPT_CACHING_1H=1。
         #     native-entrypoints: ["t3-code"]  # 额外视为原生 Claude Code 的 entrypoint 标签（强信号匹配时透传）
         #     anthropic-beta-strip: []  # 从派生 beta 列表移除这些名称。
         #     anthropic-beta-append: [] # 在末尾补充尚不存在的 beta 名称。

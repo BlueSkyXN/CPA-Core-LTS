@@ -1228,6 +1228,12 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
 
 	if httpReq.URL != nil {
+		if auth != nil &&
+			strings.EqualFold(httpReq.URL.Scheme, "https") &&
+			antigravityauth.IsCloudCodeV1InternalHost(httpReq.URL.Hostname()) &&
+			strings.HasPrefix(httpReq.URL.Path, "/v1internal") {
+			antigravityauth.ApplyAccountTrackHeader(httpReq.Header, antigravityauth.AccountTrackForMetadata(auth.Metadata))
+		}
 		if host := strings.TrimSpace(httpReq.URL.Host); host != "" {
 			httpReq.Host = host
 		}
