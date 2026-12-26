@@ -460,7 +460,7 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	if allowed, _ := ctx.Value(codexModelFallbackContextResetReplayContextKey{}).(bool); allowed {
 		meta[coreexecutor.CodexModelFallbackContextResetReplayMetadataKey] = true
 	}
-	if callerScope := requestCallerScope(ginCtx); callerScope != "" {
+	if callerScope := RequestCallerScope(ginCtx); callerScope != "" {
 		meta[coreexecutor.CallerScopeMetadataKey] = callerScope
 	}
 	if disallowFreeAuthFromContext(ctx) {
@@ -522,7 +522,9 @@ func enrichContextWithSessionHierarchy(ctx context.Context, headers http.Header,
 	return EnrichContextWithSessionHierarchy(ctx, headers, payload, metadata)
 }
 
-func requestCallerScope(ginCtx *gin.Context) string {
+// RequestCallerScope returns the irreversible caller scope derived from the authenticated
+// downstream principal stored on ginCtx ("userApiKey"), or empty if unavailable.
+func RequestCallerScope(ginCtx *gin.Context) string {
 	if ginCtx == nil {
 		return ""
 	}

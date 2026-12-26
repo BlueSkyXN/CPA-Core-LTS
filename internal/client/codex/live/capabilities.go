@@ -61,9 +61,9 @@ func (h *Handler) HandleHangup(c *gin.Context) {
 	}
 
 	ctx := context.WithValue(c.Request.Context(), "gin", c)
-	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, liveSelectionHeaders(c), nil, map[string]any{
+	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, liveSelectionHeaders(c), nil, liveSelectionMetadata(c, map[string]any{
 		coreexecutor.ExecutionSessionMetadataKey: callID,
-	})
+	}))
 	if session.sessionID != "" {
 		meta := logging.GetClientRequestMetadata(ctx)
 		meta.SessionID = session.sessionID
@@ -80,10 +80,10 @@ func (h *Handler) HandleHangup(c *gin.Context) {
 	} else {
 		selectionOpts := coreexecutor.Options{
 			Headers: liveSelectionHeaders(c),
-			Metadata: map[string]any{
+			Metadata: liveSelectionMetadata(c, map[string]any{
 				coreexecutor.PinnedAuthMetadataKey:       session.authID,
 				coreexecutor.ExecutionSessionMetadataKey: callID,
-			},
+			}),
 		}
 		selection, selectedAuth, selectedResultCtx, errSelect := h.selectOAuth(ctx, session.model, selectionOpts)
 		if errSelect != nil {
@@ -183,6 +183,7 @@ func (h *Handler) HandleHangup(c *gin.Context) {
 		response, errRequest := h.authManager.HttpRequest(ctx, current, request)
 		if response != nil {
 			attempt.statusCode = response.StatusCode
+			attempt.reporter.Upstream.ObserveHTTP(response.Request)
 			attempt.reporter.ObserveResponse(response)
 		}
 		return attempt, response, errRequest
@@ -218,7 +219,7 @@ func (h *Handler) HandleHangup(c *gin.Context) {
 			if activeAttempt != nil {
 				activeAttempt.reporter = nil
 			}
-			h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", session.model, responseBody)
+			h.authManager.ReportHomeUnauthorized(liveResponseContext(ctx, response, ""), selected, "codex", session.model, responseBody)
 		}
 		helps.RecordAPIResponseError(ctx, runtimeConfig, errResponse)
 		writeRealtimeError(c, http.StatusBadGateway, "Failed to read Realtime hangup response", "api_error", "realtime_upstream_unavailable")
@@ -232,7 +233,7 @@ func (h *Handler) HandleHangup(c *gin.Context) {
 		if activeAttempt != nil {
 			activeAttempt.reporter = nil
 		}
-		h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", session.model, responseBody)
+		h.authManager.ReportHomeUnauthorized(liveResponseContext(ctx, response, ""), selected, "codex", session.model, responseBody)
 		log.WithField("status", response.StatusCode).Warnf("codex realtime hangup upstream request failed: %s", logging.SafeDiagnosticForLog(string(responseBody)))
 	}
 	if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {

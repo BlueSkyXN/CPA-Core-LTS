@@ -74,10 +74,41 @@ func TestHostHTTPUsageSizeFollowsRedirect(t *testing.T) {
 					want.UpstreamRequestWireBytes = int64(len(requestBody))
 					want.UpstreamResponseBytes = int64(len(redirectBody))
 				}
-				if got := sink.waitRecord(t, time.Second).Size; got != want {
+				record := sink.waitRecord(t, time.Second)
+				endpoint := "GET /final"
+				if disableRedirects {
+					endpoint = "POST /start"
+				}
+				if record.UpstreamEndpoint != endpoint || record.UpstreamOrigin != server.URL || record.UpstreamTransport != "http" {
+					t.Fatal("observed destination and byte counts must describe the same hop")
+				}
+				if got := record.Size; got != want {
 					t.Fatalf("size = %+v, want %+v", got, want)
 				}
 			})
+		}
+	}
+}
+
+func TestHostHTTPUsageOmitsCredentialExchangeTargets(t *testing.T) {
+	host := New()
+	host.declaredSensitive["test"] = []pluginapi.SensitiveEndpoint{{Method: http.MethodPost, PathSuffix: "/private/messages"}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/private/messages", http.StatusTemporaryRedirect)
+		}
+	}))
+	t.Cleanup(server.Close)
+	for _, path := range []string{"/start", "/private/messages", "/api/v1/jobToken/exchange"} {
+		var observer coreusage.UpstreamObserver
+		_, err := host.newHTTPClient(nil).Do(observer.WithContext(t.Context()), pluginapi.HTTPRequest{
+			Method: http.MethodPost, URL: server.URL + path,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if observer.Snapshot() != (coreusage.UpstreamTarget{}) {
+			t.Fatal("sensitive target or stale redirect origin was retained")
 		}
 	}
 }

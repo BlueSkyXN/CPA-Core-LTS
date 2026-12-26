@@ -198,7 +198,7 @@ func analyticsAddRequestSize(r *AnalyticsRequestSize, d RequestDetail) {
 	}
 	r.SampleCount++
 	r.Requests[i]++
-	websocket := d.UpstreamTransport == "websocket"
+	websocket := d.UpstreamTransport == "websocket" || d.UpstreamTransport == "websocket_relay"
 	if websocket {
 		r.WebsocketRequests[i]++
 	}

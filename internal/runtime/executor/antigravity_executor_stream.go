@@ -77,7 +77,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	isContinuationReq := incomingContToken != ""
 	continuationCallerScope := cliproxysession.AntigravityContinuationCallerScope(helps.APIKeyFromContext(ctx), opts.Metadata, req.Metadata)
 	if !isContinuationReq {
-		if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
+		if errThinking := helps.ApplyAntigravityRequestThinkingDocContext(ctx, doc, req, opts, selection); errThinking != nil {
 			return nil, errThinking
 		}
 	}
@@ -86,7 +86,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	ctx = helps.WithPayloadFinalizer(ctx, finalize)
 	e.obfuscateSensitiveWordsDoc(doc)
 	scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
-	sanitizeAntigravityGeminiRequestSignaturesDoc(selection.ID, doc)
+	sanitizeAntigravityGeminiRequestSignaturesDocContext(ctx, selection.ID, doc)
 
 	useCredits := cliproxyauth.AntigravityCreditsRequested(ctx) && antigravityCreditsRetryEnabled(e.cfg)
 
@@ -150,6 +150,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
 	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "generate_stream")
 	sleepFn := antigravityTPURetrySleep
+	streamStart := time.Now()
 	var httpResp *http.Response
 	attemptCount := 0
 	retried401 := false
@@ -176,6 +177,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
 				log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d after stream transport error (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, backoff)
 				if errSleep := sleepFn(ctx, backoff); errSleep != nil {
+					if reason := antigravityStreamCancelReason(ctx, errSleep); reason != "" {
+						logAntigravityStreamPreFirstChunkCancel(ctx, antigravityStreamPhaseRetryBackoff, 0, false, time.Since(streamStart), selection.ID, auth, attempt+1, reason)
+					}
 					helps.RecordAPIResponseError(ctx, e.cfg, errSleep)
 					if errors.Is(errSleep, context.Canceled) || errors.Is(errSleep, context.DeadlineExceeded) {
 						return nil, errSleep
@@ -184,6 +188,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					return nil, err
 				}
 				continue
+			}
+			if reason := antigravityStreamCancelReason(ctx, errDo); reason != "" {
+				logAntigravityStreamPreFirstChunkCancel(ctx, antigravityStreamPhaseAwaitingHeaders, 0, false, time.Since(streamStart), selection.ID, auth, attempt+1, reason)
 			}
 			helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 			if errors.Is(errDo, context.Canceled) || errors.Is(errDo, context.DeadlineExceeded) {
@@ -219,6 +226,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
 					log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d after stream error body read failure (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, backoff)
 					if errSleep := sleepFn(ctx, backoff); errSleep != nil {
+						if reason := antigravityStreamCancelReason(ctx, errSleep); reason != "" {
+							logAntigravityStreamPreFirstChunkCancel(ctx, antigravityStreamPhaseRetryBackoff, httpResp.StatusCode, false, time.Since(streamStart), selection.ID, auth, attempt+1, reason)
+						}
 						helps.RecordAPIResponseError(ctx, e.cfg, errSleep)
 						if errors.Is(errSleep, context.Canceled) || errors.Is(errSleep, context.DeadlineExceeded) {
 							return nil, errSleep
@@ -227,6 +237,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						return nil, err
 					}
 					continue
+				}
+				if reason := antigravityStreamCancelReason(ctx, errRead); reason != "" {
+					logAntigravityStreamPreFirstChunkCancel(ctx, antigravityStreamPhaseAwaitingFrame, httpResp.StatusCode, false, time.Since(streamStart), selection.ID, auth, attempt+1, reason)
 				}
 				helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 				helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
@@ -289,6 +302,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						continue
 					}
 					if ctx.Err() != nil && (errors.Is(errRefresh401, context.Canceled) || errors.Is(errRefresh401, context.DeadlineExceeded)) {
+						if reason := antigravityStreamCancelReason(ctx, errRefresh401); reason != "" {
+							logAntigravityStreamPreFirstChunkCancel(ctx, antigravityStreamPhaseAuthRefresh, httpResp.StatusCode, false, time.Since(streamStart), selection.ID, auth, attempt+1, reason)
+						}
 						err = errRefresh401
 						helps.RecordAPIResponseError(ctx, e.cfg, err)
 						return nil, err
@@ -308,6 +324,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				backoff := helps.AntigravityTPURetryBackoff(attempt, retryAfter)
 				log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d on stream status %d (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, httpResp.StatusCode, backoff)
 				if errSleep := sleepFn(ctx, backoff); errSleep != nil {
+					if reason := antigravityStreamCancelReason(ctx, errSleep); reason != "" {
+						logAntigravityStreamPreFirstChunkCancel(ctx, antigravityStreamPhaseRetryBackoff, httpResp.StatusCode, false, time.Since(streamStart), selection.ID, auth, attempt+1, reason)
+					}
 					helps.RecordAPIResponseError(ctx, e.cfg, errSleep)
 					if errors.Is(errSleep, context.Canceled) || errors.Is(errSleep, context.DeadlineExceeded) {
 						return nil, errSleep
@@ -342,6 +361,11 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		defer releaseTurn()
 		resp := initialResp
 		attempt := initialAttempt
+		currentHTTPStatus := initialResp.StatusCode
+		currentPhase := antigravityStreamPhaseAwaitingFrame
+		var emittedToClient bool
+		var preFirstChunkCancelReason string
+		var nonCancelErrorEmitted bool
 		activeHeaders := initialResp.Header.Clone()
 		publishedHeaders := false
 		publishHeaders := func(h http.Header) {
@@ -358,6 +382,16 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		emitChunk := func(chunk cliproxyexecutor.StreamChunk) bool {
 			publishHeaders(activeHeaders)
 			if chunk.Err != nil {
+				// Classify pre-first-chunk cancellation before publishing the error
+				// chunk so a caller cancelling ctx in response to an upstream failure
+				// cannot mislabel that failure as a client cancellation.
+				if !emittedToClient && preFirstChunkCancelReason == "" && !nonCancelErrorEmitted {
+					if reason := antigravityStreamCancelReason(ctx, chunk.Err); reason != "" {
+						preFirstChunkCancelReason = reason
+					} else {
+						nonCancelErrorEmitted = true
+					}
+				}
 				queueErrorChunk := func() bool {
 					select {
 					case out <- chunk:
@@ -428,7 +462,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		var terminalDelivered bool
 		var nativeContinuationDelivered bool
 		var keepaliveUsageDelivered bool
-		var emittedToClient bool
+		var sawUpstreamJSON bool
 		var param any
 		var lastContToken string
 		commitReplay := func() {
@@ -453,6 +487,15 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				commitReplay()
 				if useCredits && !translatedErrorStopped && translatedClaudeErr == nil && helps.ApplyPatchTranslationError(param) == nil && (streamErr == nil || errors.Is(streamErr, context.Canceled)) {
 					clearAntigravityCreditsFailureState(auth)
+				}
+			}
+			if !emittedToClient && !terminalDelivered && !nativeContinuationDelivered && !nonCancelErrorEmitted && !translatedErrorStopped && helps.ApplyPatchTranslationError(param) == nil {
+				reason := preFirstChunkCancelReason
+				if reason == "" {
+					reason = antigravityStreamCancelReason(ctx, streamErr)
+				}
+				if reason != "" {
+					logAntigravityStreamPreFirstChunkCancel(ctx, currentPhase, currentHTTPStatus, sawUpstreamJSON, time.Since(streamStart), selection.ID, auth, attempt+1, reason)
 				}
 			}
 			close(out)
@@ -490,7 +533,6 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		var (
 			claudeInputTokens  *helps.ClaudeInputTokenState
 			zeroOutputGuard    *helps.GeminiZeroOutputStreamGuard
-			sawUpstreamJSON    bool
 			priorLegsUsage     []byte
 			lastValidPayload   []byte
 			legBudgetExhausted bool
@@ -515,6 +557,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			}
 			if isRetry {
 				if initialBackoff > 0 {
+					currentPhase = antigravityStreamPhaseRetryBackoff
 					if errSleep := sleepFn(ctx, initialBackoff); errSleep != nil {
 						streamErr = errSleep
 						stopDeliverySupport()
@@ -537,6 +580,8 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
 					return false
 				}
+				currentPhase = antigravityStreamPhaseAwaitingHeaders
+				currentHTTPStatus = 0
 				nextResp, errDo := tracedClient.Do(nextReq)
 				if errDo != nil {
 					if *retryAttempt < maxRetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
@@ -545,6 +590,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 							backoff = helps.AntigravityContinuationRetryBackoff(*retryAttempt, nil)
 						}
 						log.Debugf("antigravity executor: same-auth retry %d/%d after stream reconnect error (continuation=%t, backoff=%s)", *retryAttempt+1, maxRetries, isContinuationLeg, backoff)
+						currentPhase = antigravityStreamPhaseRetryBackoff
 						if errSleep := sleepFn(ctx, backoff); errSleep != nil {
 							streamErr = errSleep
 							stopDeliverySupport()
@@ -561,6 +607,8 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
 					return false
 				}
+				currentHTTPStatus = nextResp.StatusCode
+				currentPhase = antigravityStreamPhaseAwaitingFrame
 				if nextResp.StatusCode < http.StatusOK || nextResp.StatusCode >= http.StatusMultipleChoices {
 					canRetryLeg401 := !*auth401Retried && (isContinuationLeg || (!emittedToClient && (zeroOutputGuard == nil || !zeroOutputGuard.Emitted())))
 					bodyBytes, bodyTruncated, errRead := readAntigravityErrorResponseBody(nextResp)
@@ -609,6 +657,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 								backoff = helps.AntigravityTPURetryBackoff(*retryAttempt, nil)
 							}
 							if canRetryRead {
+								currentPhase = antigravityStreamPhaseRetryBackoff
 								if errSleep := sleepFn(ctx, backoff); errSleep != nil {
 									streamErr = errSleep
 									stopDeliverySupport()
@@ -661,6 +710,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						rejectedToken := antigravityBearerTokenFromRequest(nextReq)
 						if canRetryLeg401 {
 							*auth401Retried = true
+							currentPhase = antigravityStreamPhaseAuthRefresh
 							newToken, updatedAuth, errRefresh401 := e.forceRefreshAntigravityTokenOn401(ctx, auth, usingAICode, rejectedToken)
 							if !usingAICode && updatedAuth != nil {
 								auth = updatedAuth
@@ -674,6 +724,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 								continue
 							}
 							if ctx.Err() != nil && (errors.Is(errRefresh401, context.Canceled) || errors.Is(errRefresh401, context.DeadlineExceeded)) {
+								currentPhase = antigravityStreamPhaseAuthRefresh
 								streamErr = errRefresh401
 								stopDeliverySupport()
 								helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
@@ -711,6 +762,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 							backoff = helps.AntigravityContinuationRetryBackoff(*retryAttempt, retryAfter)
 						}
 						log.Debugf("antigravity executor: same-auth retry %d/%d on reconnect status %d (continuation=%t, backoff=%s)", *retryAttempt+1, maxRetries, nextResp.StatusCode, isContinuationLeg, backoff)
+						currentPhase = antigravityStreamPhaseRetryBackoff
 						if errSleep := sleepFn(ctx, backoff); errSleep != nil {
 							streamErr = errSleep
 							stopDeliverySupport()
@@ -731,6 +783,8 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
 					return false
 				}
+				currentHTTPStatus = nextResp.StatusCode
+				currentPhase = antigravityStreamPhaseAwaitingFrame
 				activeHeaders = nextResp.Header.Clone()
 				helps.RecordAPIResponseMetadata(ctx, e.cfg, nextResp.StatusCode, nextResp.Header.Clone())
 				resp = nextResp
@@ -755,6 +809,8 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				param = nil
 				sawUpstreamJSON = false
 				emittedToClient = false
+				preFirstChunkCancelReason = ""
+				nonCancelErrorEmitted = false
 				priorLegsUsage = nil
 				lastValidPayload = nil
 				legBudgetExhausted = false
@@ -1047,6 +1103,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 							canRetryInBand401 := !leg401Retried && !legEmittedToClient && !legObservedPayload && (currentLeg > 1 || (!emittedToClient && (zeroOutputGuard == nil || !zeroOutputGuard.Emitted())))
 							if canRetryInBand401 {
 								leg401Retried = true
+								currentPhase = antigravityStreamPhaseAuthRefresh
 								newToken, updatedAuth, errRefresh401 := e.forceRefreshAntigravityTokenOn401(ctx, auth, usingAICode, rejectedToken)
 								if !usingAICode && updatedAuth != nil {
 									auth = updatedAuth
@@ -1394,6 +1451,38 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	}(httpResp, attemptCount)
 	finalHeaders := <-headersReady
 	return &cliproxyexecutor.StreamResult{Headers: finalHeaders, Chunks: out}, nil
+}
+
+const (
+	antigravityStreamPhaseAwaitingHeaders = "awaiting_response_headers"
+	antigravityStreamPhaseAwaitingFrame   = "headers_received_awaiting_first_frame"
+	antigravityStreamPhaseRetryBackoff    = "retry_backoff"
+	antigravityStreamPhaseAuthRefresh     = "refreshing_auth_after_401"
+)
+
+func antigravityStreamCancelReason(ctx context.Context, err error) string {
+	if ctx != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr.Error()
+		}
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled.Error()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded.Error()
+	}
+	return ""
+}
+
+func logAntigravityStreamPreFirstChunkCancel(ctx context.Context, phase string, httpStatus int, sawUpstreamJSON bool, elapsed time.Duration, model string, auth *cliproxyauth.Auth, attempt int, reason string) {
+	if reason == "" {
+		return
+	}
+	helps.LogWithRequestID(ctx).Debugf(
+		"antigravity executor: stream canceled before first chunk (phase=%s http_status=%d saw_upstream_json=%t emitted_to_client=false elapsed=%s model=%s auth_index=%s attempt=%d reason=%s)",
+		phase, httpStatus, sawUpstreamJSON, elapsed.Round(time.Millisecond), model, antigravityAuthIndex(auth), attempt, reason,
+	)
 }
 
 func (e *AntigravityExecutor) executeCompactionStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {

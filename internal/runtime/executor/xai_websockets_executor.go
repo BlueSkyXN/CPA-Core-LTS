@@ -794,6 +794,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 		upstreamHeaders = respHS.Header.Clone()
 	}
 	if errDial != nil {
+		reporter.Upstream.ObserveWebsocket(wsURL)
 		bodyErr := recordWebsocketDialFailure(ctx, e.cfg, wsReqLog, respHS, errDial)
 		if respHS != nil && respHS.StatusCode > 0 {
 			unlockStreamSession()

@@ -10,6 +10,8 @@ const (
 	UpstreamTransportHTTP = "http"
 	// UpstreamTransportWebsocket marks a provider attempt sent as a websocket message.
 	UpstreamTransportWebsocket = "websocket"
+	// UpstreamTransportWebsocketRelay identifies the HTTP target in a relay envelope.
+	UpstreamTransportWebsocketRelay = "websocket_relay"
 )
 
 const maxContentEncodingLength = 64
@@ -26,7 +28,7 @@ type RequestSize struct {
 	// ClientRequestEncoding is the inbound request Content-Encoding.
 	ClientRequestEncoding string
 	// UpstreamTransport is the transport used for the final provider attempt:
-	// UpstreamTransportHTTP or UpstreamTransportWebsocket.
+	// HTTP, WebSocket or a WebSocket relay envelope.
 	UpstreamTransport string
 	// UpstreamRequestBytes is the final provider request payload size before
 	// any Content-Encoding is applied.
@@ -82,6 +84,8 @@ func CanonicalUpstreamTransport(value string) string {
 		return UpstreamTransportHTTP
 	case UpstreamTransportWebsocket:
 		return UpstreamTransportWebsocket
+	case UpstreamTransportWebsocketRelay:
+		return UpstreamTransportWebsocketRelay
 	default:
 		return ""
 	}

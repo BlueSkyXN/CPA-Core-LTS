@@ -301,6 +301,11 @@ require_grep "RequestSizeVersionV1" sdk/cliproxy/usage internal/usage
 require_grep 'json:"size_version,omitempty"' internal/usage internal/redisqueue
 require_grep 'json:"trace_id,omitempty"' internal/usage internal/redisqueue
 require_grep 'json:"upstream_transport,omitempty"' internal/usage internal/redisqueue
+for usage_sink in internal/usage/logger_plugin.go internal/redisqueue/plugin.go; do
+  require_grep 'json:"upstream_origin,omitempty"' "$usage_sink"
+  require_grep 'json:"upstream_endpoint,omitempty"' "$usage_sink"
+done
+require_grep 'json:"upstream_target_version"' internal/usage/query.go
 require_grep 'json:"upstream_request_bytes,omitempty"' internal/usage internal/redisqueue
 require_grep 'json:"upstream_request_wire_bytes,omitempty"' internal/usage internal/redisqueue
 require_grep 'json:"upstream_response_bytes,omitempty"' internal/usage internal/redisqueue

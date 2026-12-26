@@ -23,6 +23,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/diagnostics"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -31,16 +32,29 @@ import (
 
 type hostHTTPClient struct {
 	host            *Host
+	upstream        *usage.UpstreamObserver
+	reporter        *helps.UsageReporter
 	auth            *coreauth.Auth
 	provider        string
 	requestProxyURL string
+}
+
+// 就绪检查结束后才绑定正式用量。插件可以自行创建 context，RPC 回调则从宿主恢复 context。
+func withExecutorUsage(ctx context.Context, req *pluginapi.ExecutorRequest, reporter *helps.UsageReporter) context.Context {
+	if client, ok := req.HTTPClient.(*hostHTTPClient); ok && client != nil {
+		bound := *client
+		bound.upstream = reporter.Upstream
+		bound.reporter = reporter
+		req.HTTPClient = &bound
+	}
+	return helps.WithUsageReporter(reporter.Upstream.WithContext(ctx), reporter)
 }
 
 func (h *Host) newHTTPClient(auth *coreauth.Auth, providers ...string) pluginapi.HostHTTPClient {
 	return h.newHTTPClientWithProxy(auth, "", providers...)
 }
 
-func (h *Host) newHTTPClientWithProxy(auth *coreauth.Auth, requestProxyURL string, providers ...string) pluginapi.HostHTTPClient {
+func (h *Host) newHTTPClientWithProxy(auth *coreauth.Auth, requestProxyURL string, providers ...string) *hostHTTPClient {
 	provider := ""
 	if len(providers) > 0 {
 		provider = providers[0]
@@ -185,20 +199,32 @@ func (c *hostHTTPClient) doHTTP(ctx context.Context, req pluginapi.HTTPRequest) 
 		copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		client = &copyClient
 	}
-	if reporter := helps.UsageReporterFromContext(ctx); reporter != nil {
+	reporter := c.reporter
+	if reporter == nil {
+		reporter = helps.UsageReporterFromContext(ctx)
+	}
+	observer := c.upstream
+	if observer == nil {
+		observer = usage.UpstreamObserverFromContext(ctx)
+	}
+	if observer == nil && reporter != nil {
+		observer = reporter.Upstream
+	}
+	if reporter != nil || observer != nil {
 		copyClient := *client
 		transport := copyClient.Transport
 		if transport == nil {
 			transport = http.DefaultTransport
 		}
 		execution, _ := ctx.Value(pluginDiagnosticsKey{}).(*diagnostics.Execution)
-		if execution != nil && c.matchCredentialExchange(httpReq.Method, httpReq.URL.String()) {
+		if c.matchCredentialExchange(httpReq.Method, httpReq.URL.String()) {
 			// 凭据请求的重定向也不采集。
 			execution = nil
+			observer = nil
 		}
 		copyClient.Transport = hostHTTPUsageRoundTripper{
 			base: transport, reporter: reporter, model: strings.Clone(ojson.GetBytesNoCopy(req.Body, "model").Str),
-			client: c, execution: execution,
+			client: c, execution: execution, observer: observer,
 		}
 		client = &copyClient
 	}
@@ -225,6 +251,7 @@ func withPluginDiagnostics(ctx context.Context, pluginID string, payload []byte)
 
 type hostHTTPUsageRoundTripper struct {
 	client    *hostHTTPClient
+	observer  *usage.UpstreamObserver
 	execution *diagnostics.Execution
 	model     string
 	base      http.RoundTripper
@@ -232,14 +259,22 @@ type hostHTTPUsageRoundTripper struct {
 }
 
 func (t hostHTTPUsageRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	credentialRedirect := req.Response != nil && t.client.matchCredentialExchange(req.Method, req.URL.String())
+	if credentialRedirect {
+		t.observer.Clear()
+	} else if t.observer != nil {
+		t.observer.ObserveHTTP(req)
+	}
+	if t.reporter == nil {
+		return t.base.RoundTrip(req)
+	}
 	// 每次实际发送都建立独立计数，重定向后的请求也遵守最终尝试语义。
 	t.reporter.ObserveExecutionHTTP(req, t.model)
 	addResponseBytes := t.reporter.ObserveUpstreamHTTPRequest(req)
 	// 只跟踪执行器实际发出的模型请求。签名、换票、目录、计数和规划调用
 	// 也会经过这座桥，重定向后仍需逐次检查目标。
 	var attempt *diagnostics.AttemptRef
-	if t.execution != nil && req.Method == http.MethodPost && req.URL != nil &&
-		(req.Response == nil || !t.client.matchCredentialExchange(req.Method, req.URL.String())) {
+	if t.execution != nil && req.Method == http.MethodPost && req.URL != nil && !credentialRedirect {
 		attempt = t.execution.BeginHTTP(req)
 	}
 	resp, err := t.base.RoundTrip(req)

@@ -108,6 +108,10 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 
 	// handleErr ends the turn on a terminal stream error (non-nil errMsg).
 	handleErr := func(errMsg *interfaces.ErrorMessage) ([]byte, string, []string, *interfaces.ErrorMessage, error) {
+		// Claude can repeat the refusal explanation in a trailing request fault.
+		if completed && clienterror.IsClaudePolicyRefusalError(errMsg.Error) {
+			errMsg = sanitizeResponsesStreamErrorMessage(errMsg)
+		}
 		h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errMsg)
 		if opts.suppressError != nil && opts.suppressError(errMsg) {
 			cancel(errMsg.Error)
@@ -370,6 +374,8 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					turnEnded = true
 					if isResponsesWebsocketCompletionEvent(eventType) {
 						sawCompletionEvent = true
+					} else if refusal := sanitizeResponsesContentFilterRefusal(payloads[i]); refusal != nil {
+						payloads[i] = refusal
 					}
 					completedOutput = responseCompletedOutputFromPayload(payloads[i], outputItemsByIndex, outputItemsFallback)
 					completedResponseID = responseCompletedIDFromPayload(payloads[i])

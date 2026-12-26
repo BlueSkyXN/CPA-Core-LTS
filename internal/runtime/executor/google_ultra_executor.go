@@ -489,7 +489,7 @@ func (e *GoogleUltraExecutor) buildInteractionsRequestBody(ctx context.Context, 
 	if strings.TrimSpace(fromFormat) == "" {
 		fromFormat = sdktranslator.FormatInteractions.String()
 	}
-	if errThinking := helps.ApplyRequestThinkingDoc(doc, req, opts, fromFormat, sdktranslator.FormatInteractions.String(), constant.GoogleUltra); errThinking != nil {
+	if errThinking := helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, fromFormat, sdktranslator.FormatInteractions.String(), constant.GoogleUltra); errThinking != nil {
 		return nil, errThinking
 	}
 	helps.SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc, false)

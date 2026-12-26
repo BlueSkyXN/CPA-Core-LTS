@@ -476,6 +476,7 @@ var (
 	usageDetailFields = []string{
 		"timestamp", "latency_ms", "ttfb_ms", "output_timing", "token_breakdown",
 		"source", "auth_index", "account_id", "alias", "upstream_model", "reasoning_effort",
+		"upstream_origin", "upstream_endpoint",
 		"service_tier", "request_service_tier", "outbound_service_tier",
 		"response_service_tier", "effective_service_tier", "response_cyber_program",
 		"tokens", "failed", "generate", "failure_reason", "failure_status",

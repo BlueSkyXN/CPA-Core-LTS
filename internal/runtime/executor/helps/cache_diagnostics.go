@@ -118,6 +118,7 @@ func (r *UsageReporter) ObserveWebsocketHandshakePayload(body []byte, endpoint s
 	if r == nil {
 		return
 	}
+	r.Upstream.ObserveWebsocket(endpoint)
 	attempt := r.diagnosticExecution.Begin("websocket", endpoint, body, headers)
 	r.trackAttemptCacheUsage(attempt, true)
 }

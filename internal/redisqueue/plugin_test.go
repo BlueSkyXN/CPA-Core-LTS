@@ -77,6 +77,9 @@ func TestUsageQueuePluginPayloadIncludesStableFieldsAndSuccess(t *testing.T) {
 		requireStringField(t, payload, "alias", "client-gpt")
 		requireStringField(t, payload, "upstream_model", "gpt-5.4-2026-0806")
 		requireStringField(t, payload, "endpoint", "POST /v1/chat/completions")
+		requireMissingField(t, payload, "upstream_endpoint")
+		requireMissingField(t, payload, "upstream_origin")
+		requireMissingField(t, payload, "upstream_transport")
 		requireStringField(t, payload, "auth_type", "apikey")
 		requireStringField(t, payload, "access_token_sha256", "token-version-hash")
 		requireMissingField(t, payload, "user_api_key")
@@ -1023,6 +1026,32 @@ func TestUsageQueuePluginEmitsRequestSizeFields(t *testing.T) {
 		requireStringField(t, payload, "upstream_transport", "websocket")
 		requireMissingField(t, payload, "upstream_request_encoding")
 		requireMissingField(t, payload, "client_request_encoding")
+	})
+}
+
+func TestUsageQueueCombinesObservedTargetAndSize(t *testing.T) {
+	withEnabledQueue(t, func() {
+		record := coreusage.Record{
+			Provider: "aistudio", Model: "test-model",
+			UpstreamTarget: coreusage.UpstreamTarget{
+				UpstreamOrigin: "https://relay.example", UpstreamEndpoint: "POST /messages", UpstreamTransport: "websocket_relay",
+			},
+			Size: coreusage.RequestSize{ClientRequestBytes: 45},
+		}
+		plugin := &usageQueuePlugin{}
+		plugin.HandleUsage(t.Context(), record)
+		payload := popSinglePayload(t)
+		requireStringField(t, payload, "upstream_endpoint", "POST /messages")
+		requireStringField(t, payload, "upstream_origin", "https://relay.example")
+		requireStringField(t, payload, "upstream_transport", "websocket_relay")
+		requireIntField(t, payload, "client_request_bytes", 45)
+		requireMissingField(t, payload, "upstream_request_bytes")
+		record.UpstreamEndpoint = "POST /messages?private=1"
+		plugin.HandleUsage(t.Context(), record)
+		payload = popSinglePayload(t)
+		requireMissingField(t, payload, "upstream_origin")
+		requireMissingField(t, payload, "upstream_endpoint")
+		requireMissingField(t, payload, "upstream_transport")
 	})
 }
 

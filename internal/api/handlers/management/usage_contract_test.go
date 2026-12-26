@@ -1418,11 +1418,14 @@ func usageCacheCreationSnapshot(timestamp time.Time, tokens usage.TokenStats) us
 
 func recordPanelContractUsage(stats *usage.RequestStatistics) {
 	stats.Record(context.Background(), coreusage.Record{
-		APIKey:               "panel-client-key",
-		Provider:             "openai",
-		Model:                "gpt-5.4",
-		Alias:                "panel-visible-model",
-		UpstreamModel:        "gpt-5.4-2026-0806",
+		APIKey:        "panel-client-key",
+		Provider:      "openai",
+		Model:         "gpt-5.4",
+		Alias:         "panel-visible-model",
+		UpstreamModel: "gpt-5.4-2026-0806",
+		UpstreamTarget: coreusage.UpstreamTarget{
+			UpstreamOrigin: "https://gateway.example", UpstreamEndpoint: "POST /v1/responses", UpstreamTransport: "http",
+		},
 		Source:               "auths/openai.json",
 		AuthIndex:            "1",
 		AccountID:            "team-example",
@@ -1653,6 +1656,9 @@ func requirePanelUsageShape(t *testing.T, snapshot usage.StatisticsSnapshot) {
 	}
 	if detail.UpstreamModel != "gpt-5.4-2026-0806" {
 		t.Fatalf("detail.upstream_model = %q, want gpt-5.4-2026-0806", detail.UpstreamModel)
+	}
+	if detail.UpstreamOrigin != "https://gateway.example" || detail.UpstreamEndpoint != "POST /v1/responses" || detail.UpstreamTransport != "http" {
+		t.Fatal("management usage lost the observed target")
 	}
 	if detail.ReasoningEffort != "medium" {
 		t.Fatalf("detail.reasoning_effort = %q, want medium", detail.ReasoningEffort)

@@ -36,6 +36,7 @@ import (
 )
 
 type UsageReporter struct {
+	Upstream                   *usage.UpstreamObserver
 	liveAttempt                *liveactivity.Attempt
 	execution                  executionObservation
 	diagnosticExecution        *diagnostics.Execution
@@ -168,6 +169,7 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 	}
 	requestScopedCfg := cliproxyauth.RequestScopedErrorConfigFromContext(ctx)
 	reporter := &UsageReporter{
+		Upstream:              new(usage.UpstreamObserver),
 		liveAttempt:           liveactivity.FromContext(ctx),
 		execution:             executionObservation{data: executionFromContext(ctx)},
 		requestID:             uuid.NewString(),
@@ -1319,6 +1321,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		ResponseCyberProgram: detail.ResponseCyberProgram,
 		SelectionID:          r.selectionID,
 		HomeSelection:        r.homeSelection,
+		UpstreamTarget:       r.Upstream.Snapshot(),
 		AccountID:            r.accountID,
 		ResponseModel:        responseModel,
 		Generate:             usage.GenerateFlag(r.generate),
@@ -1471,6 +1474,7 @@ type usageTTFTRoundTripper struct {
 
 func (t usageTTFTRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
+	t.reporter.Upstream.ObserveHTTP(req)
 	t.reporter.BeginResponseTiming()
 	t.reporter.ObserveExecutionHTTP(req, "")
 	t.reporter.beginUpstreamHTTPAttempt(req)

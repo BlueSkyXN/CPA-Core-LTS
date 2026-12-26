@@ -648,7 +648,7 @@ func resolveClaudeContinuityTags(
 		apiKey, _ := claudeCreds(auth)
 		sessionID = helps.ClaudeAgentSessionUUIDForRequestWithCredential(incomingHeaders, payload, payload, confirmedClaudeCode, auth, apiKey)
 		if datePinSessionID == "" {
-			datePinSessionID = helps.ClaudeDatePinSessionIDForRequest(incomingHeaders, payload, payload, confirmedClaudeCode)
+			datePinSessionID = helps.ClaudeDatePinSessionIDForRequestWithContext(ctx, incomingHeaders, payload, payload, confirmedClaudeCode)
 		}
 	}
 	if datePinSessionID == "" {
@@ -671,7 +671,7 @@ func resolveClaudeContinuityTags(
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
 		promptID = storedPromptID
 	} else if !hasExecutionMetadata && (!hasContinuitySession || !hasPriorCommitted) {
-		promptID = helps.ClaudeDeterministicPromptID("cpa:prompt:" + claudeBillingFingerprintMessageText(payload))
+		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, claudeBillingFingerprintMessageText(payload))
 	} else {
 		promptID = storedPromptID
 	}
@@ -726,7 +726,7 @@ func resolveClaudeContinuityTagsDoc(
 		apiKey, _ := claudeCreds(auth)
 		sessionID = helps.ClaudeAgentSessionUUIDForRequestWithCredential(incomingHeaders, payload, payload, confirmedClaudeCode, auth, apiKey)
 		if datePinSessionID == "" {
-			datePinSessionID = helps.ClaudeDatePinSessionIDForRequest(incomingHeaders, payload, payload, confirmedClaudeCode)
+			datePinSessionID = helps.ClaudeDatePinSessionIDForRequestWithContext(ctx, incomingHeaders, payload, payload, confirmedClaudeCode)
 		}
 	}
 	if datePinSessionID == "" {
@@ -746,7 +746,7 @@ func resolveClaudeContinuityTagsDoc(
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
 		promptID = storedPromptID
 	} else if !hasExecutionMetadata && (!hasContinuitySession || !hasPriorCommitted) {
-		promptID = helps.ClaudeDeterministicPromptID("cpa:prompt:" + claudeBillingFingerprintMessageTextDoc(doc))
+		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, claudeBillingFingerprintMessageTextDoc(doc))
 	} else {
 		promptID = storedPromptID
 	}
@@ -778,6 +778,16 @@ func resolveClaudeContinuityTagsDoc(
 		cCtx.PreviousRequestID = ""
 	}
 	return prevReq, promptID, cCtx, true
+}
+
+// deriveClaudeDeterministicPromptID generates a deterministic RFC 4122 UUIDv4
+// prompt ID scoped to the selected credential, session, and initial user
+// message so one conversation stays cache-stable on one credential while
+// differing across credentials and sessions.
+func deriveClaudeDeterministicPromptID(auth *cliproxyauth.Auth, sessionID, messageText string) string {
+	apiKey, _ := claudeCreds(auth)
+	credScope := helps.ClaudeCredentialSessionScope(auth, apiKey)
+	return helps.ClaudeDeterministicPromptID("cpa:prompt:" + credScope + "\x00" + sessionID + "\x00" + messageText)
 }
 
 func claudeBillingFingerprintMessageText(payload []byte) string {
@@ -1373,11 +1383,7 @@ func buildForwardedSystemBlock(text string, block forwardedClaudeSystemPromptBlo
 }
 
 func isValidClaudeCacheControl(cc ojson.Result) bool {
-	if !cc.Exists() || cc.Type == ojson.Null || !cc.IsObject() {
-		return false
-	}
-	typ := cc.Get("type")
-	return typ.Type == ojson.String && typ.String() == "ephemeral"
+	return helps.IsValidClaudeCacheControl(cc)
 }
 
 func collectForwardedClaudeSystemPromptBlocksWithCache(system ojson.Result) []forwardedClaudeSystemPromptBlock {

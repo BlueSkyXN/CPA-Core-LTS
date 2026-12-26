@@ -109,7 +109,7 @@ func SelectFusion(ctx context.Context, client *http.Client, base, token string, 
 			return AutoSelection{}, ctx.Err()
 		}
 		if err == nil {
-			if selected, ok := parseFusionPlan(raw, headers.Get("Copilot-Session-Token"), mode, catalog, now(), lookup); ok {
+			if selected, ok := parseFusionPlanContext(ctx, raw, headers.Get("Copilot-Session-Token"), mode, catalog, now(), lookup); ok {
 				lookup.recordAttempt(nil, "")
 				return selected, nil
 			}
@@ -130,6 +130,10 @@ func SelectFusion(ctx context.Context, client *http.Client, base, token string, 
 }
 
 func parseFusionPlan(raw []byte, header, mode string, catalog *Catalog, now time.Time, lookup *PlanLookup) (AutoSelection, bool) {
+	return parseFusionPlanContext(context.Background(), raw, header, mode, catalog, now, lookup)
+}
+
+func parseFusionPlanContext(ctx context.Context, raw []byte, header, mode string, catalog *Catalog, now time.Time, lookup *PlanLookup) (AutoSelection, bool) {
 	var wire struct {
 		Mode    string          `json:"fusion_mode"`
 		Pattern string          `json:"fusion_pattern"`
@@ -189,7 +193,7 @@ func parseFusionPlan(raw []byte, header, mode string, catalog *Catalog, now time
 			if !recognized || strings.ToLower(effort) != effort {
 				return AutoSelection{}, false
 			}
-			effort = string(thinking.ClampLevel(level, route.Info, Provider))
+			effort = string(thinking.ClampLevelContext(ctx, level, route.Info, Provider))
 		}
 		plan.Steps = append(plan.Steps, FusionStep{Role: step.Role, Route: route, Effort: effort})
 	}

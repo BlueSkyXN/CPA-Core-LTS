@@ -170,6 +170,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		stream = coreusage.StreamFromContext(ctx)
 	}
 
+	target, size := coreusage.CanonicalUpstreamDetails(record.UpstreamTarget, record.Size)
 	detail := requestDetail{
 		Timestamp:        timestamp,
 		LatencyMs:        record.Latency.Milliseconds(),
@@ -188,7 +189,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		OutputTiming:     record.OutputTiming.Clone(),
 		Fail:             fail,
 		ResponseHeaders:  usageResponseHeaders(record.ResponseHeaders),
-		requestSize:      queuedRequestSize(record.Size),
+		requestSize:      queuedRequestSize(size),
 	}
 	if record.TimingVersion == coreusage.TimingVersionV1 {
 		detail.TimingVersion = record.TimingVersion
@@ -203,6 +204,8 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		TokenBreakdown:        usageDetail.TokenBreakdown,
 		Provider:              provider,
 		BaseURL:               record.BaseURL,
+		UpstreamOrigin:        target.UpstreamOrigin,
+		UpstreamEndpoint:      target.UpstreamEndpoint,
 		AuthID:                record.AuthID,
 		AccountID:             strings.TrimSpace(record.AccountID),
 		ExecutorType:          executorType,
@@ -263,6 +266,8 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 
 type queuedUsageDetail struct {
 	requestDetail
+	UpstreamOrigin        string                      `json:"upstream_origin,omitempty"`
+	UpstreamEndpoint      string                      `json:"upstream_endpoint,omitempty"`
 	AccountingVersion     int                         `json:"accounting_version"`
 	TokenBreakdown        coreusage.TokenBreakdown    `json:"token_breakdown"`
 	Provider              string                      `json:"provider"`
@@ -355,7 +360,6 @@ type requestSize struct {
 }
 
 func queuedRequestSize(size coreusage.RequestSize) requestSize {
-	size = size.Canonical()
 	return requestSize{
 		SizeVersion:              size.Version,
 		ClientRequestBytes:       size.ClientRequestBytes,

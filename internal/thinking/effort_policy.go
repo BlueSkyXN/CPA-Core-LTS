@@ -1,10 +1,11 @@
 package thinking
 
 import (
+	"context"
 	"fmt"
-	"github.com/MoeForge/moego/ojson"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
@@ -41,6 +42,11 @@ func HasEffortIntent(body []byte, format, model string) bool {
 // ApplyEffortPolicy reuses provider appliers, while making the administrator's
 // selected level authoritative over the request and its model suffix.
 func ApplyEffortPolicy(body, source []byte, model, from, to, provider, effort string, modelInfo *registry.ModelInfo, summary SummaryConfig) ([]byte, error) {
+	return ApplyEffortPolicyContext(context.Background(), body, source, model, from, to, provider, effort, modelInfo, summary)
+}
+
+// ApplyEffortPolicyContext 在应用管理员策略时保留当前请求的日志关联。
+func ApplyEffortPolicyContext(ctx context.Context, body, source []byte, model, from, to, provider, effort string, modelInfo *registry.ModelInfo, summary SummaryConfig) ([]byte, error) {
 	format := policyFormat(to)
 	applier, _ := resolveProviderApplier(format, provider)
 	if applier == nil || len(effortPaths(format)) == 0 {
@@ -60,7 +66,7 @@ func ApplyEffortPolicy(body, source []byte, model, from, to, provider, effort st
 	// The suffix only selects the internal thinking configuration. Model IDs
 	// used by routing, auth selection and usage attribution remain unchanged.
 	body = clearForeignEffortFields(body, format)
-	result, err := ApplyThinkingWithModelInfoAndSummary(body, source, configured, from, to, provider, modelInfo, summary)
+	result, err := ApplyThinkingWithModelInfoAndSummaryContext(ctx, body, source, configured, from, to, provider, modelInfo, summary)
 	if err != nil {
 		return nil, err
 	}

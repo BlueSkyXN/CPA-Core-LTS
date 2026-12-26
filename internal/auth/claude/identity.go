@@ -5,7 +5,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
-	"sync"
+
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 )
 
 const (
@@ -14,13 +15,9 @@ const (
 	claudeDeviceIDByteSize     = 32
 )
 
-// claudeDevicePoolMu guards every concurrent access to a Claude credential's
-// Auth.Metadata map, not just the device pool. A single Auth is shared by all
-// in-flight requests using that credential, and Go maps are not safe for
-// concurrent read/write, so the account-profile and refresh paths have to take
-// the same lock as the pool paths. Reaching into Auth.Metadata directly from a
-// request path is a data race even when the keys differ.
-var claudeDevicePoolMu sync.Mutex
+// Use the same lock as SDK classification: even reads and writes of different
+// keys on a shared credential must be synchronized.
+var claudeDevicePoolMu = &baseauth.MetadataMu
 
 // GenerateDeviceIDPool creates the fixed-size device pool stored with a Claude credential.
 func GenerateDeviceIDPool() ([]string, error) {
@@ -117,11 +114,8 @@ func EnsureDeviceIDPool(metadata map[string]any) ([]string, bool, error) {
 // EnsureDeviceIDPoolFor lazily initializes the metadata map and then ensures the
 // pool, both under the device pool lock.
 //
-// A single *Auth is shared by every concurrent request that selects the same
-// credential, so initializing the map field outside this lock races with the
-// writes below and can abort the process with "concurrent map writes". Callers
-// holding a shared credential must reach the pool through this package rather
-// than touching the map directly.
+// Initializing the map field outside the lock would race with readers of a
+// shared credential, even before the first key is written.
 func EnsureDeviceIDPoolFor(metadata *map[string]any) ([]string, bool, error) {
 	if metadata == nil {
 		return nil, false, fmt.Errorf("ensure Claude device pool: metadata pointer is nil")
@@ -179,8 +173,8 @@ func ReadMetadataString(metadata *map[string]any, key string) string {
 	if metadata == nil {
 		return ""
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return ""
@@ -194,8 +188,8 @@ func ReadMetadataBool(metadata *map[string]any, key string) bool {
 	if metadata == nil {
 		return false
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 	value, _ := (*metadata)[key].(bool)
 	return value
 }
@@ -224,8 +218,8 @@ func ReadMetadataBoolPtr(metadata *map[string]any, key string) *bool {
 	if metadata == nil {
 		return nil
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return nil
@@ -239,8 +233,8 @@ func ReadMetadataStringMap(metadata *map[string]any, key string) map[string]stri
 	if metadata == nil {
 		return nil
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return nil
@@ -415,8 +409,8 @@ func ReadMetadataPatternPairs(metadata *map[string]any, key string) [][2]string 
 	if metadata == nil {
 		return nil
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return nil
@@ -430,8 +424,8 @@ func ReadMetadataHomeCloakPatterns(metadata *map[string]any) [][2]string {
 	if metadata == nil {
 		return nil
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return nil
@@ -457,8 +451,8 @@ func ReadMetadataStringSlice(metadata *map[string]any, key string) []string {
 	if metadata == nil {
 		return nil
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return nil
@@ -479,8 +473,8 @@ func ReadMetadataHomeCloak(metadata *map[string]any) (
 	if metadata == nil {
 		return "", false, nil, nil, nil, false
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return "", false, nil, nil, nil, false
@@ -518,8 +512,8 @@ func ReadMetadataHomeCloakExtensions(metadata *map[string]any) (entrypoint, syst
 	if metadata == nil {
 		return "", "", ""
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return "", "", ""
@@ -548,8 +542,8 @@ func ReadMetadataHomeCloakCallerSystemAsReminder(metadata *map[string]any) *bool
 	if metadata == nil {
 		return nil
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return nil

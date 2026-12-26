@@ -1080,6 +1080,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						reporter = helps.NewExecutorUsageReporter(coreusage.WithServiceTier(successorCtx, current.requestServiceTier), e, req.Model, auth)
 						reporter.SetTranslatedReasoningEffort(current.clientBody, current.to.String())
 						reporter.ObserveUpstreamWebsocketTransport()
+						reporter.Upstream.ObserveWebsocket(initial.wsURL)
 						diagnostics.Record(reporter.DiagnosticsContext(followupCtx), diagnostics.Event{Layer: "transport", Method: "websocket_successor", Result: "no_client_dispatch"})
 					}
 					reporter.SetCodexWebsocketMetadata(current.clientBody)
