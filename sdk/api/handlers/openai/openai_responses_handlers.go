@@ -338,6 +338,10 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 	if responsesSSEErrorEvent(eventType) {
 		return f.repairErrorPayload(payload)
 	}
+	// 仅在正文确认成功时复用完成帧的输出恢复和交付逻辑，保留原始事件头和 JSON 类型。
+	if eventType == "response.done" && ojson.GetBytesNoCopy(payload, "response.status").Str == "completed" {
+		eventType = "response.completed"
+	}
 	if responsesSSETerminalEvent(eventType) {
 		f.terminalEvent = eventType
 	}
