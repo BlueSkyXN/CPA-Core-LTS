@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"context"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -90,23 +91,27 @@ func ApplyConfiguredRequestThinking(cfg *config.Config, body []byte, req coreexe
 }
 
 func ApplyConfiguredRequestThinkingWithModelInfo(cfg *config.Config, body []byte, req coreexecutor.Request, opts coreexecutor.Options, from, to, provider string, fallback *registry.ModelInfo, updatesChanged ...bool) ([]byte, error) {
+	return ApplyConfiguredRequestThinkingWithModelInfoContext(context.Background(), cfg, body, req, opts, from, to, provider, fallback, updatesChanged...)
+}
+
+func ApplyConfiguredRequestThinkingWithModelInfoContext(ctx context.Context, cfg *config.Config, body []byte, req coreexecutor.Request, opts coreexecutor.Options, from, to, provider string, fallback *registry.ModelInfo, updatesChanged ...bool) ([]byte, error) {
 	policy, active := RequestEffortOverride(cfg, req, opts)
 	if !active {
-		return ApplyRequestThinkingWithModelInfo(body, req, opts, from, to, provider, fallback, updatesChanged...)
+		return ApplyRequestThinkingWithModelInfoContext(ctx, body, req, opts, from, to, provider, fallback, updatesChanged...)
 	}
 	original := opts.OriginalRequest
 	if len(original) == 0 {
 		original = req.Payload
 	}
 	summary := translatedRequestSummaryConfig(body, req.Payload, original, req.Model, from, to)
-	return thinking.ApplyEffortPolicy(body, req.Payload, req.Model, from, to, provider, policy.Effort, policyModelInfo(req, provider, fallback), summary)
+	return thinking.ApplyEffortPolicyContext(ctx, body, req.Payload, req.Model, from, to, provider, policy.Effort, policyModelInfo(req, provider, fallback), summary)
 }
 
 // ApplyOpenAICompatThinkingDoc keeps native compatibility providers on their
 // existing path. Ollama Cloud delegates effort support to its upstream catalog.
-func ApplyOpenAICompatThinkingDoc(cfg *config.Config, auth *coreauth.Auth, doc *ojson.Doc, req coreexecutor.Request, opts coreexecutor.Options, from, to, provider string, updatesChanged bool) error {
+func ApplyOpenAICompatThinkingDoc(ctx context.Context, cfg *config.Config, auth *coreauth.Auth, doc *ojson.Doc, req coreexecutor.Request, opts coreexecutor.Options, from, to, provider string, updatesChanged bool) error {
 	if provider != "ollama-cloud" || auth == nil || auth.Attributes[coreauth.AttributePluginOwned] != "true" || to != "openai" {
-		return ApplyRequestThinkingDoc(doc, req, opts, from, to, provider, updatesChanged)
+		return ApplyRequestThinkingDocContext(ctx, doc, req, opts, from, to, provider, updatesChanged)
 	}
 
 	// A replacement alias can hide the original ID from the registry. Never
@@ -118,7 +123,7 @@ func ApplyOpenAICompatThinkingDoc(cfg *config.Config, auth *coreauth.Auth, doc *
 	}
 	summary := translatedRequestSummaryConfigDoc(sdktranslator.Default(), doc, source, opts.OriginalRequest, req.Model, from, to)
 	if policy, active := RequestEffortOverride(cfg, req, opts); active {
-		out, err := thinking.ApplyEffortPolicy(doc.Bytes(), source, req.Model, from, to, provider, policy.Effort, info, summary)
+		out, err := thinking.ApplyEffortPolicyContext(ctx, doc.Bytes(), source, req.Model, from, to, provider, policy.Effort, info, summary)
 		if err != nil {
 			return err
 		}
@@ -128,7 +133,7 @@ func ApplyOpenAICompatThinkingDoc(cfg *config.Config, auth *coreauth.Auth, doc *
 		if effort := doc.Get("reasoning.effort"); from == "openai" && effort.Type == ojson.String && effort.Str != "" {
 			_ = doc.Set("reasoning_effort", effort.Str)
 		}
-		if err := thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, source, req.Model, from, to, provider, info, summary, updatesChanged); err != nil {
+		if err := thinking.ApplyThinkingWithModelInfoAndSummaryDocContext(ctx, doc, source, req.Model, from, to, provider, info, summary, updatesChanged); err != nil {
 			return err
 		}
 	}

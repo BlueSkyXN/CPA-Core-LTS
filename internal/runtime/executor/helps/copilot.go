@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"strconv"
@@ -16,6 +17,12 @@ import (
 // ApplyCopilotThinking uses the selected account's capabilities, never a global
 // model entry that could belong to another Copilot account.
 func ApplyCopilotThinking(translators *translator.Registry, doc *ojson.Doc, route copilot.Route, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream, updatesChanged bool) error {
+	return ApplyCopilotThinkingContext(context.Background(), translators, doc, route, req, opts, stream, updatesChanged)
+}
+
+// ApplyCopilotThinkingContext uses the selected account's capabilities while
+// tagging thinking logs with the request ID from ctx.
+func ApplyCopilotThinkingContext(ctx context.Context, translators *translator.Registry, doc *ojson.Doc, route copilot.Route, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream, updatesChanged bool) error {
 	from, to := opts.SourceFormat.String(), route.Format.String()
 	summary := translatedRequestSummaryConfigDoc(translators, doc, req.Payload, opts.OriginalRequest, req.Model, from, to)
 	ApplyCopilotOutputLimit(doc, route, req.Payload, opts.SourceFormat, stream)
@@ -54,7 +61,7 @@ func ApplyCopilotThinking(translators *translator.Registry, doc *ojson.Doc, rout
 			}
 		}
 	}
-	return thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, req.Payload, req.Model, from, to, copilot.Provider, route.Info, summary, updatesChanged)
+	return thinking.ApplyThinkingWithModelInfoAndSummaryDocContext(ctx, doc, req.Payload, req.Model, from, to, copilot.Provider, route.Info, summary, updatesChanged)
 }
 
 // ApplyCopilotOutputLimit chooses a default from the selected route when the client omitted it.

@@ -680,6 +680,7 @@ func (a *executorAdapter) prepareTranslatedExecutorEnvelope(
 }
 
 func (a *executorAdapter) applyPreparedExecutorThinking(
+	ctx context.Context,
 	doc *ojson.Doc,
 	runtimeCfg *config.Config,
 	req coreexecutor.Request,
@@ -695,21 +696,21 @@ func (a *executorAdapter) applyPreparedExecutorThinking(
 	if _, active := helps.RequestEffortOverride(runtimeCfg, req, opts); active {
 		// LTS: reasoning-effort override stays authoritative over model defaults.
 		var body []byte
-		body, errThinking = helps.ApplyConfiguredRequestThinkingWithModelInfo(runtimeCfg, doc.Bytes(), req, opts, inputRequested.String(), inputFormat.String(), a.provider, modelInfo, updatesChanged)
+		body, errThinking = helps.ApplyConfiguredRequestThinkingWithModelInfoContext(ctx, runtimeCfg, doc.Bytes(), req, opts, inputRequested.String(), inputFormat.String(), a.provider, modelInfo, updatesChanged)
 		if errThinking == nil {
 			doc = ojson.NewDoc(body)
 		}
 	} else if translatedClaude {
 		// LTS: translation already used the selected account's capabilities. Its
 		// normalized native controls remain authoritative in this final pass.
-		errThinking = thinking.ApplyThinkingWithModelInfoAndSummaryDoc(
-			doc, nativePayload, req.Model,
+		errThinking = thinking.ApplyThinkingWithModelInfoAndSummaryDocContext(
+			ctx, doc, nativePayload, req.Model,
 			inputFormat.String(), inputFormat.String(), a.provider, modelInfo,
 			thinking.ExtractSummaryConfig(nativePayload, inputFormat.String()), updatesChanged,
 		)
 	} else {
-		errThinking = helps.ApplyRequestThinkingWithModelInfoDoc(
-			doc,
+		errThinking = helps.ApplyRequestThinkingWithModelInfoDocContext(
+			ctx, doc,
 			req,
 			opts,
 			inputRequested.String(),

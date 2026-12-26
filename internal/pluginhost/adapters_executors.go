@@ -792,7 +792,7 @@ func (a *executorAdapter) prepareExecutorCallForAuthMode(ctx context.Context, au
 	if thinkingDoc.Len() > 0 {
 		var errThinking error
 		thinkingDoc, errThinking = a.applyPreparedExecutorThinking(
-			thinkingDoc, runtimeCfg, req, opts, nativeReq.Payload,
+			ctx, thinkingDoc, runtimeCfg, req, opts, nativeReq.Payload,
 			inputRequested, inputFormat, modelInfo, translatedClaude, updatesChanged,
 		)
 		if errThinking != nil {
