@@ -284,16 +284,29 @@ func TestHandlerPluginExecutorPublishesUsageStreamCodex(t *testing.T) {
 func TestHandlerPluginExecutorSplitResponsesUsageBeforeInterception(t *testing.T) {
 	const pluginID = "test-split-responses-usage"
 	const replacement = "data: " + `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}` + "\n\n"
-	for name, start := range map[string]string{
-		"raw": `{"type":"response.completed",`,
-		"sse": "event: response.completed\r\ndata: " + `{"type":"response.completed",` + "\r\ndata: ",
+	const event = "event: response.completed"
+	const start = `{"type":"response.completed",`
+	const usageStart = `{"service_tier":"default","usage":{"input_to`
+	const usageEnd = `kens":17,"output_tokens":5,"total_tokens":22}}`
+	const data = "data: " + start + `"response":` + usageStart + usageEnd + "}"
+	for name, parts := range map[string][]string{
+		"raw":                 {start + `"response":` + usageStart, usageEnd + "}"},
+		"sse":                 {event + "\r\ndata: " + start + "\r\ndata: " + `"response":` + usageStart, usageEnd + "}"},
+		"nested_before_lf":    {event + "\ndata: " + start + `"response":` + "\ndata: " + usageStart + usageEnd, "\ndata: }\n\n"},
+		"separate_id":         {event, "id: 9", data},
+		"split_id":            {event, "id:", " 9", data},
+		"separate_comment":    {event, ": ping", data},
+		"separate_retry":      {event, "retry: 50", data},
+		"separate_data_lines": {event, "data: " + start, `data: "response":` + usageStart + usageEnd + "}"},
+		"separate_nested":     {event, "data: " + start + `"response":`, "data: " + usageStart + usageEnd, "data: }"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			capture := newCapturePluginExecutorUsagePlugin(pluginID)
 			registerUsagePluginForTest(t, t.Name(), capture)
-			chunks := make(chan coreexecutor.StreamChunk, 2)
-			chunks <- coreexecutor.StreamChunk{Payload: []byte(start + `"response":{"service_tier":"default","usage":{"input_to`)}
-			chunks <- coreexecutor.StreamChunk{Payload: []byte(`kens":17,"output_tokens":5,"total_tokens":22}}}`)}
+			chunks := make(chan coreexecutor.StreamChunk, len(parts))
+			for _, part := range parts {
+				chunks <- coreexecutor.StreamChunk{Payload: []byte(part)}
+			}
 			close(chunks)
 
 			host := &mockPluginUsageHost{streamResult: &coreexecutor.StreamResult{Chunks: chunks}}
@@ -305,13 +318,10 @@ func TestHandlerPluginExecutorSplitResponsesUsageBeforeInterception(t *testing.T
 			h.SetModelRouterHost(host)
 			h.SetPluginHost(&handlerInterceptorTestHost{
 				interceptStreamChunk: func(_ context.Context, req pluginapi.StreamChunkInterceptRequest) pluginapi.StreamChunkInterceptResponse {
-					switch req.ChunkIndex {
-					case 0:
-						return pluginapi.StreamChunkInterceptResponse{DropChunk: true}
-					case 1:
+					if req.ChunkIndex == len(parts)-1 {
 						return pluginapi.StreamChunkInterceptResponse{Body: []byte(replacement)}
 					}
-					return pluginapi.StreamChunkInterceptResponse{}
+					return pluginapi.StreamChunkInterceptResponse{DropChunk: req.ChunkIndex >= 0}
 				},
 			})
 			data, _, errs := h.ExecuteStreamWithAuthManager(t.Context(), "openai-response", "fixture", []byte(`{"model":"fixture","stream":true}`), "")
@@ -329,6 +339,18 @@ func TestHandlerPluginExecutorSplitResponsesUsageBeforeInterception(t *testing.T
 			}
 			capture.assertNoRecord(t)
 		})
+	}
+}
+
+func TestPluginExecutorResponsesUsageIgnoresControlText(t *testing.T) {
+	const example = `data: {"type":"response.done","response":{"usage":{"input_tokens":17,"output_tokens":5,"total_tokens":22}}}` + "\n\n"
+	for _, field := range []string{": ping ", "id: example ", "retry: "} {
+		var u pluginExecutorStreamUsage
+		u.observe("openai-response", []byte("event: response.created\n"+field))
+		u.observe("openai-response", []byte(example))
+		if detail, ok := u.Detail(); ok && detail.TotalTokens != 0 {
+			t.Fatalf("counted an example inside %q: %+v", field, detail)
+		}
 	}
 }
 

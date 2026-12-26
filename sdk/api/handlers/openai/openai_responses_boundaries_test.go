@@ -143,6 +143,39 @@ func TestResponsesSSESplitPluginUsage(t *testing.T) {
 	}
 }
 
+func TestResponsesSSESplitNestedUsage(t *testing.T) {
+	const body = "data: " + `{"type":"response.done","response":` + "\n" +
+		`data: {"status":"completed","output":[],"usage":{"input_tokens":17,"output_tokens":5,"total_tokens":22}}` + "\n" +
+		"data: }\n\n"
+	t.Run("field_in_continuation_string", func(t *testing.T) {
+		frame := "event: response.done\n" + strings.Replace(body, `"output":[],`, `"output":[]`+"\n"+`data: ,"note":"keep data: hello",`, 1)
+		checkResponsesChunkBoundaries(t, "", frame, func(r responsesDeliveryResult) {
+			if r.failed || r.wire != frame || r.total != 22 {
+				t.Fatalf("data field inside a string changed usage: %+v", r)
+			}
+		})
+	})
+	for _, tc := range []struct {
+		name, event, sep string
+		failed           bool
+	}{
+		{"success", "response.done", "\n", false},
+		{"crlf", "response.done", "\r\n", false},
+		{"failure", "response.failed", "\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := "event: " + tc.event + "\n" + body
+			frame := strings.ReplaceAll(wire, "\n", tc.sep)
+			checkResponsesChunkBoundaries(t, "", frame, func(r responsesDeliveryResult) {
+				if r.failed != tc.failed || r.input != 17 || r.output != 5 || r.total != 22 ||
+					(!tc.failed && r.wire != wire) || (tc.failed && !strings.HasPrefix(r.wire, "event: error\n")) {
+					t.Fatalf("nested response usage or delivery changed: %+v", r)
+				}
+			})
+		})
+	}
+}
+
 func TestResponsesSSESplitAfterEmptyMetadata(t *testing.T) {
 	const data = `data: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":17,"output_tokens":5,"total_tokens":22}}}` + "\n\n"
 	for name, frame := range map[string]string{"event": "event: response.completed\n" + data, "data_only": data} {
