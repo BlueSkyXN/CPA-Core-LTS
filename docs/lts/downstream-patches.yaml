@@ -1785,6 +1785,24 @@ patches:
     state: required
     retire_when: Upstream returns a bounded non-secret refresh summary and sanitizes both single and batch failures, with the two regressions passing.
 
+  - id: responses-sse-completed-done-delivery
+    reason: A response.done payload with response.status completed must restore missing tool output and finish delivery without waiting for producer EOF. Preserve the original SSE header and JSON type, authoritative output, and error precedence.
+    introduced_in: 3ad2060047afe8c7e7b73d981c65fc3dd6da1ecd
+    affected_upstream_range: Through v8.1.38 (41c5a7007). Since 2dcb868ce, a response.completed header no longer triggers repair for a completed response.done payload. Matching response.done headers already lacked that handling.
+    files:
+      - sdk/api/handlers/openai/openai_responses_handlers.go
+      - sdk/api/handlers/openai/openai_responses_done_test.go
+      - sdk/api/handlers/openai/openai_responses_handlers_stream_test.go
+    regression_tests:
+      - TestResponsesSSECompletedDoneDelivery
+      - TestResponsesSSEDoneRequiresCompletedStatus
+      - TestResponsesSSEFramerDoesNotPromoteNonTerminalPayloadOnTerminalEvent
+      - TestForwardResponsesStreamRepairsEmptyTerminalOutputFromDoneItems
+      - TestForwardResponsesStreamPreservesResponseFailedEventAndEnvelopeForAllClients
+    upstream_issue_or_pr: router-for-me/CLIProxyAPI@2dcb868ce5579c294e8891db7447e1214d4ee150
+    state: required
+    retire_when: Upstream handles explicitly completed response.done frames for both output recovery and delivery acknowledgment without changing wire types or promoting non-terminal events, and the listed regressions pass without this delta.
+
   - id: responses-stream-error-flat-compatibility
     reason: Existing clients consume top-level code and message in Responses error events. Preserve them additively while accepting nested details and exact sequence numbers.
     introduced_in: d59402803da4e46a2300a4947aba96cd153ab64e
