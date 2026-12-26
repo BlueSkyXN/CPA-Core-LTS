@@ -1856,6 +1856,22 @@ patches:
     state: required
     retire_when: Upstream preserves original direct plugin usage for split, multiline and intercepted Responses events on success and failure, and the listed tests pass without this delta.
 
+  - id: responses-direct-plugin-nested-usage
+    reason: A complete inner JSON object must not close a pending multiline Responses event. Preserve original usage across a split before its newline and when a plugin sends an unterminated event header, control fields and data in separate chunks.
+    introduced_in: cb8b4bfa5ba16acb22d746e9f422422754914a1e
+    affected_upstream_range: Downstream correction to 62d8f0689 on v8.1.38 (41c5a7007). The initial chunk observer could lose counts previously recorded by 581bdbb73 for a nested response object or a separately supplied id or comment.
+    files:
+      - sdk/api/handlers/handlers_plugin_executor_usage.go
+      - sdk/api/handlers/handlers_plugin_executor_usage_test.go
+      - sdk/api/handlers/openai/openai_responses_boundaries_test.go
+    regression_tests:
+      - TestResponsesSSESplitNestedUsage
+      - TestHandlerPluginExecutorSplitResponsesUsageBeforeInterception
+      - TestPluginExecutorResponsesUsageIgnoresControlText
+    upstream_issue_or_pr: downstream-only
+    state: required
+    retire_when: The direct plugin observer retains original usage once across nested multiline JSON and separately supplied event fields without interpreting control text as usage, and all three tests pass without this delta.
+
   - id: responses-stream-error-flat-compatibility
     reason: Existing clients consume top-level code and message in Responses error events. Preserve them additively while accepting nested details and exact sequence numbers.
     introduced_in: d59402803da4e46a2300a4947aba96cd153ab64e
