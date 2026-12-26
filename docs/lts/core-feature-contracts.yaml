@@ -233,6 +233,8 @@ features:
       - internal/usage/query.go
       - sdk/cliproxy/usage/manager.go
       - sdk/cliproxy/usage/request_size.go
+      - sdk/cliproxy/usage/upstream.go
+      - sdk/cliproxy/usage/upstream_lts.go
       - internal/api/handlers/management/usage.go
       - internal/api/handlers/management/usage_contract_test.go
       - internal/api/server_management.go
@@ -248,6 +250,8 @@ features:
       - trace_id
       - client_request_bytes
       - upstream_transport
+      - upstream_origin
+      - upstream_endpoint
       - execution_version
       - request_kind
       - compaction_mode
@@ -337,6 +341,7 @@ features:
       - analytics_version
       - service_tier_version
       - request_size_version
+      - upstream_target_version
       - requestSize
       - Accept-Encoding
       - Content-Encoding
@@ -729,6 +734,8 @@ features:
       - ttfa_ms
       - size_version
       - upstream_transport
+      - upstream_origin
+      - upstream_endpoint
       - upstream_request_bytes
       - auth_index
       - outbound_service_tier

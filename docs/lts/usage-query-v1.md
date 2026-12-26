@@ -157,6 +157,8 @@ Canonical v3 可选 `token_breakdown` 复用 SDK 的 accounting schema 2（`sche
 
 `execution_version: 1` 表示 query 支持以下维度。原有 v3 明细及队列新增可选 `execution` 对象，旧记录保持缺失。查询的 `filter` 直接接受下表字段及已有的 `upstream_transport`，按实际值精确匹配。缺失的计数无法匹配零。
 
+当能力响应同时包含 `upstream_target_version: 1` 时，`filter.upstream_transport` 除了 `http`、`websocket` 还接受 `websocket_relay`。明细可带有 `upstream_origin` 和 `upstream_endpoint`，含义与导出规则见[请求体积与上游目标](usage-request-size.md)。旧实例不发送中继筛选值。
+
 | 字段 | 口径 |
 | --- | --- |
 | `request_kind` | `inference` 为普通请求，`compaction` 来自 Responses 显式 compact 或输入触发项。携带历史检查点的普通续写仍是普通请求。 |
