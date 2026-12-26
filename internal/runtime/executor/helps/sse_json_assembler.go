@@ -659,6 +659,30 @@ func isMoreEvictable(cand rawJSONCandidate, prio int, cur rawJSONCandidate, curP
 	return prio < curPrio
 }
 
+// SSEDataEndsInsideJSONString 用于在校验和转发时区分 JSON 字符串内容与下一行的 SSE 字段。
+func SSEDataEndsInsideJSONString(payload []byte) bool {
+	payload = bytes.TrimSpace(payload)
+	if len(payload) == 0 || (payload[0] != '{' && payload[0] != '[' && payload[0] != '"') {
+		return false
+	}
+	inString := false
+	escaped := false
+	for _, b := range payload {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inString && b == '\\' {
+			escaped = true
+			continue
+		}
+		if b == '"' {
+			inString = !inString
+		}
+	}
+	return inString
+}
+
 // sseJSONLinePayload extracts a JSON object or array fragment from an SSE
 // data line (or raw JSON stream line) while ignoring control lines and [DONE].
 func sseJSONLinePayload(line []byte) []byte {

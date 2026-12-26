@@ -348,7 +348,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		completionOutcome := pluginapi.RequestCompletionSucceeded
 		completionStatus := http.StatusOK
 		var completionErr error
-		var streamUsage helps.StreamUsageBuffer
+		var streamUsage pluginExecutorStreamUsage
 		var terminalDelivered bool
 		var terminalBuf []byte
 		defer func() {
@@ -362,6 +362,9 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 			lifecycle.complete(completionOutcome, completionStatus, completionErr)
 			finalMeasurements := measurementCollector.Finalize()
 			if reporter != nil && !nestedTracker.hasNestedExecution() {
+				if len(streamUsage.pending) > 0 {
+					streamUsage.observeResponseLine(streamUsage.pending)
+				}
 				if len(finalMeasurements) > 0 {
 					streamUsage.ObserveMeasurements(finalMeasurements)
 				}
@@ -418,7 +421,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 				continue
 			}
 			observePluginExecutorStreamTTFT(responseProtocol, reporter, chunk.Payload)
-			observePluginExecutorStreamUsage(responseProtocol, chunk.Payload, &streamUsage)
+			streamUsage.observe(responseProtocol, chunk.Payload)
 			payload := cloneBytes(chunk.Payload)
 			if streamInterceptorsActive {
 				chunkReq := pluginapi.StreamChunkInterceptRequest{
@@ -1109,6 +1112,26 @@ type sseJSONValidationState struct {
 	pending        []byte
 	pendingErr     error
 	prevEndsWithCR bool
+	sentPartial    bool
+	sentDataPrefix int
+}
+
+func normalizeSSELineEndings(chunk []byte, prevEndsWithCR *bool) []byte {
+	if len(chunk) == 0 {
+		return nil
+	}
+	if *prevEndsWithCR {
+		if chunk[0] == '\n' {
+			chunk = chunk[1:]
+		}
+		*prevEndsWithCR = false
+	}
+	if bytes.IndexByte(chunk, '\r') < 0 {
+		return chunk
+	}
+	*prevEndsWithCR = chunk[len(chunk)-1] == '\r'
+	chunk = bytes.ReplaceAll(chunk, []byte("\r\n"), []byte("\n"))
+	return bytes.ReplaceAll(chunk, []byte("\r"), []byte("\n"))
 }
 
 func (s *sseJSONValidationState) AddChunk(chunk []byte) ([]byte, error) {
@@ -1117,26 +1140,22 @@ func (s *sseJSONValidationState) AddChunk(chunk []byte) ([]byte, error) {
 		s.pendingErr = nil
 		return nil, errPending
 	}
+	chunk = normalizeSSELineEndings(chunk, &s.prevEndsWithCR)
 	if len(chunk) == 0 {
 		return nil, nil
 	}
-	if s.prevEndsWithCR {
-		if chunk[0] == '\n' {
-			chunk = chunk[1:]
-		}
-		s.prevEndsWithCR = false
+	// 空 data 字段之后也可能是独立的新事件。只在正文延续时恢复已发送的前缀用于校验。
+	if s.sentDataPrefix > 0 && len(s.pending) == s.sentDataPrefix && startsSSEField(chunk) {
+		s.pending = s.pending[:0]
+		s.sentDataPrefix = 0
 	}
-	if len(chunk) == 0 {
-		return nil, nil
-	}
-	endsWithCR := chunk[len(chunk)-1] == '\r'
-	chunk = bytes.ReplaceAll(chunk, []byte("\r\n"), []byte("\n"))
-	chunk = bytes.ReplaceAll(chunk, []byte("\r"), []byte("\n"))
-	s.prevEndsWithCR = endsWithCR
 	if len(s.pending) > 0 && !bytes.HasSuffix(s.pending, []byte("\n")) && !bytes.HasPrefix(chunk, []byte("\n")) {
 		first := bytes.TrimSpace(bytes.SplitN(chunk, []byte("\n"), 2)[0])
 		if bytes.HasPrefix(first, []byte("data:")) || bytes.HasPrefix(first, []byte("event:")) {
-			s.pending = append(s.pending, '\n')
+			payload, _ := sseJSONValidationDataPayload(s.pending)
+			if !helps.SSEDataEndsInsideJSONString(payload) {
+				s.pending = append(s.pending, '\n')
+			}
 		}
 	}
 	s.pending = append(s.pending, chunk...)
@@ -1157,26 +1176,45 @@ func (s *sseJSONValidationState) AddChunk(chunk []byte) ([]byte, error) {
 			}
 			return nil, errValidate
 		}
-		output = append(output, frame...)
+		output = append(output, frame[s.sentDataPrefix:]...)
+		s.sentDataPrefix = 0
+		s.sentPartial = false
 		copy(s.pending, s.pending[frameEnd:])
 		s.pending = s.pending[:len(s.pending)-frameEnd]
 	}
 
 	if len(bytes.TrimSpace(s.pending)) == 0 {
+		// 已转发的半帧可能只差一个换行。不能把单独到达的分隔符当成空块丢弃。
+		if s.sentPartial {
+			output = append(output, s.pending...)
+		}
 		s.pending = s.pending[:0]
 		return output, nil
 	}
 	payload, found := sseJSONValidationDataPayload(s.pending)
 	payload = bytes.TrimSpace(payload)
 	if !found || len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) || json.Valid(payload) {
-		output = append(output, s.pending...)
+		last := bytes.TrimSpace(s.pending[bytes.LastIndexByte(s.pending, '\n')+1:])
+		if len(last) > 0 && len(last) < len("data:") && bytes.HasPrefix([]byte("data:"), last) {
+			return output, nil
+		}
+		output = append(output, s.pending[s.sentDataPrefix:]...)
+		// 继续校验被切开的多行 data，但不能向下游重复发送字段前缀。
 		s.pending = s.pending[:0]
+		s.sentDataPrefix = 0
+		if bytes.Equal(last, []byte("data:")) {
+			s.pending = append(s.pending, last...)
+			s.sentDataPrefix = len(last)
+		}
+		s.sentPartial = true
 	}
 	return output, nil
 }
 
 func (s *sseJSONValidationState) Finish() error {
 	s.prevEndsWithCR = false
+	s.sentPartial = false
+	s.sentDataPrefix = 0
 	if s.pendingErr != nil {
 		errPending := s.pendingErr
 		s.pendingErr = nil
@@ -1190,6 +1228,20 @@ func (s *sseJSONValidationState) Finish() error {
 	errValidate := validateSSEFrameDataJSON(s.pending)
 	s.pending = nil
 	return errValidate
+}
+
+// 兼容插件把无分隔符的空 data 和下一事件分开发送，字段名本身也可能被切开。
+func startsSSEField(chunk []byte) bool {
+	first := bytes.TrimLeft(chunk, " \t")
+	if len(first) == 0 {
+		return false
+	}
+	for _, field := range []string{"event:", "data:", "id:", "retry:", ":"} {
+		if bytes.HasPrefix(first, []byte(field)) || bytes.HasPrefix([]byte(field), first) {
+			return true
+		}
+	}
+	return false
 }
 
 func sseJSONValidationDataPayload(frame []byte) ([]byte, bool) {

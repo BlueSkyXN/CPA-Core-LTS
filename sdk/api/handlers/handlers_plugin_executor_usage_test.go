@@ -281,6 +281,57 @@ func TestHandlerPluginExecutorPublishesUsageStreamCodex(t *testing.T) {
 	}
 }
 
+func TestHandlerPluginExecutorSplitResponsesUsageBeforeInterception(t *testing.T) {
+	const pluginID = "test-split-responses-usage"
+	const replacement = "data: " + `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}` + "\n\n"
+	for name, start := range map[string]string{
+		"raw": `{"type":"response.completed",`,
+		"sse": "event: response.completed\r\ndata: " + `{"type":"response.completed",` + "\r\ndata: ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			capture := newCapturePluginExecutorUsagePlugin(pluginID)
+			registerUsagePluginForTest(t, t.Name(), capture)
+			chunks := make(chan coreexecutor.StreamChunk, 2)
+			chunks <- coreexecutor.StreamChunk{Payload: []byte(start + `"response":{"service_tier":"default","usage":{"input_to`)}
+			chunks <- coreexecutor.StreamChunk{Payload: []byte(`kens":17,"output_tokens":5,"total_tokens":22}}}`)}
+			close(chunks)
+
+			host := &mockPluginUsageHost{streamResult: &coreexecutor.StreamResult{Chunks: chunks}}
+			host.hasRouters = true
+			host.route = func(context.Context, pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+				return pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetExecutor, Target: pluginID}, true
+			}
+			h := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+			h.SetModelRouterHost(host)
+			h.SetPluginHost(&handlerInterceptorTestHost{
+				interceptStreamChunk: func(_ context.Context, req pluginapi.StreamChunkInterceptRequest) pluginapi.StreamChunkInterceptResponse {
+					switch req.ChunkIndex {
+					case 0:
+						return pluginapi.StreamChunkInterceptResponse{DropChunk: true}
+					case 1:
+						return pluginapi.StreamChunkInterceptResponse{Body: []byte(replacement)}
+					}
+					return pluginapi.StreamChunkInterceptResponse{}
+				},
+			})
+			data, _, errs := h.ExecuteStreamWithAuthManager(t.Context(), "openai-response", "fixture", []byte(`{"model":"fixture","stream":true}`), "")
+			var wire []byte
+			for chunk := range data {
+				wire = append(wire, chunk...)
+			}
+			for errMsg := range errs {
+				t.Fatalf("stream error: %v", errMsg)
+			}
+			record := capture.waitRecord(t)
+			if string(wire) != replacement || record.Failed || record.ResponseServiceTier != "default" ||
+				record.Detail.InputTokens != 17 || record.Detail.OutputTokens != 5 || record.Detail.TotalTokens != 22 {
+				t.Fatalf("wire=%q failed=%t tier=%q usage=%+v", wire, record.Failed, record.ResponseServiceTier, record.Detail)
+			}
+			capture.assertNoRecord(t)
+		})
+	}
+}
+
 func TestHandlerPluginExecutorPublishesUsageNonStreamClaude(t *testing.T) {
 	targetPluginID := "custom-claude-plugin"
 	plugin := newCapturePluginExecutorUsagePlugin(targetPluginID)

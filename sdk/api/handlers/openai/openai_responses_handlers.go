@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
@@ -518,13 +519,12 @@ func responsesSSEErrorEvent(eventType string) bool {
 	}
 }
 
+var responsesSSETerminalEvents = []string{
+	"response.completed", "response.incomplete", "response.failed", "response.done", "response.error", "error",
+}
+
 func responsesSSETerminalEvent(eventType string) bool {
-	switch eventType {
-	case "response.completed", "response.incomplete", "response.failed", "response.done", "response.error", "error":
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(responsesSSETerminalEvents, eventType)
 }
 
 func responsesSSETypeDenotesError(eventType string) bool {
@@ -748,6 +748,16 @@ func responsesSSECanEmitWithoutDelimiter(chunk []byte) bool {
 		!responsesSSEHasField(trimmed, []byte("event:")) || !responsesSSEHasField(trimmed, []byte("data:")) {
 		return false
 	}
+	// data 可以先于 event 到达。等末行的终态名称收全，避免在 response.failed 中途按成功交付。
+	last := bytes.TrimSpace(chunk[bytes.LastIndexByte(chunk, '\n')+1:])
+	if value, ok := bytes.CutPrefix(last, []byte("event:")); ok {
+		name := strings.TrimSpace(string(value))
+		for _, terminal := range responsesSSETerminalEvents {
+			if len(name) < len(terminal) && strings.HasPrefix(terminal, name) {
+				return false
+			}
+		}
+	}
 	return responsesSSEDataLinesValid(trimmed)
 }
 
@@ -818,40 +828,24 @@ func responsesSSENeedsLineBreak(pending, chunk []byte) bool {
 	if chunk[0] == '\n' || chunk[0] == '\r' {
 		return false
 	}
+	// 字段名与冒号可以分属两块。此处插入换行会把 event: 的值误作注释。
+	if chunk[0] == ':' {
+		lastLine := pending[bytes.LastIndexByte(pending, '\n')+1:]
+		if _, _, partial := responsesSSEChunkField(bytes.TrimSpace(lastLine)); partial {
+			return false
+		}
+	}
 	trimmed := bytes.TrimLeft(chunk, " \t")
 	if len(trimmed) == 0 {
 		return false
 	}
 	for _, prefix := range [][]byte{[]byte("data:"), []byte("event:"), []byte("id:"), []byte("retry:"), []byte(":")} {
 		if bytes.HasPrefix(trimmed, prefix) {
-			return !responsesSSEDataEndsInsideJSONString(pending)
+			payload, _ := responsesSSEDataPayload(pending)
+			return !helps.SSEDataEndsInsideJSONString(payload)
 		}
 	}
 	return false
-}
-
-func responsesSSEDataEndsInsideJSONString(chunk []byte) bool {
-	payload, found := responsesSSEDataPayload(chunk)
-	payload = bytes.TrimSpace(payload)
-	if !found || len(payload) == 0 || (payload[0] != '{' && payload[0] != '[' && payload[0] != '"') {
-		return false
-	}
-	inString := false
-	escaped := false
-	for _, b := range payload {
-		if escaped {
-			escaped = false
-			continue
-		}
-		if inString && b == '\\' {
-			escaped = true
-			continue
-		}
-		if b == '"' {
-			inString = !inString
-		}
-	}
-	return inString
 }
 
 // OpenAIResponsesAPIHandler contains the handlers for OpenAIResponses API endpoints.
