@@ -111,6 +111,7 @@ type QueryCapabilities struct {
 	MaxAnalyticsRows int      `json:"max_analytics_rows"`
 	// RequestSizeVersion advertises the detail size-field contract.
 	RequestSizeVersion          uint32 `json:"request_size_version"`
+	UpstreamTargetVersion       int    `json:"upstream_target_version"`
 	CacheObservationVersion     int    `json:"cache_observation_version"`
 	ReasoningObservationVersion int    `json:"reasoning_observation_version"`
 	ExportVersion               int    `json:"export_version"`
@@ -155,7 +156,8 @@ func (s *RequestStatistics) QueryCapabilities() QueryCapabilities {
 		NowMS: time.Now().UnixMilli(), Models: models, MaxPageSize: MaxQueryPageSize,
 		AnalyticsVersion: AnalyticsVersion, MaxAnalyticsRows: MaxAnalyticsRows,
 		ExecutionVersion: 1, RequestSizeVersion: coreusage.RequestSizeVersionV1, CacheObservationVersion: 1, ReasoningObservationVersion: 1,
-		ExportVersion: QueryExportVersion, MaxExportPageSize: MaxQueryExportPageSize,
+		UpstreamTargetVersion: 1,
+		ExportVersion:         QueryExportVersion, MaxExportPageSize: MaxQueryExportPageSize,
 	}
 }
 
@@ -390,7 +392,7 @@ func validateQuery(q *QueryRequest) (*time.Location, error) {
 	f := q.Filter
 	if f.RequestKind != nil && *f.RequestKind != "" && *f.RequestKind != "compaction" && *f.RequestKind != "inference" ||
 		f.ClientTransport != nil && *f.ClientTransport != "" && *f.ClientTransport != "http" && *f.ClientTransport != "sse" && *f.ClientTransport != "websocket" ||
-		f.UpstreamTransport != nil && *f.UpstreamTransport != "" && *f.UpstreamTransport != "http" && *f.UpstreamTransport != "websocket" ||
+		f.UpstreamTransport != nil && *f.UpstreamTransport != coreusage.CanonicalUpstreamTransport(*f.UpstreamTransport) ||
 		f.CompactionMode != nil && *f.CompactionMode != "" && *f.CompactionMode != "native" && *f.CompactionMode != "cpa" ||
 		f.SummaryModel != nil && len(*f.SummaryModel) > 256 {
 		return nil, ErrQueryInvalid

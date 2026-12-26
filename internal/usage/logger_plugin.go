@@ -134,6 +134,8 @@ type RequestDetail struct {
 	AccountID            string                    `json:"account_id,omitempty"`
 	Alias                string                    `json:"alias,omitempty"`
 	UpstreamModel        string                    `json:"upstream_model,omitempty"`
+	UpstreamOrigin       string                    `json:"upstream_origin,omitempty"`
+	UpstreamEndpoint     string                    `json:"upstream_endpoint,omitempty"`
 	ReasoningEffort      string                    `json:"reasoning_effort,omitempty"`
 	ServiceTier          string                    `json:"service_tier,omitempty"`
 	RequestServiceTier   string                    `json:"request_service_tier,omitempty"`
@@ -694,8 +696,8 @@ func (s *RequestStatistics) Record(ctx context.Context, record coreusage.Record)
 	if record.ReasoningObservation.Valid(requestDetail.ReasoningEffort, detail.ReasoningTokens) {
 		requestDetail.ReasoningObservation = record.ReasoningObservation.Clone()
 	}
-	requestDetail.setRequestSize(record.Size.Canonical())
-	requestDetail = normaliseRequestSizeFields(requestDetail)
+	requestDetail.setUpstreamDetails(record.UpstreamTarget, record.Size)
+	requestDetail.TraceID = normaliseTraceID(requestDetail.TraceID)
 	if record.TimingVersion == usageTimingVersion {
 		requestDetail.TimingVersion = usageTimingVersion
 		requestDetail.timingFieldsPresent |= timingVersionPresent
@@ -1140,7 +1142,10 @@ func normaliseServiceTierAliases(detail RequestDetail) RequestDetail {
 
 const maxTraceIDLength = 64
 
-func (d *RequestDetail) setRequestSize(size coreusage.RequestSize) {
+func (d *RequestDetail) setUpstreamDetails(target coreusage.UpstreamTarget, size coreusage.RequestSize) {
+	target, size = coreusage.CanonicalUpstreamDetails(target, size)
+	d.UpstreamOrigin = target.UpstreamOrigin
+	d.UpstreamEndpoint = target.UpstreamEndpoint
 	d.SizeVersion = size.Version
 	d.ClientRequestBytes = size.ClientRequestBytes
 	d.ClientRequestEncoding = size.ClientRequestEncoding
@@ -1164,19 +1169,24 @@ func (d RequestDetail) requestSize() coreusage.RequestSize {
 	}
 }
 
-// normaliseRequestSizeFields keeps size metadata diagnostic-only: details
-// with an unknown size contract drop the size fields instead of failing the
-// import, and a trace ID that cannot be a request ID is cleared.
+func normaliseTraceID(id string) string {
+	id = strings.TrimSpace(id)
+	if len(id) > maxTraceIDLength || strings.ContainsAny(id, "/\\") {
+		return ""
+	}
+	return id
+}
+
 func normaliseRequestSizeFields(detail RequestDetail) RequestDetail {
-	detail.TraceID = strings.TrimSpace(detail.TraceID)
-	if len(detail.TraceID) > maxTraceIDLength || strings.ContainsAny(detail.TraceID, "/\\") {
-		detail.TraceID = ""
+	detail.TraceID = normaliseTraceID(detail.TraceID)
+	var size coreusage.RequestSize
+	if detail.SizeVersion == coreusage.RequestSizeVersionV1 {
+		size = detail.requestSize()
 	}
-	if detail.SizeVersion != coreusage.RequestSizeVersionV1 {
-		detail.setRequestSize(coreusage.RequestSize{})
-		return detail
-	}
-	detail.setRequestSize(detail.requestSize().Canonical())
+	detail.setUpstreamDetails(coreusage.UpstreamTarget{
+		UpstreamOrigin: detail.UpstreamOrigin, UpstreamEndpoint: detail.UpstreamEndpoint,
+		UpstreamTransport: detail.UpstreamTransport,
+	}, size)
 	return detail
 }
 

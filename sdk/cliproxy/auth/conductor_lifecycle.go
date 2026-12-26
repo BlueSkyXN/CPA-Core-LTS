@@ -738,10 +738,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 				if auth.LastError == nil && existing.LastError != nil {
 					auth.LastError = cloneError(existing.LastError)
 				}
-				observation := mergeQuotaObservation(auth.Quota, existing.Quota)
-				auth.Quota = existing.Quota.Clone()
-				auth.Quota.ObservedAt = observation.ObservedAt
-				auth.Quota.Signals = observation.Signals
+				copyCooldownFields(&auth.Quota, existing.Quota)
 				auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 				auth.forceCooldownUntil = existing.forceCooldownUntil
 				auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
@@ -901,11 +898,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 						auth.NextRetryAfter = auth.credentialRetryAfter
 					}
 				}
-				// Preserve cooldown fields; keep the newest observation snapshot.
-				observation := mergeQuotaObservation(auth.Quota, existing.Quota)
-				auth.Quota = existing.Quota.Clone()
-				auth.Quota.ObservedAt = observation.ObservedAt
-				auth.Quota.Signals = observation.Signals
+				// Passive quota observations are reconciled separately for the same account.
+				copyCooldownFields(&auth.Quota, existing.Quota)
 				auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 				auth.forceCooldownUntil = existing.forceCooldownUntil
 				auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
@@ -992,6 +986,13 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		// rejected-token/renewal bookkeeping carries over (upstream shape).
 		applyPreservedRejectedTokens(existing, auth, mode == updateModeRefresh)
 		applyPreservedRenewalState(existing, auth, mode, now)
+	}
+	if sameQuotaObservationAccount(existing, auth) {
+		observation := mergeQuotaObservation(existing.Quota.Clone(), auth.Quota)
+		if !observation.ObservedAt.IsZero() {
+			auth.Quota.ObservedAt = observation.ObservedAt
+			auth.Quota.Signals = observation.Signals
+		}
 	}
 	auth.UpdatedAt = now
 	cooldownStateChanged = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) || cooldownStateChanged

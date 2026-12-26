@@ -1179,7 +1179,7 @@ func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, au
 	if errPrepare != nil {
 		return coreexecutor.Response{}, nil, errPrepare
 	}
-	pluginReq := buildExecutorRequestForCall(a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
+	pluginReq := buildExecutorRequestForCall(ctx, a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
 	ctx = a.bindCopilotExecution(ctx, auth, prepared, &pluginReq)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
@@ -1205,7 +1205,7 @@ func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, au
 	var partial executorPartialUsage
 	if reporter != nil {
 		reporter.StartResponseTiming()
-		ctx = helps.WithUsageReporter(ctx, reporter)
+		ctx = withExecutorUsage(ctx, &pluginReq, reporter)
 		ctx = context.WithValue(ctx, partialUsageContextKey{}, &partial)
 	}
 	ctx = withPluginDiagnostics(ctx, a.pluginID, pluginReq.Payload)
@@ -1315,7 +1315,7 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 	if errPrepare != nil {
 		return nil, nil, errPrepare
 	}
-	pluginReq := buildExecutorRequestForCall(a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
+	pluginReq := buildExecutorRequestForCall(ctx, a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
 	ctx = a.bindCopilotExecution(ctx, auth, prepared, &pluginReq)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
@@ -1356,7 +1356,7 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 	if reporter != nil {
 		reporter.EnableSemanticTiming(prepared.outputFormat.String())
 		reporter.StartResponseTiming()
-		streamCtx = helps.WithUsageReporter(streamCtx, reporter)
+		streamCtx = withExecutorUsage(streamCtx, &pluginReq, reporter)
 		// Isolate per-stream measurements so async streamBridge callbacks record
 		// accepted emit/close measurements before any failure or post-terminal abort.
 		streamCtx, streamCollector = helps.WithPluginUsageMeasurementCollector(streamCtx)
@@ -1521,7 +1521,11 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 	if errPrepare != nil {
 		return coreexecutor.Response{}, errPrepare
 	}
-	pluginReq := buildExecutorRequestForCall(a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
+	var countTarget usage.UpstreamObserver
+	if a.homeAuthProvider != "" {
+		ctx = countTarget.WithContext(ctx)
+	}
+	pluginReq := buildExecutorRequestForCall(ctx, a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
 	ctx = a.bindCopilotExecution(ctx, auth, prepared, &pluginReq)
 	if !a.executionAdmitted(ctx, pluginReq) {
 		if errReady := a.ensureReady(ctx, pluginReq); errReady != nil {
@@ -1555,7 +1559,11 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 			switch clienterror.HTTPStatusFromError(errCountTokens) {
 			case http.StatusUnauthorized, http.StatusTooManyRequests:
 				usageCtx := usage.WithGenerate(ctx, false)
-				a.newUsageReporter(usageCtx, auth, req.Model).PublishFailure(usageCtx, errCountTokens)
+				reporter := a.newUsageReporter(usageCtx, auth, req.Model)
+				if reporter != nil {
+					reporter.Upstream = &countTarget
+					reporter.PublishFailure(usageCtx, errCountTokens)
+				}
 			}
 		}
 		return coreexecutor.Response{}, a.homeLocalExecutorError(ctx, errCountTokens)
@@ -1657,9 +1665,12 @@ func (a *executorAdapter) HttpRequest(ctx context.Context, auth *coreauth.Auth, 
 }
 
 func buildExecutorRequest(host *Host, provider string, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) pluginapi.ExecutorRequest {
-	return buildExecutorRequestForCall(host, provider, auth, req, opts, false)
+	return buildExecutorRequestForCall(context.Background(), host, provider, auth, req, opts, false)
 }
-func buildExecutorRequestForCall(host *Host, provider string, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options, binary bool) pluginapi.ExecutorRequest {
+
+func buildExecutorRequestForCall(ctx context.Context, host *Host, provider string, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options, binary bool) pluginapi.ExecutorRequest {
+	client := host.newHTTPClientWithProxy(auth, opts.ProxyURL, provider)
+	client.upstream = usage.UpstreamObserverFromContext(ctx)
 	metadata := copilotPluginRouteMetadata(mergeExecutorMetadata(req.Metadata, opts.Metadata))
 	return pluginapi.ExecutorRequest{
 		RequestID:          executorMetadataID(metadata, coreexecutor.RequestIDMetadataKey),
@@ -1682,7 +1693,7 @@ func buildExecutorRequestForCall(host *Host, provider string, auth *coreauth.Aut
 		StorageJSON:        storageJSONFromAuth(auth),
 		AuthMetadata:       cloneAnyMap(authMetadata(auth)),
 		AuthAttributes:     authAttributes(auth),
-		HTTPClient:         host.newHTTPClientWithProxy(auth, opts.ProxyURL, provider),
+		HTTPClient:         client,
 	}
 }
 

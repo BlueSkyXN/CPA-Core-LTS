@@ -143,6 +143,7 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 			dispatched: true,
 		}
 		attempt.reporter.StartResponseTiming()
+		attempt.reporter.Upstream.ObserveWebsocket(upstreamURL)
 		upstream, response, errDial := dialer.DialContext(ctx, upstreamURL, request.Header)
 		if response != nil {
 			attempt.statusCode = response.StatusCode
@@ -191,7 +192,7 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 			if len(diagnosticBody) == 0 {
 				diagnosticBody = []byte(errDial.Error())
 			}
-			h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", selectionModel, diagnosticBody)
+			h.authManager.ReportHomeUnauthorized(liveResponseContext(ctx, handshakeResponse, upstreamURL), selected, "codex", selectionModel, diagnosticBody)
 			log.WithField("status", status).Warnf("codex realtime websocket upstream handshake failed: %s", logging.SafeDiagnosticForLog(string(diagnosticBody)))
 		}
 		helps.RecordAPIWebsocketError(ctx, helpConfig, "dial", errDial)

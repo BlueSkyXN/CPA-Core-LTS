@@ -283,6 +283,8 @@ func validateUsageImportRawShape(data []byte, version int) error {
 					"account_id",
 					"alias",
 					"upstream_model",
+					"upstream_origin",
+					"upstream_endpoint",
 					"reasoning_effort",
 					"service_tier",
 					"request_service_tier",
