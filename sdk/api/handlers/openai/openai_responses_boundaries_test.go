@@ -271,6 +271,53 @@ func TestResponsesSSEExactErrorEvent(t *testing.T) {
 	}
 }
 
+func TestResponsesSSEClientDecodesOnlyStreamStartBOM(t *testing.T) {
+	const bom = "\ufeff"
+	const sample = `data: {"type":"response.completed","response":{"id":"sample","status":"completed","usage":{"input_tokens":17,"output_tokens":5,"total_tokens":22}}}`
+	const answer = `data: {"type":"response.completed","response":{"id":"actual","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ANSWER"}]}],"usage":{"input_tokens":13,"output_tokens":6,"total_tokens":19}}}`
+	for name, sep := range map[string]string{"lf": "\n", "crlf": "\r\n", "cr": "\r"} {
+		t.Run(name, func(t *testing.T) {
+			run := responsesBoundaryRunner(t, "")
+			for _, tc := range []struct {
+				name, prefix, field string
+				fail                bool
+			}{
+				{"initial_bom", "", "", false},
+				{"one_blank", sep, sample + sep + sep, false},
+				{"several_blanks", sep + sep + sep, sample + sep + sep, false},
+				{"bom_then_blank", bom + sep, sample + sep + sep, false},
+				{"double_bom", bom, sample + sep + sep, false},
+				{"comment", ":" + sep + sep, sample + sep + sep, false},
+				{"id", "id: record" + sep + sep, sample + sep + sep, false},
+				{"filtered", "event: response.metadata" + sep + "data: {}" + sep + sep, sample + sep + sep, false},
+				{"unknown_event", sep, "event: response.failed" + sep, false},
+				{"real_failure", sep, sample + sep + sep + "event: response.failed" + sep, true},
+			} {
+				tail := tc.field + answer + sep + sep
+				for _, parts := range [][]string{{tc.prefix + bom + tail}, {tc.prefix, bom[:1], bom[1:2], bom[2:] + tail}} {
+					got := run(tc.name, parts...)
+					// 按 SSE 客户端的顺序，先对整个 HTTP 响应去掉一次 BOM，再按物理行认字段。
+					wire := strings.TrimPrefix(got.wire, bom)
+					wire = strings.ReplaceAll(strings.ReplaceAll(wire, "\r\n", "\n"), "\r", "\n")
+					var fields []string
+					for line := range strings.SplitSeq(wire, "\n") {
+						if strings.HasPrefix(line, "data:") || strings.HasPrefix(line, "event:") {
+							fields = append(fields, line)
+						}
+					}
+					ok := len(fields) == 1 && fields[0] == answer
+					if tc.fail {
+						ok = len(fields) == 2 && fields[0] == "event: error" && strings.Contains(fields[1], `"type":"error"`)
+					}
+					if !ok || got.failed != tc.fail || got.input != 13 || got.output != 6 || got.total != 19 {
+						t.Errorf("%s (%d chunks): fields=%q, failed=%t, usage=%d/%d/%d", tc.name, len(parts), fields, got.failed, got.input, got.output, got.total)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestResponsesSSEIgnoresUnknownFieldWithJSONValue(t *testing.T) {
 	// 没有 data 字段的行即使整行也是合法 JSON，仍不能当作 SSE 的用量。
 	const note = `{"type":"response.completed","response":{"usage":{"input_tokens":17,"output_tokens":5,"total_tokens":22}}}`

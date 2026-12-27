@@ -1183,6 +1183,16 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	}
 	framer := &responsesSSEFramer{failureEvent: failureEvent, isCodexClient: isCodexClient, plaintextTools: plaintextTools, canComplete: func() bool { return usage.StreamDeliverySupported(cliCtx) }}
 	var initialOutput bytes.Buffer
+	writeInitialOutput := func() error {
+		chunk := initialOutput.Bytes()
+		// 输入端已经处理过流首 BOM。过滤空行或私有事件后，若字段名中的 U+FEFF
+		// 恰好变成响应首字符，保留一个空行，避免客户端再次去掉它并误读 data 或 event。
+		const bom = "\ufeff"
+		if rest, ok := bytes.CutPrefix(chunk, []byte(bom)); ok && !bytes.HasPrefix(rest, []byte(bom)) && c.Writer.Size() <= 0 {
+			chunk = append([]byte{'\n'}, chunk...)
+		}
+		return writeResponsesSSEChunk(c.Writer, chunk)
+	}
 
 	// Peek at the first complete SSE data frame.
 	for {
@@ -1203,7 +1213,7 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 				safeErrMsg := sanitizeResponsesStreamErrorMessage(errMsg)
 				commitSSE()
 				if initialOutput.Len() > 0 {
-					if errWrite := writeResponsesSSEChunk(c.Writer, initialOutput.Bytes()); errWrite != nil {
+					if errWrite := writeInitialOutput(); errWrite != nil {
 						cliCancel(errWrite)
 						return
 					}
@@ -1254,7 +1264,7 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 					stopWaitKeepAlive()
 					commitSSE()
 					if initialOutput.Len() > 0 {
-						if errWrite := writeResponsesSSEChunk(c.Writer, initialOutput.Bytes()); errWrite != nil {
+						if errWrite := writeInitialOutput(); errWrite != nil {
 							cliCancel(errWrite)
 							return
 						}
@@ -1297,7 +1307,7 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 			stopKeepAlive()
 			stopWaitKeepAlive()
 			commitSSE()
-			if errWrite := writeResponsesSSEChunk(c.Writer, initialOutput.Bytes()); errWrite != nil {
+			if errWrite := writeInitialOutput(); errWrite != nil {
 				cliCancel(errWrite)
 				return
 			}
