@@ -835,6 +835,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				streamUsage.OK = true
 				if bufferLimitExceeded {
 					reporter.PublishFailureWithDetail(ctx, usageDetail, bufferLimitErr)
+				} else if nativeResponses && !isIncompleteEvent && !cliproxyexecutor.DownstreamWebsocket(ctx) && codexResponsesCompletionHasError(completedData) {
+					// HTTP 交付层已将正文中的明确错误判为失败。只同步统计结果，保留原用量和交付路径。
+					reporter.PublishFailureWithDetail(ctx, usageDetail)
 				} else {
 					reporter.Publish(ctx, usageDetail)
 				}
@@ -912,6 +915,17 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		Chunks:   out,
 		Metadata: codexAbnormalReasoningRetryStreamMetadata(streamUsage, streamFinalizer),
 	}, nil
+}
+
+// 与 responsesSSEPayloadHasErrorForEvent 对完成帧的显式错误判断一致。
+func codexResponsesCompletionHasError(payload []byte) bool {
+	var fields [2]ojson.Result
+	for _, field := range ojson.GetManyBytesNoCopy(fields[:0], payload, "error", "response.error") {
+		if field.Exists() && field.Type != ojson.Null {
+			return true
+		}
+	}
+	return false
 }
 
 func codexEmptyDataField(line []byte) bool {

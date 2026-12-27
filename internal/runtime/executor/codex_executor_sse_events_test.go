@@ -13,8 +13,10 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
@@ -104,6 +106,59 @@ func TestCodexResponsesTerminalFieldsAndUsage(t *testing.T) {
 				t.Fatalf("empty error event consumed next data: %q", wire.String())
 			}
 		})
+	}
+}
+
+func TestCodexResponsesTerminalUsageHonorsExplicitBodyError(t *testing.T) {
+	const failure = `"error":{"code":"fixture_error","message":"fixture"},`
+	const noError = `"error":null,`
+	for _, kind := range []string{"response.completed", "response.done"} {
+		for _, tc := range []struct {
+			name, outer, nested string
+			failed              bool
+		}{
+			{"absent", "", "", false},
+			{"null", noError, noError, false},
+			{"metadata", "", `"metadata":{"error":{"code":"fixture_error"}},`, false},
+			{"nested", "", failure, true},
+			{"outer", failure, "", true},
+			{"nested_with_outer_null", noError, failure, true},
+			{"outer_with_nested_null", failure, noError, true},
+		} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				body := fmt.Sprintf(`{"type":%q,%s"response":{"id":"answer","status":"completed",%s"output":[],"usage":{"input_tokens":13,"output_tokens":6,"total_tokens":19}}}`, kind, tc.outer, tc.nested)
+				stream := "event: " + kind + "\ndata: " + body + "\n\n"
+				ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", codexAllocationTransport{stream: stream})
+				var records []usage.Record
+				ctx = helps.WithExecutionUsageSink(ctx, func(rec usage.Record) { records = append(records, rec) })
+				auth := &cliproxyauth.Auth{ID: "fixture-auth", Provider: "codex"}
+				req := cliproxyexecutor.Request{Model: "fixture", Payload: []byte(`{"model":"fixture","input":"hello"}`)}
+				result, err := NewCodexExecutor(&config.Config{}).ExecuteStream(ctx, auth, req, cliproxyexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAIResponse})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var wire strings.Builder
+				for chunk := range result.Chunks {
+					if chunk.Err != nil {
+						t.Fatal(chunk.Err)
+					}
+					wire.Write(chunk.Payload)
+				}
+				if strings.Count(wire.String(), `"id":"answer"`) != 1 || (tc.failed && !strings.Contains(wire.String(), `"code":"fixture_error"`)) {
+					t.Fatalf("unexpected terminal payload %q", wire.String())
+				}
+				if len(records) != 1 {
+					t.Fatalf("published %d usage records", len(records))
+				}
+				rec := records[0]
+				if rec.Provider != "codex" || rec.Model != req.Model || rec.AuthID != auth.ID || rec.AuthIndex != auth.EnsureIndex() {
+					t.Fatal("unexpected usage attribution")
+				}
+				if rec.Failed != tc.failed || rec.Detail.InputTokens != 13 || rec.Detail.OutputTokens != 6 || rec.Detail.TotalTokens != 19 {
+					t.Fatalf("failed=%t, tokens=%d/%d/%d", rec.Failed, rec.Detail.InputTokens, rec.Detail.OutputTokens, rec.Detail.TotalTokens)
+				}
+			})
+		}
 	}
 }
 
