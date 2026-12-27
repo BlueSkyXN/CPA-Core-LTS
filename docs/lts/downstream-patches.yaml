@@ -1970,6 +1970,21 @@ patches:
     state: required
     retire_when: Native Codex HTTP Responses usage agrees with the client on explicit error fields in both completion types, ignores absent and null errors, preserves token counts and attribution, and the listed tests pass without this delta.
 
+  - id: codex-responses-failed-stream-reported-usage
+    reason: After sending native HTTP Responses data, Codex discarded the token counts reported by a response.failed event. Retain its validated consumption in the original failed attempt, including explicit zeros, without changing the error or publishing another record.
+    introduced_in: d0bdcd2d8f5b671e1c6768c00c4829870e587cb8
+    affected_upstream_range: Through v8.1.38 (41c5a7007). Reproduced on LTS 0.2.25, 0.2.26 and 017dd19eb. Non-streaming HTTP already preserves the reported failure usage.
+    files:
+      - internal/runtime/executor/codex_executor_stream.go
+      - internal/runtime/executor/codex_executor_sse_events_test.go
+    regression_tests:
+      - TestCodexResponsesFailedStreamRetainsReportedUsage
+      - TestCodexResponsesTerminalUsageHonorsExplicitBodyError
+      - TestCodexResponsesTerminalFieldsAndUsage
+    upstream_issue_or_pr: downstream-only
+    state: required
+    retire_when: Native HTTP streams preserve explicit failure token counts and attribution once after output, leave missing usage and bootstrap retries unchanged, and the listed regressions pass without this delta.
+
   - id: responses-stream-error-flat-compatibility
     reason: Existing clients consume top-level code and message in Responses error events. Preserve them additively while accepting nested details and exact sequence numbers.
     introduced_in: d59402803da4e46a2300a4947aba96cd153ab64e
