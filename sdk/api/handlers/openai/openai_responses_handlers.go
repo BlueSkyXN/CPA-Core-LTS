@@ -511,12 +511,7 @@ func (f *responsesSSEFramer) repairErrorPayload(payload []byte) []byte {
 }
 
 func responsesSSEErrorEvent(eventType string) bool {
-	switch eventType {
-	case "response.failed", "response.error", "error":
-		return true
-	default:
-		return false
-	}
+	return helps.ResponsesSSEErrorEvent(eventType)
 }
 
 var responsesSSETerminalEvents = []string{
@@ -570,22 +565,7 @@ func responsesSSEPayloadHasErrorForEvent(streamEvent string, payload []byte) boo
 }
 
 func responsesSSEDataPayload(frame []byte) ([]byte, bool) {
-	var payload []byte
-	found := false
-	for _, line := range bytes.Split(frame, []byte("\n")) {
-		line = bytes.TrimRight(line, "\r")
-		trimmed := bytes.TrimSpace(line)
-		if !bytes.HasPrefix(trimmed, []byte("data:")) {
-			continue
-		}
-		data := bytes.TrimSpace(trimmed[len("data:"):])
-		if found {
-			payload = append(payload, '\n')
-		}
-		payload = append(payload, data...)
-		found = true
-	}
-	return payload, found
+	return helps.ResponsesSSEData(frame)
 }
 
 func responsesSSERecoverJSONFrame(frame []byte, syntheticBreaks []int) []byte {
@@ -659,8 +639,7 @@ func responsesSSEFrameWithData(frame, payload []byte) []byte {
 	var out bytes.Buffer
 	for _, line := range bytes.Split(frame, []byte("\n")) {
 		line = bytes.TrimRight(line, "\r")
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) == 0 || bytes.HasPrefix(trimmed, []byte("data:")) {
+		if len(line) == 0 || bytes.Equal(line, []byte("data")) || bytes.HasPrefix(line, []byte("data:")) {
 			continue
 		}
 		out.Write(line)
@@ -684,8 +663,7 @@ func responsesSSEFrameWithEvent(frame []byte, eventName string) []byte {
 	}
 	for _, line := range bytes.Split(frame, []byte("\n")) {
 		line = bytes.TrimRight(line, "\r")
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) == 0 || bytes.HasPrefix(trimmed, []byte("event:")) {
+		if len(line) == 0 || bytes.Equal(line, []byte("event")) || bytes.HasPrefix(line, []byte("event:")) {
 			continue
 		}
 		out.Write(line)
@@ -800,13 +778,14 @@ func responsesSSEStartsNewDataFrame(pending, chunk []byte) bool {
 }
 
 func responsesSSEEventName(frame []byte) string {
-	for _, line := range bytes.Split(frame, []byte("\n")) {
-		trimmed := bytes.TrimSpace(bytes.TrimRight(line, "\r"))
-		if bytes.HasPrefix(trimmed, []byte("event:")) {
-			return strings.TrimSpace(string(trimmed[len("event:"):]))
+	// 同一事件可以多次设置 event，空行之前最后一个字段生效。
+	var name string
+	for line := range bytes.SplitSeq(frame, []byte("\n")) {
+		if value, ok := helps.ResponsesSSEEventField(line); ok {
+			name = value
 		}
 	}
-	return ""
+	return name
 }
 
 func responsesSSEDataLinesValid(chunk []byte) bool {

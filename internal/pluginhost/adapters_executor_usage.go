@@ -86,16 +86,24 @@ func (u *formalPluginStreamUsage) observeMeasurements(items []pluginapi.UsageMea
 	}
 }
 
+func (u *formalPluginStreamUsage) markFirstByte() {
+	if u.reporter != nil && !u.sawPayload {
+		u.reporter.MarkFirstResponseByte()
+		u.sawPayload = true
+	}
+}
+
+func (u *formalPluginStreamUsage) observeTiming(payload []byte) {
+	u.reporter.ObserveTimingPayload(u.format.String(), payload)
+	helps.ObservePluginExecutorStreamTTFT(u.format.String(), u.reporter, payload)
+}
+
 func (u *formalPluginStreamUsage) observe(payload []byte) {
 	if u.reporter == nil || len(payload) == 0 {
 		return
 	}
-	if !u.sawPayload {
-		u.reporter.MarkFirstResponseByte()
-		u.sawPayload = true
-	}
-	u.reporter.ObserveTimingPayload(u.format.String(), payload)
-	helps.ObservePluginExecutorStreamTTFT(u.format.String(), u.reporter, payload)
+	u.markFirstByte()
+	u.observeTiming(payload)
 	u.lineBuffer = append(u.lineBuffer, payload...)
 	for {
 		idx := bytes.IndexByte(u.lineBuffer, '\n')

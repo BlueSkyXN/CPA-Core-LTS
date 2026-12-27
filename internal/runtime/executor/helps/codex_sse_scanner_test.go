@@ -306,6 +306,19 @@ func TestCodexSSEScannerDeliversNonDataLinesAsTheyAreRead(t *testing.T) {
 	}
 }
 
+func TestCodexSSEScannerStreamStartAndCR(t *testing.T) {
+	reader := &codexSSEChunkReader{chunks: []string{"\xef", "\xbb", "\xbfdata: {\"a\":1}\r", "\n\r", " data: note\r\ufeffdata: note\r", "data: {\"b\":2}\r\r"}}
+	s := NewCodexSSEScanner(t.Context(), reader, 1<<20)
+	var got []string
+	for s.Scan() {
+		got = append(got, fmt.Sprintf("%s@%d", s.Bytes(), reader.reads))
+	}
+	want := []string{"data: {\"a\":1}@3", "@4", " data: note@5", "\ufeffdata: note@5", "data: {\"b\":2}@6", "@6"}
+	if s.Err() != nil || fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("lines = %q, err=%v, want %q", got, s.Err(), want)
+	}
+}
+
 func TestCodexSSEScannerDiagnosticDescribesFraming(t *testing.T) {
 	hook := captureCodexSSEWarnings(t)
 	// A split inside a string: each fragment is invalid on its own, and so is their SSE join.

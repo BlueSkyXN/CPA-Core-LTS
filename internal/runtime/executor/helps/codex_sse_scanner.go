@@ -56,6 +56,7 @@ type CodexSSEScanner struct {
 	ctx      context.Context
 	lines    *bufio.Scanner
 	maxBytes int
+	started  bool
 	// stock is set while assembly is off.
 	stock bool
 	// held is the event being collected: its data lines as read, joined with "\n" in one buffer, so
@@ -79,7 +80,32 @@ type CodexSSEScanner struct {
 func NewCodexSSEScanner(ctx context.Context, r io.Reader, maxBytes int) *CodexSSEScanner {
 	lines := bufio.NewScanner(r)
 	lines.Buffer(nil, maxBytes)
+	lines.Split(splitCodexSSELines())
 	return &CodexSSEScanner{ctx: ctx, lines: lines, maxBytes: maxBytes}
+}
+
+// SSE 的 CR 本身已结束一行。不能为了判断是否有配对 LF 而等下一次读取。
+func splitCodexSSELines() bufio.SplitFunc {
+	var previousCR bool
+	return func(data []byte, atEOF bool) (advance int, token []byte, err error) {
+		if len(data) == 0 {
+			return 0, nil, nil
+		}
+		start := 0
+		if previousCR && data[0] == '\n' {
+			start = 1
+		}
+		previousCR = false
+		if i := bytes.IndexAny(data[start:], "\r\n"); i >= 0 {
+			i += start
+			previousCR = data[i] == '\r'
+			return i + 1, data[start:i], nil
+		}
+		if atEOF && start < len(data) {
+			return len(data), data[start:], nil
+		}
+		return start, nil, nil
+	}
 }
 
 // SetOnLine sets a callback invoked for every physical line read from upstream.
@@ -119,6 +145,10 @@ func (s *CodexSSEScanner) Scan() bool {
 		line := s.lines.Bytes()
 		if s.onLine != nil {
 			s.onLine(line)
+		}
+		if !s.started {
+			line = normalizeSSEStart(line)
+			s.started = true
 		}
 		if !bytes.HasPrefix(line, codexSSEDataPrefix) {
 			if len(line) == 0 && s.count > 0 {

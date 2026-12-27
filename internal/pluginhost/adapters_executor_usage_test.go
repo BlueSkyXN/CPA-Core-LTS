@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,6 +84,51 @@ func TestObserveFormalPluginStreamUsagePublishesSelectedAuthAttribution(t *testi
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for formal plugin usage record")
+	}
+}
+
+func TestNativeResponsesPluginSSEBoundaries(t *testing.T) {
+	const provider = "fixture-native-responses"
+	const field = "id: note "
+	const sample = `data: {"type":"response.completed","response":{"id":"example","usage":{"input_tokens":17,"output_tokens":5,"total_tokens":22}}}` + "\n\n"
+	// 一行恰好是 JSON 文本也可能只是 SSE 的未知字段，不能按非流式正文补明细或丢掉换行。
+	extension := strings.TrimPrefix(sample, "data: ")
+	const real = "event: response.completed\n" + `data: {"type":"response.completed",` + "\n" +
+		`data: "response":{"id":"actual","status":"completed","output":[],"usage":{"input_tokens":13,"output_tokens":6,"total_tokens":19}}}` + "\n\n"
+	for name, sep := range map[string]string{"lf": "\n", "crlf": "\r\n", "cr": "\r"} {
+		t.Run(name, func(t *testing.T) {
+			capture := newTestUsageCapturePlugin(provider)
+			registerTestUsagePlugin(t, t.Name(), capture)
+			chunks := make(chan pluginapi.ExecutorStreamChunk, 5)
+			for _, p := range []string{extension, field, sample, real[:len(real)-5], real[len(real)-5:]} {
+				chunks <- pluginapi.ExecutorStreamChunk{Payload: []byte(strings.ReplaceAll(p, "\n", sep))}
+			}
+			close(chunks)
+			exec := &fakeExecutor{identifier: provider, executeStream: func(context.Context, pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
+				return pluginapi.ExecutorStreamResponse{Chunks: chunks}, nil
+			}}
+			formats := []sdktranslator.Format{sdktranslator.FormatOpenAIResponse}
+			adapter := newCurrentExecutorAdapterForTest(New(), "test-native-responses", exec, formats, formats)
+			adapter.provider = provider
+			stream, err := adapter.ExecuteStream(t.Context(), &coreauth.Auth{ID: "local", Provider: provider}, coreexecutor.Request{Model: "fixture", Payload: []byte(`{"model":"fixture","input":"hello","stream":true}`)}, coreexecutor.Options{SourceFormat: formats[0], ResponseFormat: formats[0], Stream: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire strings.Builder
+			for c := range stream.Chunks {
+				if c.Err != nil {
+					t.Fatal(c.Err)
+				}
+				wire.Write(c.Payload)
+			}
+			if got := wire.String(); got != extension+field+sample+real {
+				t.Errorf("control value or data changed: %q", got)
+			}
+			rec := capture.waitRecord(t, 2*time.Second)
+			if rec.Failed || rec.AuthID != "local" || rec.Detail.InputTokens != 13 || rec.Detail.OutputTokens != 6 || rec.Detail.TotalTokens != 19 {
+				t.Errorf("selected provider usage: auth=%q failed=%t detail=%+v", rec.AuthID, rec.Failed, rec.Detail)
+			}
+		})
 	}
 }
 

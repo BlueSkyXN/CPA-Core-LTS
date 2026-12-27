@@ -1483,8 +1483,10 @@ func TestExecutorAdapterExecuteStreamLargeSSELineKeepsUsage(t *testing.T) {
 		}
 		got.Write(chunk.Payload)
 	}
-	if got.String() != whole {
-		t.Fatal("payload was altered")
+	// 大帧分片和整帧走相同的明细补全，指令正文和所有已有字段必须逐字节保留。
+	want := strings.Replace(whole, `"total_tokens":7030`, `"total_tokens":7030,"output_tokens_details":{"reasoning_tokens":0},"input_tokens_details":{"cached_tokens":0}`, 1)
+	if got.String() != want {
+		t.Fatal("fragmented response differs from the normalized complete event")
 	}
 
 	rec := plugin.waitRecord(t, 500*time.Millisecond)

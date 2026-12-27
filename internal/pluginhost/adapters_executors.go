@@ -1068,6 +1068,10 @@ func (a *executorAdapter) translateExecutorStreamPayload(ctx context.Context, pr
 	}
 	if prepared.requestedFormat == sdktranslator.FormatOpenAIResponse {
 		for i, frame := range frames {
+			if prepared.outputFormat == sdktranslator.FormatOpenAIResponse && bytes.HasSuffix(frame, []byte("\n\n")) {
+				frames[i] = helps.EnsureResponsesSSEUsageDetails(frame)
+				continue
+			}
 			frames[i] = helps.EnsureResponsesUsageDetails(frame)
 		}
 	}

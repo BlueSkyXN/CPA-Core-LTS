@@ -816,7 +816,11 @@ func (a *executorAdapter) translateExecutorStreamChunksWithUsage(ctx context.Con
 		ctx = context.Background()
 	}
 	var deframer *executorSSEDeframer
-	if sameFormat && sdktranslator.HasStreamResponseTransformer(prepared.outputFormat, prepared.requestedFormat) {
+	var responses *helps.ResponsesSSEBuffer
+	if sameFormat && prepared.outputFormat == sdktranslator.FormatOpenAIResponse {
+		// 原生 Responses 的块是任意字节片段。补用量明细或调用转换 hook 之前先按真实空行组帧。
+		responses = &helps.ResponsesSSEBuffer{Websocket: coreexecutor.DownstreamWebsocket(ctx)}
+	} else if sameFormat && sdktranslator.HasStreamResponseTransformer(prepared.outputFormat, prepared.requestedFormat) {
 		deframer = &executorSSEDeframer{}
 	}
 	attempt, cancelAttempt := context.WithCancel(ctx)
@@ -842,6 +846,10 @@ func (a *executorAdapter) translateExecutorStreamChunksWithUsage(ctx context.Con
 		var completionDelta, completionStop []byte
 		deferClaudeCompletion := prepared.outputFormat == sdktranslator.FormatOpenAI && prepared.requestedFormat == sdktranslator.FormatClaude
 		processPayload := func(payload []byte) bool {
+			if responses != nil && reporter != nil {
+				usage.observeTiming(payload)
+				helps.ObserveResponsesFrameUsage(payload, &usage.buffer)
+			}
 			frames := a.translateExecutorStreamPayload(ctx, prepared, payload, &param)
 			if helps.ApplyPatchTranslationError(param) != nil {
 				streamErr = pluginResponseConversionError()
@@ -880,6 +888,11 @@ func (a *executorAdapter) translateExecutorStreamChunksWithUsage(ctx context.Con
 			case <-ctx.Done():
 				return
 			case chunk, ok := <-in:
+				if responses != nil && (!ok || chunk.Err != nil) && ctx.Err() == nil {
+					if tail := responses.Finish(); len(tail) > 0 && !processPayload(tail) {
+						return
+					}
+				}
 				if !ok {
 					if ctx.Err() != nil {
 						return
@@ -939,6 +952,23 @@ func (a *executorAdapter) translateExecutorStreamChunksWithUsage(ctx context.Con
 					return
 				}
 				if len(chunk.Payload) == 0 && len(chunk.UsageMeasurements) > 0 {
+					continue
+				}
+				if responses != nil {
+					if len(chunk.Payload) > 0 {
+						usage.markFirstByte()
+					}
+					frames, err := responses.Feed(chunk.Payload)
+					for _, frame := range frames {
+						if !processPayload(frame) {
+							return
+						}
+					}
+					if err != nil {
+						streamErr = err
+						_ = sendExecutorPluginStreamChunk(ctx, out, pluginapi.ExecutorStreamChunk{Err: err})
+						return
+					}
 					continue
 				}
 				// usage 必须观察原始分片（如不带换行符的完整 JSON 块），而翻译接收 deframed 事件。

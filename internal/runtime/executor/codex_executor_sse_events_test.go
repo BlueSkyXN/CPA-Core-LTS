@@ -44,6 +44,69 @@ func codexStreamChunks(t *testing.T, stream string, buffered bool) []string {
 	return chunks
 }
 
+func TestCodexResponsesStreamPreservesSSEBoundaries(t *testing.T) {
+	const start = "event: response.created\ndata: " + `{"type":"response.created","response":{"id":"resp_1","model":"gpt-5.4"}}` + "\n\n"
+	const done = "event: response.completed\ndata: " + `{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}` + "\n\n"
+	for _, buffered := range []bool{false, true} {
+		got := strings.Join(codexStreamChunks(t, start+done, buffered), "")
+		if got != start+done {
+			t.Errorf("buffered=%t: emitted SSE = %q, want %q", buffered, got, start+done)
+		}
+		// 首个空行之后的 U+FEFF 已属于字段名，转发时不能让下游再当成流首标记。
+		middle := "\n\ufeff" + strings.TrimPrefix(done, "event: response.completed\n")
+		if wire := strings.Join(codexStreamChunks(t, "\ufeff"+middle+done, buffered), ""); wire != middle+done {
+			t.Errorf("buffered=%t: lost stream start before unknown field: %q", buffered, wire)
+		}
+	}
+}
+
+func TestCodexResponsesTerminalFieldsAndUsage(t *testing.T) {
+	const data = `data: {"type":"response.completed","response":{"id":"actual","status":"completed","output":[],"usage":{"input_tokens":13,"output_tokens":6,"total_tokens":19}}}`
+	for _, tc := range []struct {
+		name, stream string
+		failed       bool
+	}{
+		{"header_first", "event: response.failed\n" + data + "\n\n", true},
+		{"no_space", "event:response.error\n" + data + "\n\n", true},
+		{"extra_space", "event:  response.failed\n" + data + "\n\n", false},
+		{"trailing_space", "event: response.failed \n" + data + "\n\n", false},
+		{"leading_tab", "event:\tresponse.failed\n" + data + "\n\n", false},
+		{"empty_data_before", "event: response.failed\ndata:\n" + data + "\n\n", true},
+		{"empty_data_after", data + "\ndata: \nevent: response.failed\n\n", true},
+		{"header_last", data + "\revent: response.failed\r\r", true},
+		{"error_over_completion", "event: response.completed\r\n" + data + "\r\nevent: error\r\n\r\n", true},
+		{"empty_error_event", "event: response.failed\n\n" + data + "\n\n", false},
+		{"no_header", "\ufeff" + data + "\n\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, capture := codexUsageCapture(t)
+			ctx = context.WithValue(ctx, "cliproxy.roundtripper", codexAllocationTransport{stream: tc.stream})
+			req := cliproxyexecutor.Request{Model: "fixture", Payload: []byte(`{"model":"fixture","input":"hello"}`)}
+			result, err := NewCodexExecutor(&config.Config{}).ExecuteStream(ctx, &cliproxyauth.Auth{ID: "fixture"}, req, cliproxyexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAIResponse})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire strings.Builder
+			for chunk := range result.Chunks {
+				if chunk.Err != nil {
+					t.Fatal(chunk.Err)
+				}
+				wire.Write(chunk.Payload)
+			}
+			rec := capture.await(t)
+			if rec.Failed != tc.failed || rec.Detail.InputTokens != 13 || rec.Detail.OutputTokens != 6 || rec.Detail.TotalTokens != 19 {
+				t.Fatalf("failed=%t, usage=%+v", rec.Failed, rec.Detail)
+			}
+			if strings.Count(wire.String(), `"id":"actual"`) != 1 || !strings.HasSuffix(wire.String(), "\n\n") {
+				t.Fatalf("incomplete terminal event: %q", wire.String())
+			}
+			if tc.name == "empty_error_event" && !strings.HasPrefix(wire.String(), "event: response.failed\n\ndata: ") {
+				t.Fatalf("empty error event consumed next data: %q", wire.String())
+			}
+		})
+	}
+}
+
 func TestCodexExecuteStreamTreatsAnEventSplitAcrossDataLinesAsOneEvent(t *testing.T) {
 	completed := `{"type":"response.completed","response":{"id":"resp_split","model":"gpt-5.4","status":"completed","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}`
 	cut := strings.Index(completed, `"output":`)
