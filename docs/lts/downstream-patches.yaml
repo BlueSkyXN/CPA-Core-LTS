@@ -1941,6 +1941,21 @@ patches:
     state: required
     retire_when: Upstream producers supply complete Responses SSE boundaries, preserve the last event name and settle terminal usage with the same outcome as the client. All listed tests must pass without this delta.
 
+  - id: responses-sse-client-initial-bom
+    reason: Dropping a blank line or filtering a private event can move a field name starting with U+FEFF to the first byte of the HTTP response. Keep that field unknown after the client decodes its stream so it cannot create a second completion or a false failure header.
+    introduced_in: 7838e2bd07a2cae6610ceef7abccd9d1a10b3b24
+    affected_upstream_range: Through v8.1.38 (41c5a7007). After 03f61727d the server can parse the correct event while the HTTP client still sees an extra event after removing a leading BOM.
+    files:
+      - sdk/api/handlers/openai/openai_responses_handlers.go
+      - sdk/api/handlers/openai/openai_responses_boundaries_test.go
+    regression_tests:
+      - TestResponsesSSEClientDecodesOnlyStreamStartBOM
+      - TestResponsesSSEControlFieldFragments
+      - TestResponsesSSEExactErrorEvent
+    upstream_issue_or_pr: downstream-only
+    state: required
+    retire_when: The HTTP client and server agree on data and error fields after one initial BOM decode, including when preceding blank lines or private events are omitted, and all listed tests pass without this delta.
+
   - id: responses-stream-error-flat-compatibility
     reason: Existing clients consume top-level code and message in Responses error events. Preserve them additively while accepting nested details and exact sequence numbers.
     introduced_in: d59402803da4e46a2300a4947aba96cd153ab64e
