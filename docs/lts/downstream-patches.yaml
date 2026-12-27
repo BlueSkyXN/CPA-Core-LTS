@@ -1956,6 +1956,20 @@ patches:
     state: required
     retire_when: The HTTP client and server agree on data and error fields after one initial BOM decode, including when preceding blank lines or private events are omitted, and all listed tests pass without this delta.
 
+  - id: codex-responses-explicit-error-usage
+    reason: A native HTTP Responses completion can carry a non-null error or response.error. The client and lifecycle already report failure. Publish the same outcome with the existing Codex usage, token details and attribution.
+    introduced_in: 53966f93960e6863b8fa80700b5a977fd64789d5
+    affected_upstream_range: Through v8.1.38 (41c5a7007). Reproduced on LTS 0.2.25 and 0.2.26 for both response.completed and response.done before the SSE framing changes.
+    files:
+      - internal/runtime/executor/codex_executor_stream.go
+      - internal/runtime/executor/codex_executor_sse_events_test.go
+    regression_tests:
+      - TestCodexResponsesTerminalUsageHonorsExplicitBodyError
+      - TestCodexResponsesTerminalFieldsAndUsage
+    upstream_issue_or_pr: downstream-only
+    state: required
+    retire_when: Native Codex HTTP Responses usage agrees with the client on explicit error fields in both completion types, ignores absent and null errors, preserves token counts and attribution, and the listed tests pass without this delta.
+
   - id: responses-stream-error-flat-compatibility
     reason: Existing clients consume top-level code and message in Responses error events. Preserve them additively while accepting nested details and exact sequence numbers.
     introduced_in: d59402803da4e46a2300a4947aba96cd153ab64e
