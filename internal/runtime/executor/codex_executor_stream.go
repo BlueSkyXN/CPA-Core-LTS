@@ -656,6 +656,8 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			return nil, false
 		}
 		nativeResponses := responseFormat == sdktranslator.FormatOpenAIResponse
+		nativeHTTPResponses := nativeResponses && from == sdktranslator.FormatOpenAIResponse && !cliproxyexecutor.DownstreamWebsocket(ctx)
+		var sentResponseData bool
 		if nativeResponses {
 			nextLine = codexResponsesTerminalLines(nextLine)
 		}
@@ -719,7 +721,13 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 						return
 					}
 					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-					reporter.PublishFailure(ctx, streamErr)
+					if sentResponseData && eventType == "response.failed" && ojson.ValidBytes(data) {
+						// 单独的服务等级也会使解析器返回成功。只保留终帧明确上报的 token，包括显式零值。
+						if detail, ok := helps.ParseCodexUsageWithOutputItems(data, outputItemsByIndex, outputItemsFallback); ok && detail.TokenBreakdown.Valid() {
+							usageDetail = detail
+						}
+					}
+					reporter.PublishFailureWithDetail(ctx, usageDetail, streamErr)
 					emitError(streamErr)
 					return
 				}
@@ -862,6 +870,11 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				}
 				if len(chunks[i]) > 0 {
 					emittedCount++
+					// 首个数据帧发出前仍可能重试或换账号，控制行和内部缓冲都不算交付。
+					if nativeHTTPResponses && !sentResponseData && !buffering {
+						payload, _ := helps.ResponsesSSEData(chunks[i])
+						sentResponseData = len(payload) > 0
+					}
 				}
 			}
 			if flushAfterLine {

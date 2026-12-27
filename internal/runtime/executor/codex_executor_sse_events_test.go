@@ -162,6 +162,76 @@ func TestCodexResponsesTerminalUsageHonorsExplicitBodyError(t *testing.T) {
 	}
 }
 
+func TestCodexResponsesFailedStreamRetainsReportedUsage(t *testing.T) {
+	const delta = "event: response.output_text.delta\ndata: " + `{"type":"response.output_text.delta","delta":"visible"}` + "\n\n"
+	const counters = `,"usage":{"input_tokens":13,"output_tokens":6,"total_tokens":19}`
+	for _, tc := range []struct {
+		name, prefix, fields                    string
+		input, output, total, cached, reasoning int64
+		tier                                    string
+	}{
+		{"reported", delta, counters, 13, 6, 19, 0, 0, "priority"},
+		{"multiline", delta, ",\ndata: " + counters[1:], 13, 6, 19, 0, 0, "priority"},
+		{"details_without_total", delta, `,"usage":{"input_tokens":13,"input_tokens_details":{"cached_tokens":7},"output_tokens":6,"output_tokens_details":{"reasoning_tokens":4}}`, 13, 6, 19, 7, 4, "priority"},
+		{"total_only", delta, `,"usage":{"total_tokens":19}`, 0, 0, 19, 0, 0, "priority"},
+		{"zero", delta, `,"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}`, 0, 0, 0, 0, 0, "priority"},
+		{"absent", delta, "", 0, 0, 0, 0, 0, ""},
+		{"null", delta, `,"usage":null`, 0, 0, 0, 0, 0, ""},
+		{"invalid", delta, `,"usage":{"input_tokens":"13","output_tokens":6,"total_tokens":19}`, 0, 0, 0, 0, 0, ""},
+		{"before_data", "", counters, 0, 0, 0, 0, 0, ""},
+		{"control_only", "id: before\n: keepalive\n", counters, 0, 0, 0, 0, 0, ""},
+		{"empty_data", "data:\n\n", counters, 0, 0, 0, 0, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			terminal := "event: response.failed\ndata: " + `{"type":"response.failed","response":{"id":"failed","status":"failed","service_tier":"priority","error":{"code":"internal_error","message":"fixture failure"}` + tc.fields + "}}\n\n"
+			ctx, capture := codexUsageCapture(t)
+			ctx = usage.WithStream(ctx, true)
+			calls := 0
+			ctx = context.WithValue(ctx, "cliproxy.roundtripper", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				return codexAllocationTransport{stream: tc.prefix + terminal}.RoundTrip(r)
+			}))
+			auth := &cliproxyauth.Auth{ID: "fixture-auth", Provider: "codex"}
+			req := cliproxyexecutor.Request{Model: "fixture", Payload: []byte(`{"model":"fixture","input":"hello"}`)}
+			result, err := NewCodexExecutor(&config.Config{}).ExecuteStream(ctx, auth, req, cliproxyexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAIResponse})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire strings.Builder
+			var failed error
+			for chunk := range result.Chunks {
+				if chunk.Err != nil {
+					if failed != nil {
+						t.Fatal("duplicate terminal error")
+					}
+					failed = chunk.Err
+				}
+				wire.Write(chunk.Payload)
+			}
+			if calls != 1 || failed == nil || statusCodeFromTestError(t, failed) != http.StatusBadGateway ||
+				strings.Count(wire.String(), `"delta":"visible"`) != strings.Count(tc.prefix, `"delta":"visible"`) || strings.Contains(wire.String(), "response.completed") {
+				t.Fatalf("unexpected delivery: calls=%d error=%v output=%q", calls, failed, wire.String())
+			}
+			// 等待本次尝试的异步记录，连同错误路径的延迟清理一起检查是否重复发布。
+			usage.PublishRecord(ctx, usage.Record{Alias: t.Name(), Model: "dispatch-barrier"})
+			rec := capture.await(t)
+			if !rec.Failed || rec.Fail.StatusCode != http.StatusBadGateway || !strings.Contains(rec.Fail.Body, "fixture failure") ||
+				!rec.Stream || rec.Provider != "codex" || rec.Model != req.Model || rec.AuthID != auth.ID || rec.AuthIndex != auth.EnsureIndex() ||
+				rec.RequestID == "" || rec.TraceID != usage.TraceIDFromContext(ctx) {
+				t.Fatal("failure or attribution changed")
+			}
+			d := rec.Detail
+			if d.InputTokens != tc.input || d.OutputTokens != tc.output || d.TotalTokens != tc.total ||
+				d.CacheReadTokens != tc.cached || d.CachedTokens != tc.cached || d.ReasoningTokens != tc.reasoning || d.ResponseServiceTier != tc.tier {
+				t.Errorf("usage=%d/%d/%d cached=%d reasoning=%d tier=%q", d.InputTokens, d.OutputTokens, d.TotalTokens, d.CacheReadTokens, d.ReasoningTokens, d.ResponseServiceTier)
+			}
+			if capture.await(t).Model != "dispatch-barrier" {
+				t.Fatal("duplicate failure usage")
+			}
+		})
+	}
+}
+
 func TestCodexExecuteStreamTreatsAnEventSplitAcrossDataLinesAsOneEvent(t *testing.T) {
 	completed := `{"type":"response.completed","response":{"id":"resp_split","model":"gpt-5.4","status":"completed","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}`
 	cut := strings.Index(completed, `"output":`)
