@@ -107,10 +107,15 @@ func ApplyConfiguredRequestThinkingWithModelInfoContext(ctx context.Context, cfg
 	return thinking.ApplyEffortPolicyContext(ctx, body, req.Payload, req.Model, from, to, provider, policy.Effort, policyModelInfo(req, provider, fallback), summary)
 }
 
+// IsOllamaCloud 只匹配插件接管的账号，允许普通兼容渠道使用相同名称。
+func IsOllamaCloud(provider string, auth *coreauth.Auth) bool {
+	return provider == "ollama-cloud" && auth != nil && auth.Attributes[coreauth.AttributePluginOwned] == "true"
+}
+
 // ApplyOpenAICompatThinkingDoc keeps native compatibility providers on their
 // existing path. Ollama Cloud delegates effort support to its upstream catalog.
 func ApplyOpenAICompatThinkingDoc(ctx context.Context, cfg *config.Config, auth *coreauth.Auth, doc *ojson.Doc, req coreexecutor.Request, opts coreexecutor.Options, from, to, provider string, updatesChanged bool) error {
-	if provider != "ollama-cloud" || auth == nil || auth.Attributes[coreauth.AttributePluginOwned] != "true" || to != "openai" {
+	if !IsOllamaCloud(provider, auth) || (to != "openai" && to != "openai-response" && to != "claude") {
 		return ApplyRequestThinkingDocContext(ctx, doc, req, opts, from, to, provider, updatesChanged)
 	}
 
@@ -128,7 +133,7 @@ func ApplyOpenAICompatThinkingDoc(ctx context.Context, cfg *config.Config, auth 
 			return err
 		}
 		*doc = *ojson.NewDoc(out)
-	} else {
+	} else if to == "openai" || thinking.HasThinkingSuffix(req.Model) {
 		// Ollama gives a nested Chat effort precedence over the flat spelling.
 		if effort := doc.Get("reasoning.effort"); from == "openai" && effort.Type == ojson.String && effort.Str != "" {
 			_ = doc.Set("reasoning_effort", effort.Str)
@@ -137,7 +142,7 @@ func ApplyOpenAICompatThinkingDoc(ctx context.Context, cfg *config.Config, auth 
 			return err
 		}
 	}
-	if effort := doc.Get("reasoning_effort"); effort.Type == ojson.String && doc.Get("reasoning").IsObject() {
+	if effort := doc.Get("reasoning_effort"); to == "openai" && effort.Type == ojson.String && doc.Get("reasoning").IsObject() {
 		// Keep summary and any other nested fields without competing efforts.
 		_ = doc.Set("reasoning.effort", effort.Str)
 		_ = doc.Delete("reasoning_effort")

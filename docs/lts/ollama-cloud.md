@@ -2,6 +2,24 @@
 
 以下示例使用 Ollama Cloud 插件 `0.1.3` 和 V8 配置。
 
+## 客户端接口与工具续接
+
+Core 根据客户端接口选择 Ollama Cloud 的上游路径。通过插件导入的 `ollama-cloud` 账号自动启用这条路径。手动配置的同名 OpenAI 兼容渠道保留原有行为。
+
+| 客户端入口 | 默认上游路径 | Payload 的目标 `protocol` |
+| --- | --- | --- |
+| Chat Completions | `/v1/chat/completions` | `openai` |
+| Responses | `/v1/responses` | `openai-response` |
+| Anthropic Messages | `/v1/messages` | `claude` |
+
+如果原先用 `protocol: openai` 统一修改请求，升级后请按表核对 Responses 和 Messages 的规则及字段名。可以在请求明细中查看实际的上游路径。模型别名、认证索引和推理强度沿用原有配置。
+
+**工具续接**时，客户端要把上一轮工具调用和执行结果一起发回，并保持调用 ID 一致。Responses 使用完整的 `input` 历史，Messages 在助手消息中放入 `tool_use`，在用户消息中放入 `tool_result`。仅提供 `previous_response_id` 或 `conversation` 无法让 Ollama Cloud 找回历史。Core 在本地无法补齐上下文时会要求客户端重发完整历史。请使用同步工具，并把推理强度放在请求级字段中。
+
+客户端声明自定义 `apply_patch` 时，Core 把声明、工具选择和历史转换为函数格式，再把上游返回的补丁和流式事件还原成 `custom_tool_call`。普通同名函数保留函数格式。客户端执行的 `tool_search`、`additional_tools`、`shell` 和其他自定义工具使用现有 Chat 转换器。该路径只回放历史中实际提供的推理，缺失时省略，不补 `[reasoning unavailable]`，也不借用上一轮的推理。
+
+协议选择在请求发出前完成。上游报错、流中断或补丁解析失败时，执行器不会换接口再发一遍。`/v1/responses/compact` 和 `compaction_trigger` 默认由 Core 通过 Chat 生成摘要，后续请求可携带返回的压缩项继续对话。
+
 ## 1. 让 OAuth 模型别名生效
 
 旧版插件把账号登记为普通 API Key，Core 在选择 OAuth 模型别名时会跳过它。新版插件让 `ollama-cloud` 账号参与 OAuth 路由。访问 Ollama Cloud 仍使用原有 API Key，无需重新添加账号或进行网页登录。按 `auth-kind: apikey` 筛选过该渠道的流控和 Payload 规则，请检查是否需要改为 `oauth`。
@@ -22,6 +40,7 @@ oauth:
 - `fork: true` 同时列出原名和别名。只想展示别名时可关闭。
 - `force-mapping: true` 让响应的模型字段使用客户端别名。发给上游的请求仍使用原模型 ID。
 - 单个账号可在认证文件中配置 `model_aliases`。对于同一客户端别名，所选账号的配置优先于渠道配置。
+- 账号配置了 [`model_policy`](oauth-model-policy.md) 时，Core 在注册别名前按上游原名筛选模型。首次启动和热更新都适用。
 
 保存后刷新模型列表，确认 `flash` 和原模型 ID 同时可见。使用别名调用后，可在请求明细核对请求模型、上游模型和认证索引。
 

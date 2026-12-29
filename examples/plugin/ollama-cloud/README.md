@@ -1,12 +1,20 @@
 # Ollama Cloud
 
-The plugin registers Ollama Cloud API key accounts with CPA. It discovers cloud model IDs through `GET /api/tags` and sends Chat Completions through CPA's OpenAI-compatible executor at `https://ollama.com/v1`.
+The plugin registers Ollama Cloud API key accounts with CPA and discovers cloud model IDs through `GET /api/tags`. CPA routes Chat Completions, Responses and Anthropic Messages to the corresponding endpoints at `https://ollama.com/v1`.
 
 ## Add an account
 
 Enable `cpa-provider-ollama-cloud` in a plugin-enabled Core. The [PAT provider image and bundle](../PAT_DOCKER.md) include the library. In CPA Panel, open **Auth files → Add plugin account → Ollama Cloud**, enter an [Ollama API key](https://docs.ollama.com/cloud/api), and save. Each account uses one server-side credential file. To import the file through the Management API, set `type` to `ollama-cloud`, `api_key` to the upstream key and optionally `label` to an account name.
 
-With an OpenAI client, use CPA's base URL and client key. Use the cloud model ID shown in the catalog. Chat, streaming and function tools follow the existing CPA Chat Completions path. Applications using the native `/api/chat` protocol connect to Ollama directly.
+Use CPA's base URL, a CPA client key and a model ID shown in the catalog. Applications using Ollama's `/api/chat` protocol connect to Ollama directly.
+
+## Tool calls and conversation history
+
+Send the conversation history with each request. Include each tool call and its result using the same call ID. For Responses, send the full `input` list. A `previous_response_id` or `conversation` reference alone cannot restore an Ollama Cloud session. Use synchronous tools and request-level reasoning settings.
+
+CPA adapts custom `apply_patch` calls to functions for Ollama and restores the original tool format for the client, including streaming events. An ordinary function named `apply_patch` stays a function. Client-side tool search, additional tools, shell calls and other custom tools use the Chat translator. It omits missing reasoning and preserves explicit reasoning. CPA chooses the upstream protocol before sending a request. An upstream error does not trigger a second request through another protocol.
+
+Review payload rules that target `openai` when upgrading. Native Responses uses `openai-response` and native Messages uses `claude`. Chat and requests converted to Chat use `openai`. CPA handles Responses compaction by requesting a Chat summary and returning a reusable compaction item.
 
 ## Model aliases
 
@@ -26,4 +34,4 @@ Refresh the quota card to query the included and purchased balances and seven-da
 
 ## Build locally
 
-From this directory, build the plugin using `cd go && go build -buildmode=c-shared -o /path/to/plugins/cpa-provider-ollama-cloud.so .`. Use `.dylib` on macOS or `.dll` on Windows. Run `python3 test_cpa.py` on Linux or macOS to exercise the plugin, management APIs and Chat Completions against a loopback fixture.
+From this directory, build the plugin using `cd go && go build -buildmode=c-shared -o /path/to/plugins/cpa-provider-ollama-cloud.so .`. Use `.dylib` on macOS or `.dll` on Windows. Run `python3 test_cpa.py` on Linux or macOS to check account loading, model policies, management APIs, the three protocols, tool history, compaction and usage against a loopback fixture.

@@ -37,12 +37,17 @@ func ConvertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 // audio part Chat Completions cannot receive when it leaves a user turn with
 // nothing to send.
 func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inputRawJSON []byte, stream bool, inlineToolMedia ...bool) ([]byte, error) {
-	return convertResponsesToChatWithMedia(modelName, inputRawJSON, stream, len(inlineToolMedia) > 0 && inlineToolMedia[0], false)
+	return convertResponsesToChat(modelName, inputRawJSON, stream, responsesChatOptions{inlineMedia: len(inlineToolMedia) > 0 && inlineToolMedia[0]})
 }
 
-func convertResponsesToChatWithMedia(modelName string, rawJSON []byte, stream, inline, separate bool) ([]byte, error) {
+type responsesChatOptions struct {
+	inlineMedia, separateMedia bool
+	explicitReasoning          bool
+}
+
+func convertResponsesToChat(modelName string, rawJSON []byte, stream bool, opts responsesChatOptions) ([]byte, error) {
 	toolMedia := relayToolMedia
-	if inline {
+	if opts.inlineMedia {
 		toolMedia = inlineToolAttachments
 	}
 	if err := translatorcommon.RejectUnconvertedAgentMessages(rawJSON); err != nil {
@@ -132,6 +137,9 @@ func convertResponsesToChatWithMedia(modelName string, rawJSON []byte, stream, i
 		mergeableAssistantIndex := -1
 
 		fallbackToolReasoning := func() string {
+			if opts.explicitReasoning {
+				return ""
+			}
 			if latestReasoningContent != "" {
 				return latestReasoningContent
 			}
@@ -339,6 +347,9 @@ func convertResponsesToChatWithMedia(modelName string, rawJSON []byte, stream, i
 
 			case "reasoning":
 				reasoningContent := collectOpenAIResponsesReasoningContent(item)
+				if reasoningContent == "" && !opts.explicitReasoning {
+					reasoningContent = "[reasoning unavailable]"
+				}
 				pendingReasoningContent = combineOpenAIResponsesReasoning(pendingReasoningContent, reasoningContent)
 				if isUsableResponsesReasoning(reasoningContent) {
 					latestReasoningContent = reasoningContent
@@ -424,7 +435,7 @@ func convertResponsesToChatWithMedia(modelName string, rawJSON []byte, stream, i
 	if len(messages) > 0 {
 		messages = translatorcommon.AlignOpenAIToolCallMessages(messages, toolTracker.extraAmbiguousIDs()...)
 		if toolTracker != nil {
-			messages = insertRelayedToolMediaMessages(messages, toolTracker.mediaByKey, mergeableUserTurns, separate)
+			messages = insertRelayedToolMediaMessages(messages, toolTracker.mediaByKey, mergeableUserTurns, opts.separateMedia)
 		}
 		_ = outDoc.SetRawBytes("messages", translatorcommon.JoinRawArray(messages))
 	}
@@ -1147,9 +1158,6 @@ func collectOpenAIResponsesReasoningContent(item ojson.Result) string {
 			reasoningText.WriteString(summaryItem.Get("text").String())
 			return true
 		})
-	}
-	if reasoningText.Len() == 0 {
-		return "[reasoning unavailable]"
 	}
 	return reasoningText.String()
 }
