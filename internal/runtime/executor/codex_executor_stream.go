@@ -864,6 +864,15 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				emitError(bufferLimitErr)
 				return
 			}
+			// 原生 HTTP 的非终态 data 后仍可能有 event、id 等字段。去掉逐行转换
+			// 为 data 补的空行，保留字段顺序，等扫描器读到实际空行再结束该事件。
+			// 终态已由 codexResponsesTerminalLines 读到事件末尾。
+			if nativeHTTPResponses && !stopAfterLine && len(chunks) == 1 && bytes.HasPrefix(line, dataTag) {
+				if chunk := chunks[0]; bytes.HasPrefix(chunk, dataTag) && bytes.HasSuffix(chunk, []byte("\n\n")) {
+					chunks[0] = chunk[:len(chunk)-1]
+					pendingFields = true
+				}
+			}
 			for i := range chunks {
 				if ok := emitChunk(cliproxyexecutor.StreamChunk{Payload: chunks[i], Incomplete: isIncompleteEvent}); !ok {
 					return
