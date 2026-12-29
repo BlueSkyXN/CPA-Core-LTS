@@ -125,7 +125,7 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseURL, apiKey string, compat *config.OpenAICompatibility) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if opts.SourceFormat == sdktranslator.FormatOpenAIResponse {
-		if opts.Alt == "responses/compact" {
+		if opts.Alt == "responses/compact" && !helps.IsOllamaCloud(e.Identifier(), auth) {
 			if errExpand := helps.ResolveCompactionPromptSpec(e.cfg).ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
 				return resp, compactionExpandError(errExpand)
 			}
@@ -133,7 +133,7 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 			if errExpand := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
 				return resp, compactionExpandError(errExpand)
 			}
-			if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+			if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTriggerRequest(req, opts) {
 				return e.executeOpenAICompatResponsesCompaction(ctx, auth, req, opts, baseURL, apiKey, compat)
 			}
 		}
@@ -146,11 +146,8 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 		return e.executeEmbeddings(ctx, auth, req, opts)
 	}
 
-	if opts.Alt != "responses/compact" && (opts.SourceFormat.String() == "openai-response" || opts.SourceFormat.String() == "codex") {
-		if controlErr := util.RequireChatRepresentableResponses(req.Payload); controlErr != nil {
-			err = statusErr{code: http.StatusBadRequest, msg: controlErr.Error()}
-			return resp, err
-		}
+	if err := e.checkResponsesControls(auth, req.Payload, opts); err != nil {
+		return resp, err
 	}
 
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
@@ -164,60 +161,13 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 		return
 	}
 
-	from := opts.SourceFormat
-	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
-	to := sdktranslator.FromString("openai")
-	endpoint := "/chat/completions"
-	if opts.Alt == "responses/compact" {
-		to = sdktranslator.FromString("openai-response")
-		endpoint = "/responses/compact"
-	}
-	originalPayloadSource := req.Payload
-	if len(opts.OriginalRequest) > 0 {
-		originalPayloadSource = opts.OriginalRequest
-	}
-	originalPayload := originalPayloadSource
-	isCompat := helps.APIKeyModelIsCompat(req)
-	targetModel := resolveResponsesSignatureTargetModel(baseModel, req, opts)
-	originalTranslated, translated, updatesChanged, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityAndUpdateIntent(e.translationContext(ctx, auth), opts.Headers, e.cfg, from, to, targetModel, originalPayload, req.Payload, opts.Stream, isCompat)
+	wire, err := e.prepareCompatRequest(ctx, auth, req, opts, baseModel, baseURL, compat, false)
 	if err != nil {
 		return resp, err
 	}
-	originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
-	doc := ojson.NewDoc(translated)
-	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
-
-	if err = helps.ApplyOpenAICompatThinkingDoc(ctx, e.cfg, auth, doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
-		return resp, err
-	}
-
-	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
-	requestPath := helps.PayloadRequestPath(opts)
-	if helps.ShouldNormalizeOpenAIToolResultsForModel(compat, baseModel, requestedModel) {
-		helps.NormalizeOpenAIToolResultsTextOnlyDoc(doc)
-	}
-	if opts.Alt != "responses/compact" {
-		useMCT := helps.ShouldUseMaxCompletionTokensForModel(compat, baseModel, requestedModel)
-		helps.NormalizeOpenAIMaxTokensDoc(doc, useMCT)
-		if err = e.applyPromptCacheKeyWithCompatDoc(ctx, auth, compat, from, baseModel, req, opts, doc); err != nil {
-			return resp, err
-		}
-	}
-	if opts.Alt == "responses/compact" {
-		_ = doc.Delete("stream")
-		sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLDoc(ctx, "openai compat executor", doc, true, resolveResponsesSignatureTargetModel(baseModel, req, opts), baseURL)
-	}
-	url := strings.TrimSuffix(baseURL, "/") + endpoint
-	if isSummaryTurn(ctx) {
-		_ = doc.Set("tool_choice", "none")
-	}
-	policyPayload := doc.Bytes()
-	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers, auth.AuthKind())
-	translated = doc.Bytes()
-	if isSummaryTurn(ctx) && !chatSummaryToolsSafe(doc, false) {
-		return resp, unsafeSummaryTools()
-	}
-	translated = helps.ProtectConfiguredEffort(e.cfg, policyPayload, translated, to.String(), e.Identifier(), req, opts)
+	to, originalPayload, translated := wire.format, wire.original, wire.body
+	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
+	url := strings.TrimSuffix(baseURL, "/") + wire.endpoint
 	reporter.SetTranslatedReasoningEffort(translated, to.String())
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(translated))
 	if err != nil {
@@ -226,6 +176,9 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	httpReq.Header.Set("Content-Type", "application/json")
 	if apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	if wire.native && to == sdktranslator.FormatClaude {
+		httpReq.Header.Set("Anthropic-Version", "2023-06-01")
 	}
 	ensureOpenAICompatUserAgent(httpReq, opts.Headers)
 	var attrs map[string]string
@@ -287,6 +240,9 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 		}
 	}
 	reporter.ObserveResponseModel(body)
+	if wire.native {
+		return wire.ollamaResponse(ctx, req.Model, body, httpResp.Header, reporter)
+	}
 	// Ensure we at least record the request even if upstream doesn't return usage
 	// Translate response back to source format when needed
 	var param any
@@ -514,6 +470,9 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 
 func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseURL, apiKey string, compat *config.OpenAICompatibility) (_ *cliproxyexecutor.StreamResult, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+	if opts.Alt == "responses/compact" && helps.IsOllamaCloud(e.Identifier(), auth) {
+		return nil, statusErr{code: http.StatusBadRequest, msg: "Streaming not supported for compact responses", requestScoped: true, requestStop: true}
+	}
 	if opts.SourceFormat == sdktranslator.FormatOpenAIResponse && opts.Alt != "responses/compact" {
 		if errExpand := helps.ResolveCompactionPromptSpec(e.cfg).ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
 			return nil, compactionExpandError(errExpand)
@@ -526,11 +485,8 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		return nil, errPrev
 	}
 
-	if opts.Alt != "responses/compact" && (opts.SourceFormat.String() == "openai-response" || opts.SourceFormat.String() == "codex") {
-		if controlErr := util.RequireChatRepresentableResponses(req.Payload); controlErr != nil {
-			err = statusErr{code: http.StatusBadRequest, msg: controlErr.Error()}
-			return nil, err
-		}
+	if err := e.checkResponsesControls(auth, req.Payload, opts); err != nil {
+		return nil, err
 	}
 
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
@@ -544,51 +500,15 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		return nil, err
 	}
 
-	from := opts.SourceFormat
-	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
-	to := sdktranslator.FromString("openai")
-	reporter.EnableSemanticTiming(to.String())
-	originalPayloadSource := req.Payload
-	if len(opts.OriginalRequest) > 0 {
-		originalPayloadSource = opts.OriginalRequest
-	}
-	originalPayload := originalPayloadSource
-	isCompat := helps.APIKeyModelIsCompat(req)
-	targetModel := resolveResponsesSignatureTargetModel(baseModel, req, opts)
-	originalTranslated, translated, updatesChanged, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityAndUpdateIntent(e.translationContext(ctx, auth), opts.Headers, e.cfg, from, to, targetModel, originalPayload, req.Payload, true, isCompat)
+	wire, err := e.prepareCompatRequest(ctx, auth, req, opts, baseModel, baseURL, compat, true)
 	if err != nil {
 		return nil, err
 	}
-	originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
-	doc := ojson.NewDoc(translated)
-	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
-
-	if err = helps.ApplyOpenAICompatThinkingDoc(ctx, e.cfg, auth, doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
-		return nil, err
-	}
-
-	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
-	requestPath := helps.PayloadRequestPath(opts)
-	if helps.ShouldNormalizeOpenAIToolResultsForModel(compat, baseModel, requestedModel) {
-		helps.NormalizeOpenAIToolResultsTextOnlyDoc(doc)
-	}
-	if opts.Alt != "responses/compact" {
-		useMCT := helps.ShouldUseMaxCompletionTokensForModel(compat, baseModel, requestedModel)
-		helps.NormalizeOpenAIMaxTokensDoc(doc, useMCT)
-		if err = e.applyPromptCacheKeyWithCompatDoc(ctx, auth, compat, from, baseModel, req, opts, doc); err != nil {
-			return nil, err
-		}
-	}
-
-	// Request usage data in the final streaming chunk so that token statistics
-	// are captured even when the upstream is an OpenAI-compatible provider.
-	helps.SetBoolIfDifferentDoc(doc, "stream_options.include_usage", true)
-
-	url := strings.TrimSuffix(baseURL, "/") + "/chat/completions"
-	policyPayload := doc.Bytes()
-	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers, auth.AuthKind())
-	translated = doc.Bytes()
-	translated = helps.ProtectConfiguredEffort(e.cfg, policyPayload, translated, to.String(), e.Identifier(), req, opts)
+	to, originalPayload, translated := wire.format, wire.original, wire.body
+	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
+	url := strings.TrimSuffix(baseURL, "/") + wire.endpoint
+	from := opts.SourceFormat
+	reporter.EnableSemanticTiming(to.String())
 	reporter.SetTranslatedReasoningEffort(translated, to.String())
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(translated))
 	if err != nil {
@@ -597,6 +517,9 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 	httpReq.Header.Set("Content-Type", "application/json")
 	if apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	if wire.native && to == sdktranslator.FormatClaude {
+		httpReq.Header.Set("Anthropic-Version", "2023-06-01")
 	}
 	ensureOpenAICompatUserAgent(httpReq, opts.Headers)
 	var attrs map[string]string
@@ -645,6 +568,9 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		}
 		err = newOpenAICompatStatusError(httpResp.StatusCode, httpResp.Header, b)
 		return nil, err
+	}
+	if wire.native {
+		return e.ollamaStream(ctx, req.Model, wire, httpResp, reporter), nil
 	}
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
@@ -1063,6 +989,11 @@ func (e *OpenAICompatExecutor) executeOpenAICompatResponsesCompaction(ctx contex
 	}
 	if helps.PluginCompactionHasTakeover(decision) {
 		return helps.BuildPluginCompactionResponse(ctx, nil, auth, e.Identifier(), req, opts, baseModel, decision)
+	}
+	if helps.IsOllamaCloud(e.Identifier(), auth) && !(decision.Handled && len(bytes.TrimSpace(decision.SummaryBody)) > 0) {
+		if err := ollamaCheckHistory(ctx, sourcePayload); err != nil {
+			return resp, err
+		}
 	}
 	if err := helps.ValidateLocalCompactionSource(ctx, sourcePayload, decision); err != nil {
 		return resp, err
