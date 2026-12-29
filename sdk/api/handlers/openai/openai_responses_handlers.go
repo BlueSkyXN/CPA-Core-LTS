@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
@@ -338,6 +339,10 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 	if responsesSSEErrorEvent(eventType) {
 		return f.repairErrorPayload(payload)
 	}
+	// 仅在正文确认成功时复用完成帧的输出恢复和交付逻辑，保留原始事件头和 JSON 类型。
+	if eventType == "response.done" && ojson.GetBytesNoCopy(payload, "response.status").Str == "completed" {
+		eventType = "response.completed"
+	}
 	if responsesSSETerminalEvent(eventType) {
 		f.terminalEvent = eventType
 	}
@@ -506,21 +511,15 @@ func (f *responsesSSEFramer) repairErrorPayload(payload []byte) []byte {
 }
 
 func responsesSSEErrorEvent(eventType string) bool {
-	switch eventType {
-	case "response.failed", "response.error", "error":
-		return true
-	default:
-		return false
-	}
+	return helps.ResponsesSSEErrorEvent(eventType)
+}
+
+var responsesSSETerminalEvents = []string{
+	"response.completed", "response.incomplete", "response.failed", "response.done", "response.error", "error",
 }
 
 func responsesSSETerminalEvent(eventType string) bool {
-	switch eventType {
-	case "response.completed", "response.incomplete", "response.failed", "response.done", "response.error", "error":
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(responsesSSETerminalEvents, eventType)
 }
 
 func responsesSSETypeDenotesError(eventType string) bool {
@@ -566,22 +565,7 @@ func responsesSSEPayloadHasErrorForEvent(streamEvent string, payload []byte) boo
 }
 
 func responsesSSEDataPayload(frame []byte) ([]byte, bool) {
-	var payload []byte
-	found := false
-	for _, line := range bytes.Split(frame, []byte("\n")) {
-		line = bytes.TrimRight(line, "\r")
-		trimmed := bytes.TrimSpace(line)
-		if !bytes.HasPrefix(trimmed, []byte("data:")) {
-			continue
-		}
-		data := bytes.TrimSpace(trimmed[len("data:"):])
-		if found {
-			payload = append(payload, '\n')
-		}
-		payload = append(payload, data...)
-		found = true
-	}
-	return payload, found
+	return helps.ResponsesSSEData(frame)
 }
 
 func responsesSSERecoverJSONFrame(frame []byte, syntheticBreaks []int) []byte {
@@ -655,8 +639,7 @@ func responsesSSEFrameWithData(frame, payload []byte) []byte {
 	var out bytes.Buffer
 	for _, line := range bytes.Split(frame, []byte("\n")) {
 		line = bytes.TrimRight(line, "\r")
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) == 0 || bytes.HasPrefix(trimmed, []byte("data:")) {
+		if len(line) == 0 || bytes.Equal(line, []byte("data")) || bytes.HasPrefix(line, []byte("data:")) {
 			continue
 		}
 		out.Write(line)
@@ -680,8 +663,7 @@ func responsesSSEFrameWithEvent(frame []byte, eventName string) []byte {
 	}
 	for _, line := range bytes.Split(frame, []byte("\n")) {
 		line = bytes.TrimRight(line, "\r")
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) == 0 || bytes.HasPrefix(trimmed, []byte("event:")) {
+		if len(line) == 0 || bytes.Equal(line, []byte("event")) || bytes.HasPrefix(line, []byte("event:")) {
 			continue
 		}
 		out.Write(line)
@@ -744,6 +726,16 @@ func responsesSSECanEmitWithoutDelimiter(chunk []byte) bool {
 		!responsesSSEHasField(trimmed, []byte("event:")) || !responsesSSEHasField(trimmed, []byte("data:")) {
 		return false
 	}
+	// data 可以先于 event 到达。等末行的终态名称收全，避免在 response.failed 中途按成功交付。
+	last := bytes.TrimSpace(chunk[bytes.LastIndexByte(chunk, '\n')+1:])
+	if value, ok := bytes.CutPrefix(last, []byte("event:")); ok {
+		name := strings.TrimSpace(string(value))
+		for _, terminal := range responsesSSETerminalEvents {
+			if len(name) < len(terminal) && strings.HasPrefix(terminal, name) {
+				return false
+			}
+		}
+	}
 	return responsesSSEDataLinesValid(trimmed)
 }
 
@@ -786,13 +778,14 @@ func responsesSSEStartsNewDataFrame(pending, chunk []byte) bool {
 }
 
 func responsesSSEEventName(frame []byte) string {
-	for _, line := range bytes.Split(frame, []byte("\n")) {
-		trimmed := bytes.TrimSpace(bytes.TrimRight(line, "\r"))
-		if bytes.HasPrefix(trimmed, []byte("event:")) {
-			return strings.TrimSpace(string(trimmed[len("event:"):]))
+	// 同一事件可以多次设置 event，空行之前最后一个字段生效。
+	var name string
+	for line := range bytes.SplitSeq(frame, []byte("\n")) {
+		if value, ok := helps.ResponsesSSEEventField(line); ok {
+			name = value
 		}
 	}
-	return ""
+	return name
 }
 
 func responsesSSEDataLinesValid(chunk []byte) bool {
@@ -814,40 +807,24 @@ func responsesSSENeedsLineBreak(pending, chunk []byte) bool {
 	if chunk[0] == '\n' || chunk[0] == '\r' {
 		return false
 	}
+	// 字段名与冒号可以分属两块。此处插入换行会把 event: 的值误作注释。
+	if chunk[0] == ':' {
+		lastLine := pending[bytes.LastIndexByte(pending, '\n')+1:]
+		if _, _, partial := responsesSSEChunkField(bytes.TrimSpace(lastLine)); partial {
+			return false
+		}
+	}
 	trimmed := bytes.TrimLeft(chunk, " \t")
 	if len(trimmed) == 0 {
 		return false
 	}
 	for _, prefix := range [][]byte{[]byte("data:"), []byte("event:"), []byte("id:"), []byte("retry:"), []byte(":")} {
 		if bytes.HasPrefix(trimmed, prefix) {
-			return !responsesSSEDataEndsInsideJSONString(pending)
+			payload, _ := responsesSSEDataPayload(pending)
+			return !helps.SSEDataEndsInsideJSONString(payload)
 		}
 	}
 	return false
-}
-
-func responsesSSEDataEndsInsideJSONString(chunk []byte) bool {
-	payload, found := responsesSSEDataPayload(chunk)
-	payload = bytes.TrimSpace(payload)
-	if !found || len(payload) == 0 || (payload[0] != '{' && payload[0] != '[' && payload[0] != '"') {
-		return false
-	}
-	inString := false
-	escaped := false
-	for _, b := range payload {
-		if escaped {
-			escaped = false
-			continue
-		}
-		if inString && b == '\\' {
-			escaped = true
-			continue
-		}
-		if b == '"' {
-			inString = !inString
-		}
-	}
-	return inString
 }
 
 // OpenAIResponsesAPIHandler contains the handlers for OpenAIResponses API endpoints.
@@ -1206,6 +1183,16 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	}
 	framer := &responsesSSEFramer{failureEvent: failureEvent, isCodexClient: isCodexClient, plaintextTools: plaintextTools, canComplete: func() bool { return usage.StreamDeliverySupported(cliCtx) }}
 	var initialOutput bytes.Buffer
+	writeInitialOutput := func() error {
+		chunk := initialOutput.Bytes()
+		// 输入端已经处理过流首 BOM。过滤空行或私有事件后，若字段名中的 U+FEFF
+		// 恰好变成响应首字符，保留一个空行，避免客户端再次去掉它并误读 data 或 event。
+		const bom = "\ufeff"
+		if rest, ok := bytes.CutPrefix(chunk, []byte(bom)); ok && !bytes.HasPrefix(rest, []byte(bom)) && c.Writer.Size() <= 0 {
+			chunk = append([]byte{'\n'}, chunk...)
+		}
+		return writeResponsesSSEChunk(c.Writer, chunk)
+	}
 
 	// Peek at the first complete SSE data frame.
 	for {
@@ -1226,7 +1213,7 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 				safeErrMsg := sanitizeResponsesStreamErrorMessage(errMsg)
 				commitSSE()
 				if initialOutput.Len() > 0 {
-					if errWrite := writeResponsesSSEChunk(c.Writer, initialOutput.Bytes()); errWrite != nil {
+					if errWrite := writeInitialOutput(); errWrite != nil {
 						cliCancel(errWrite)
 						return
 					}
@@ -1277,7 +1264,7 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 					stopWaitKeepAlive()
 					commitSSE()
 					if initialOutput.Len() > 0 {
-						if errWrite := writeResponsesSSEChunk(c.Writer, initialOutput.Bytes()); errWrite != nil {
+						if errWrite := writeInitialOutput(); errWrite != nil {
 							cliCancel(errWrite)
 							return
 						}
@@ -1320,7 +1307,7 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 			stopKeepAlive()
 			stopWaitKeepAlive()
 			commitSSE()
-			if errWrite := writeResponsesSSEChunk(c.Writer, initialOutput.Bytes()); errWrite != nil {
+			if errWrite := writeInitialOutput(); errWrite != nil {
 				cliCancel(errWrite)
 				return
 			}

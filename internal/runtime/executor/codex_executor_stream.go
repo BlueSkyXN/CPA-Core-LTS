@@ -655,6 +655,14 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			}
 			return nil, false
 		}
+		nativeResponses := responseFormat == sdktranslator.FormatOpenAIResponse
+		nativeHTTPResponses := nativeResponses && from == sdktranslator.FormatOpenAIResponse && !cliproxyexecutor.DownstreamWebsocket(ctx)
+		var sentResponseData bool
+		if nativeResponses {
+			nextLine = codexResponsesTerminalLines(nextLine)
+		}
+		var eventName string
+		var pendingFields bool
 		for {
 			rawLine, ok := nextLine()
 			if !ok {
@@ -662,19 +670,43 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			}
 			rawLinesSeen++
 			line := applyCodexIdentityConfuseResponsePayload(rawLine, identityState)
+			if nativeResponses && codexEmptyDataField(line) {
+				// 空 data 只给同一事件的 JSON 增加空白，不会结束事件或清除失败头。
+				pendingFields = true
+				if !emitChunk(cliproxyexecutor.StreamChunk{Payload: append(bytes.Clone(line), '\n')}) {
+					return
+				}
+				continue
+			}
+			if nativeResponses && !bytes.HasPrefix(line, dataTag) {
+				if len(line) == 0 && (rawLinesSeen == 1 || pendingFields) {
+					// 保留流首空行和仅有控制字段的事件边界，避免下游重认 BOM 或沿用上一个失败头。
+					eventName, pendingFields = "", false
+					if !emitChunk(cliproxyexecutor.StreamChunk{Payload: []byte("\n")}) {
+						return
+					}
+					continue
+				}
+				if name, ok := helps.ResponsesSSEEventField(line); ok {
+					eventName = name
+				}
+				pendingFields = len(line) > 0
+			}
 			var translatedLine []byte
 			flushAfterLine := false
 			var completedData []byte
 			var usageDetail usage.Detail
 			var usageDetailOK bool
 			var retryErr error
-			terminalSuccess := false
+			stopAfterLine := false
 			cacheReasoningReplay := false
 			isIncompleteEvent := false
 
 			if transformed, ok := grokbuild.TransformKeepaliveSSELine(line, isGrokClient); ok {
 				translatedLine = transformed
 			} else if bytes.HasPrefix(line, dataTag) {
+				failedHeader := helps.ResponsesSSEErrorEvent(eventName)
+				eventName, pendingFields = "", false
 				data := bytes.TrimSpace(line[5:])
 				data = helps.RestoreCodexMultiAgentV2Response(data, optimizeMultiAgentV2)
 				reporter.SetUpstreamModel(helps.CodexUpstreamResponseModel(data))
@@ -689,7 +721,13 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 						return
 					}
 					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-					reporter.PublishFailure(ctx, streamErr)
+					if sentResponseData && eventType == "response.failed" && ojson.ValidBytes(data) {
+						// 单独的服务等级也会使解析器返回成功。只保留终帧明确上报的 token，包括显式零值。
+						if detail, ok := helps.ParseCodexUsageWithOutputItems(data, outputItemsByIndex, outputItemsFallback); ok && detail.TokenBreakdown.Valid() {
+							usageDetail = detail
+						}
+					}
+					reporter.PublishFailureWithDetail(ctx, usageDetail, streamErr)
 					emitError(streamErr)
 					return
 				}
@@ -729,7 +767,14 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 						}
 					}
 				case "response.completed", "response.incomplete", "response.done":
-					terminalSuccess = true
+					stopAfterLine = true
+					if failedHeader {
+						// 与公开 Responses 交付层保持一致，不缓存失败结果或补成功的工具输出。
+						detail, _ := helps.ParseCodexUsageWithOutputItems(data, outputItemsByIndex, outputItemsFallback)
+						reporter.PublishFailureWithDetail(ctx, detail, statusErr{code: http.StatusBadGateway, msg: "upstream Responses event reported failure"})
+						flushAfterLine = buffering
+						break
+					}
 					isIncompleteEvent = eventType == "response.incomplete"
 					data = normalizeCodexWebsocketCompletion(data)
 					if detail, ok := helps.ParseCodexUsageWithOutputItems(data, outputItemsByIndex, outputItemsFallback); ok {
@@ -798,6 +843,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				streamUsage.OK = true
 				if bufferLimitExceeded {
 					reporter.PublishFailureWithDetail(ctx, usageDetail, bufferLimitErr)
+				} else if nativeResponses && !isIncompleteEvent && !cliproxyexecutor.DownstreamWebsocket(ctx) && codexResponsesCompletionHasError(completedData) {
+					// HTTP 交付层已将正文中的明确错误判为失败。只同步统计结果，保留原用量和交付路径。
+					reporter.PublishFailureWithDetail(ctx, usageDetail)
 				} else {
 					reporter.Publish(ctx, usageDetail)
 				}
@@ -816,12 +864,26 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				emitError(bufferLimitErr)
 				return
 			}
+			// 原生 HTTP 的非终态 data 后仍可能有 event、id 等字段。去掉逐行转换
+			// 为 data 补的空行，保留字段顺序，等扫描器读到实际空行再结束该事件。
+			// 终态已由 codexResponsesTerminalLines 读到事件末尾。
+			if nativeHTTPResponses && !stopAfterLine && len(chunks) == 1 && bytes.HasPrefix(line, dataTag) {
+				if chunk := chunks[0]; bytes.HasPrefix(chunk, dataTag) && bytes.HasSuffix(chunk, []byte("\n\n")) {
+					chunks[0] = chunk[:len(chunk)-1]
+					pendingFields = true
+				}
+			}
 			for i := range chunks {
 				if ok := emitChunk(cliproxyexecutor.StreamChunk{Payload: chunks[i], Incomplete: isIncompleteEvent}); !ok {
 					return
 				}
 				if len(chunks[i]) > 0 {
 					emittedCount++
+					// 首个数据帧发出前仍可能重试或换账号，控制行和内部缓冲都不算交付。
+					if nativeHTTPResponses && !sentResponseData && !buffering {
+						payload, _ := helps.ResponsesSSEData(chunks[i])
+						sentResponseData = len(payload) > 0
+					}
 				}
 			}
 			if flushAfterLine {
@@ -829,7 +891,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					return
 				}
 			}
-			if terminalSuccess {
+			if stopAfterLine {
 				if isIncompleteEvent && len(chunks) == 0 {
 					select {
 					case out <- cliproxyexecutor.StreamChunk{Incomplete: true}:
@@ -875,6 +937,43 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		Chunks:   out,
 		Metadata: codexAbnormalReasoningRetryStreamMetadata(streamUsage, streamFinalizer),
 	}, nil
+}
+
+// 与 responsesSSEPayloadHasErrorForEvent 对完成帧的显式错误判断一致。
+func codexResponsesCompletionHasError(payload []byte) bool {
+	var fields [2]ojson.Result
+	for _, field := range ojson.GetManyBytesNoCopy(fields[:0], payload, "error", "response.error") {
+		if field.Exists() && field.Type != ojson.Null {
+			return true
+		}
+	}
+	return false
+}
+
+func codexEmptyDataField(line []byte) bool {
+	value, ok := bytes.CutPrefix(line, dataTag)
+	return ok && len(bytes.Trim(value, " \t")) == 0
+}
+
+// 终态 data 后仍可有 event 字段。与多行 data 的扫描方式一致，先交付当前事件的
+// 控制字段，再交付完整正文。读到空行即可结束，不等连接关闭或下一事件。
+func codexResponsesTerminalLines(read func() ([]byte, bool)) func() ([]byte, bool) {
+	var terminal []byte
+	return func() ([]byte, bool) {
+		line, ok := read()
+		if terminal == nil && bytes.HasPrefix(line, dataTag) {
+			switch ojson.GetBytesNoCopy(line[len(dataTag):], "type").String() {
+			case "response.completed", "response.done", "response.incomplete":
+				terminal = bytes.Clone(line)
+				line, ok = read()
+			}
+		}
+		if terminal != nil && (!ok || len(line) == 0 || (bytes.HasPrefix(line, dataTag) && !codexEmptyDataField(line))) {
+			line, terminal = terminal, nil
+			return line, true
+		}
+		return line, ok
+	}
 }
 
 func requestModelNameWithDoc(originalPayload []byte, doc *ojson.Doc) string {

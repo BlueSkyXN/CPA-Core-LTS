@@ -1785,6 +1785,240 @@ patches:
     state: required
     retire_when: Upstream returns a bounded non-secret refresh summary and sanitizes both single and batch failures, with the two regressions passing.
 
+  - id: responses-sse-completed-done-delivery
+    reason: A response.done payload with response.status completed must restore missing tool output and finish delivery without waiting for producer EOF. Preserve the original SSE header and JSON type, authoritative output, and error precedence.
+    introduced_in: 3ad2060047afe8c7e7b73d981c65fc3dd6da1ecd
+    affected_upstream_range: Through v8.1.38 (41c5a7007). Since 2dcb868ce, a response.completed header no longer triggers repair for a completed response.done payload. Matching response.done headers already lacked that handling.
+    files:
+      - sdk/api/handlers/openai/openai_responses_handlers.go
+      - sdk/api/handlers/openai/openai_responses_done_test.go
+      - sdk/api/handlers/openai/openai_responses_handlers_stream_test.go
+    regression_tests:
+      - TestResponsesSSECompletedDoneDelivery
+      - TestResponsesSSEDoneRequiresCompletedStatus
+      - TestResponsesSSEFramerDoesNotPromoteNonTerminalPayloadOnTerminalEvent
+      - TestForwardResponsesStreamRepairsEmptyTerminalOutputFromDoneItems
+      - TestForwardResponsesStreamPreservesResponseFailedEventAndEnvelopeForAllClients
+    upstream_issue_or_pr: router-for-me/CLIProxyAPI@2dcb868ce5579c294e8891db7447e1214d4ee150
+    state: required
+    retire_when: Upstream handles explicitly completed response.done frames for both output recovery and delivery acknowledgment without changing wire types or promoting non-terminal events, and the listed regressions pass without this delta.
+
+  - id: responses-sse-split-error-header
+    reason: Splitting an event field at its colon or inside a trailing failure name must not turn a failed response into a successful delivery, restore tool output, or record success.
+    introduced_in: 62d8f06896e46a92d2e8d58407de89cf4dfb5002
+    affected_upstream_range: Through v8.1.38 (41c5a7007). LTS 0.2.25 and 0.2.26 already lost the split header for response.completed. With 3ad206004 a completed response.done body could also override the lost failure.
+    files:
+      - sdk/api/handlers/openai/openai_responses_handlers.go
+      - sdk/api/handlers/openai/openai_responses_boundaries_test.go
+      - sdk/api/handlers/openai/openai_responses_done_test.go
+    regression_tests:
+      - TestResponsesSSESplitFailureHeader
+      - TestResponsesSSEDoneRequiresCompletedStatus
+    upstream_issue_or_pr: not-filed
+    state: required
+    retire_when: Upstream preserves error precedence for split event names in either field order and both tests pass without this delta.
+
+  - id: responses-sse-split-data-delivery
+    reason: Preserve the final blank line of a data-only response and validate multiline JSON across transport boundaries without consuming a following event or inserting a line break inside a string.
+    introduced_in: 62d8f06896e46a92d2e8d58407de89cf4dfb5002
+    affected_upstream_range: Through v8.1.38 (41c5a7007). The validator in both LTS 0.2.25 and 0.2.26 drops a standalone final newline after forwarding a partial frame.
+    files:
+      - sdk/api/handlers/handlers_stream.go
+      - sdk/api/handlers/openai/openai_responses_handlers.go
+      - internal/runtime/executor/helps/sse_json_assembler.go
+      - sdk/api/handlers/openai/openai_responses_boundaries_test.go
+      - sdk/api/handlers/stream_forwarder_test.go
+    regression_tests:
+      - TestResponsesSSESplitDataOnlyTerminator
+      - TestResponsesSSESplitAfterEmptyMetadata
+      - TestResponsesSSESplitAfterSeparateEvent
+      - TestResponsesSSESplitPluginUsage
+      - TestSSEJSONValidationStateSplitCRLFVariants
+    upstream_issue_or_pr: not-filed
+    state: required
+    retire_when: Upstream delivers the same Responses events across byte boundaries, including data-only completions before producer EOF and separately supplied fields with explicit line endings, and the listed tests pass without this delta.
+
+  - id: responses-direct-plugin-split-usage
+    reason: Read complete original Responses events before stream interception so token fields crossing chunks retain their values. Publish once using the existing delivery outcome.
+    introduced_in: 62d8f06896e46a92d2e8d58407de89cf4dfb5002
+    affected_upstream_range: Through v8.1.38 (41c5a7007). LTS 0.2.25 and 0.2.26 both parse each direct plugin chunk independently and can lose otherwise valid usage.
+    files:
+      - sdk/api/handlers/handlers_plugin_executor_usage.go
+      - sdk/api/handlers/handlers_stream.go
+      - sdk/api/handlers/handlers_plugin_executor_usage_test.go
+      - sdk/api/handlers/openai/openai_responses_boundaries_test.go
+    regression_tests:
+      - TestResponsesSSESplitPluginUsage
+      - TestHandlerPluginExecutorSplitResponsesUsageBeforeInterception
+      - TestHandlerPluginExecutorPublishesUsageStreamCodex
+      - TestHandlerPluginExecutorPublishesStreamCancellation
+    upstream_issue_or_pr: not-filed
+    state: required
+    retire_when: Upstream preserves original direct plugin usage for split, multiline and intercepted Responses events on success and failure, and the listed tests pass without this delta.
+
+  - id: responses-direct-plugin-nested-usage
+    reason: A complete inner JSON object must not close a pending multiline Responses event. Preserve original usage across a split before its newline and when a plugin sends explicitly delimited control and data fields in separate chunks.
+    introduced_in: cb8b4bfa5ba16acb22d746e9f422422754914a1e
+    affected_upstream_range: Downstream correction to 62d8f0689 on v8.1.38 (41c5a7007). The initial chunk observer could lose counts previously recorded by 581bdbb73 for a nested response object or a separately supplied id or comment.
+    files:
+      - sdk/api/handlers/handlers_plugin_executor_usage.go
+      - sdk/api/handlers/handlers_plugin_executor_usage_test.go
+      - sdk/api/handlers/openai/openai_responses_boundaries_test.go
+    regression_tests:
+      - TestResponsesSSESplitNestedUsage
+      - TestHandlerPluginExecutorSplitResponsesUsageBeforeInterception
+      - TestPluginExecutorResponsesUsageIgnoresControlText
+    upstream_issue_or_pr: downstream-only
+    state: required
+    retire_when: The direct plugin observer retains original usage once across nested multiline JSON and separately supplied fields with explicit line endings without interpreting control text as usage, and all three tests pass without this delta.
+
+  - id: responses-sse-byte-stream-framing
+    reason: HTTP plugin callback boundaries carry no SSE syntax. Assemble complete events for delivery and original usage so an example in a control field cannot replace the real terminal response or change its token counts. Require explicit line endings between plugin fields.
+    introduced_in: 03f61727df03d6f3593052cbbc110bca55d2ca95
+    affected_upstream_range: Through v8.1.38 (41c5a7007). LTS 0.2.25 and 0.2.26 can count control text split before a data prefix. With 62d8f0689 and cb8b4bfa5 a prefix split across three chunks can also displace the real response.
+    files:
+      - internal/runtime/executor/helps/responses_sse.go
+      - internal/runtime/executor/helps/responses_sse_test.go
+      - internal/runtime/executor/helps/responses_usage_helpers.go
+      - internal/pluginhost/adapters_executor_usage.go
+      - internal/pluginhost/adapters_executor_usage_test.go
+      - internal/pluginhost/adapters_executors.go
+      - internal/pluginhost/adapters_executors_lts.go
+      - internal/pluginhost/adapters_executors_usage_test.go
+      - sdk/api/handlers/handlers_stream.go
+      - sdk/api/handlers/handlers_stream_bootstrap_test.go
+      - sdk/api/handlers/handlers_plugin_executor_usage.go
+      - sdk/api/handlers/handlers_plugin_executor_usage_test.go
+      - sdk/api/handlers/openai/openai_responses_handlers.go
+      - sdk/api/handlers/openai/openai_responses_boundaries_test.go
+      - sdk/api/handlers/openai/openai_responses_handlers_stream_error_test.go
+      - docs/lts/responses-client-compatibility.md
+      - examples/plugin/README.md
+    regression_tests:
+      - TestResponsesSSEBufferPreservesEventBoundaries
+      - TestResponsesSSEDataUsesPhysicalFields
+      - TestResponsesSSEOnlyInitialBOMIsIgnored
+      - TestResponsesSSEControlFieldFragments
+      - TestResponsesSSEWaitsForRealDelimiter
+      - TestResponsesSSEExactErrorEvent
+      - TestResponsesSSEIgnoresUnknownFieldWithJSONValue
+      - TestNativeResponsesPluginSSEBoundaries
+      - TestExecutorAdapterExecuteStreamLargeSSELineKeepsUsage
+      - TestPluginExecutorResponsesUsageIgnoresControlText
+      - TestHandlerPluginExecutorSplitResponsesUsageBeforeInterception
+      - TestExecuteStreamWithAuthManager_AllowsSplitOpenAIResponsesSSEEventLines
+      - TestResponsesHandlerAcceptsMultilineDataAcrossExecutorChunks
+      - TestResponsesHandlerFlushesDataOnlyFrameBeforeStreamingError
+    upstream_issue_or_pr: downstream-only
+    state: required
+    retire_when: Both plugin routes and the HTTP handler preserve response identity, tool output, terminal status and original usage for arbitrarily split SSE through the terminating blank line, and all listed tests pass without this delta.
+
+  - id: responses-codex-producer-boundaries
+    reason: Restore separators at the built-in line producer and wait for the last event field before accepting terminal JSON. Keep delivery and usage consistent for explicit error names, empty data lines, CR, CRLF, LF and a leading UTF-8 BOM.
+    introduced_in: 03f61727df03d6f3593052cbbc110bca55d2ca95
+    affected_upstream_range: Through v8.1.38 (41c5a7007). Codex and related translators emit scanned lines without their original delimiters. The native executor can settle usage before a trailing error header arrives.
+    files:
+      - internal/runtime/executor/codex_executor_stream.go
+      - internal/runtime/executor/codex_executor_sse_events_test.go
+      - internal/runtime/executor/helps/codex_sse_scanner.go
+      - internal/runtime/executor/helps/codex_sse_scanner_test.go
+      - internal/runtime/executor/helps/claude_input_tokens.go
+      - internal/runtime/executor/helps/responses_sse.go
+      - internal/runtime/executor/helps/responses_usage_helpers.go
+      - internal/runtime/executor/apply_patch_bridge_test.go
+      - internal/runtime/executor/apply_patch_integration_test.go
+      - internal/runtime/executor/apply_patch_repair_test.go
+    regression_tests:
+      - TestCodexSSEScannerStreamStartAndCR
+      - TestCodexResponsesStreamPreservesSSEBoundaries
+      - TestCodexResponsesTerminalFieldsAndUsage
+      - TestCodexExecuteStreamTreatsAnEventSplitAcrossDataLinesAsOneEvent
+      - TestApplyPatchBridgeLiveHTTPPreviewMatrix
+      - TestApplyPatchHTTPGatewayErrorMatrix
+      - TestApplyPatchXAIWebsocketFailureMatrix
+      - TestApplyPatchRepairResponsesSourceTerminalHTTP
+    upstream_issue_or_pr: not-filed
+    state: required
+    retire_when: Upstream producers supply complete Responses SSE boundaries, preserve the last event name and settle terminal usage with the same outcome as the client. All listed tests must pass without this delta.
+
+  - id: responses-sse-client-initial-bom
+    reason: Dropping a blank line or filtering a private event can move a field name starting with U+FEFF to the first byte of the HTTP response. Keep that field unknown after the client decodes its stream so it cannot create a second completion or a false failure header.
+    introduced_in: 7838e2bd07a2cae6610ceef7abccd9d1a10b3b24
+    affected_upstream_range: Through v8.1.38 (41c5a7007). After 03f61727d the server can parse the correct event while the HTTP client still sees an extra event after removing a leading BOM.
+    files:
+      - sdk/api/handlers/openai/openai_responses_handlers.go
+      - sdk/api/handlers/openai/openai_responses_boundaries_test.go
+    regression_tests:
+      - TestResponsesSSEClientDecodesOnlyStreamStartBOM
+      - TestResponsesSSEControlFieldFragments
+      - TestResponsesSSEExactErrorEvent
+    upstream_issue_or_pr: downstream-only
+    state: required
+    retire_when: The HTTP client and server agree on data and error fields after one initial BOM decode, including when preceding blank lines or private events are omitted, and all listed tests pass without this delta.
+
+  - id: codex-responses-explicit-error-usage
+    reason: A native HTTP Responses completion can carry a non-null error or response.error. The client and lifecycle already report failure. Publish the same outcome with the existing Codex usage, token details and attribution.
+    introduced_in: 53966f93960e6863b8fa80700b5a977fd64789d5
+    affected_upstream_range: Through v8.1.38 (41c5a7007). Reproduced on LTS 0.2.25 and 0.2.26 for both response.completed and response.done before the SSE framing changes.
+    files:
+      - internal/runtime/executor/codex_executor_stream.go
+      - internal/runtime/executor/codex_executor_sse_events_test.go
+    regression_tests:
+      - TestCodexResponsesTerminalUsageHonorsExplicitBodyError
+      - TestCodexResponsesTerminalFieldsAndUsage
+    upstream_issue_or_pr: downstream-only
+    state: required
+    retire_when: Native Codex HTTP Responses usage agrees with the client on explicit error fields in both completion types, ignores absent and null errors, preserves token counts and attribution, and the listed tests pass without this delta.
+
+  - id: codex-responses-failed-stream-reported-usage
+    reason: After sending native HTTP Responses data, Codex discarded the token counts reported by a response.failed event. Retain its validated consumption in the original failed attempt, including explicit zeros, without changing the error or publishing another record.
+    introduced_in: d0bdcd2d8f5b671e1c6768c00c4829870e587cb8
+    affected_upstream_range: Through v8.1.38 (41c5a7007). Reproduced on LTS 0.2.25, 0.2.26 and 017dd19eb. Non-streaming HTTP already preserves the reported failure usage.
+    files:
+      - internal/runtime/executor/codex_executor_stream.go
+      - internal/runtime/executor/codex_executor_sse_events_test.go
+    regression_tests:
+      - TestCodexResponsesFailedStreamRetainsReportedUsage
+      - TestCodexResponsesTerminalUsageHonorsExplicitBodyError
+      - TestCodexResponsesTerminalFieldsAndUsage
+    upstream_issue_or_pr: downstream-only
+    state: required
+    retire_when: Native HTTP streams preserve explicit failure token counts and attribution once after output, leave missing usage and bootstrap retries unchanged, and the listed regressions pass without this delta.
+
+  - id: codex-responses-nonterminal-event-boundary
+    reason: The Codex line translator added an empty line immediately after a complete JSON value. An event field following that data was lost, so an HTTP client could receive unnamed deltas or private metadata. Keep the fields together until the upstream blank line.
+    introduced_in: 9811446979cd23993ec448be1b369a5674cc5405
+    affected_upstream_range: Through v8.1.38 (41c5a7007). Reproduced on f5d4b53cb after the downstream Responses framing change.
+    files:
+      - internal/runtime/executor/codex_executor_stream.go
+      - internal/runtime/executor/codex_executor_sse_events_test.go
+      - sdk/api/handlers/openai/openai_responses_codex_sse_test.go
+    regression_tests:
+      - TestResponsesCodexNonterminalEventFields
+      - TestCodexResponsesStreamPreservesSSEBoundaries
+      - TestCodexResponsesTerminalFieldsAndUsage
+    upstream_issue_or_pr: downstream-only
+    state: required
+    retire_when: Codex HTTP streams retain the last event field and filter private events across line boundaries, dispatch public events without waiting for the next one, and pass the listed regressions without this delta.
+
+  - id: responses-selected-plugin-multiline-delivery
+    reason: Selected-account plugins inspected individual data lines for completion. When the type spanned lines and the producer stayed open, a successful HTTP delivery was recorded as a client cancellation. Read the full event and respect the HTTP write result, including actual cancellation.
+    introduced_in: b053f5ba5ad5294c9e0796c3641763df2428370a
+    affected_upstream_range: Through v8.1.38 (41c5a7007). Reproduced for response.completed on 767fe397f and for both response.completed and response.done on f5d4b53cb.
+    files:
+      - internal/pluginhost/adapters_executor_usage.go
+      - internal/pluginhost/adapters_executors.go
+      - internal/pluginhost/adapters_executors_usage_test.go
+      - internal/pluginhost/adapters_responses_delivery_test.go
+    regression_tests:
+      - TestSelectedResponsesMultilineDeliveryUsage
+      - TestExecutorAdapterExecuteStreamClientDisconnectBeforeTerminalChunkPublishesFailure
+      - TestExecutorAdapterExecuteStreamDeliveryErrorAfterTerminalChunkPublishesFailure
+      - TestExecutorAdapterExecuteStreamClientDisconnectAfterTerminalChunkPublishesSuccess
+    upstream_issue_or_pr: downstream-only
+    state: required
+    retire_when: The selected account records the original usage once, agrees with HTTP delivery for multiline completions, explicit failures, disconnections and write errors, and passes the listed regressions without this delta.
+
   - id: responses-stream-error-flat-compatibility
     reason: Existing clients consume top-level code and message in Responses error events. Preserve them additively while accepting nested details and exact sequence numbers.
     introduced_in: d59402803da4e46a2300a4947aba96cd153ab64e

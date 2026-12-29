@@ -1068,6 +1068,10 @@ func (a *executorAdapter) translateExecutorStreamPayload(ctx context.Context, pr
 	}
 	if prepared.requestedFormat == sdktranslator.FormatOpenAIResponse {
 		for i, frame := range frames {
+			if prepared.outputFormat == sdktranslator.FormatOpenAIResponse && bytes.HasSuffix(frame, []byte("\n\n")) {
+				frames[i] = helps.EnsureResponsesSSEUsageDetails(frame)
+				continue
+			}
 			frames[i] = helps.EnsureResponsesUsageDetails(frame)
 		}
 	}
@@ -1392,7 +1396,13 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 	}
 	internallogging.SetResponseHeaders(ctx, cloneHeader(pluginResp.Headers))
 	if reporter != nil && !isClaudePluginOpenAI(prepared) {
-		delivery := &pluginStreamDelivery{done: make(chan struct{}), stop: usage.SupportStreamDelivery(ctx)}
+		delivery := &pluginStreamDelivery{
+			done: make(chan struct{}),
+			stop: usage.SupportStreamDelivery(ctx),
+			responsesHTTP: prepared.outputFormat == sdktranslator.FormatOpenAIResponse &&
+				prepared.requestedFormat == sdktranslator.FormatOpenAIResponse &&
+				!coreexecutor.DownstreamWebsocket(ctx) && usage.StreamDeliveryTracked(ctx),
+		}
 		ctx = context.WithValue(ctx, pluginStreamDeliveryKey{}, delivery)
 		streamCtx = context.WithValue(streamCtx, pluginStreamDeliveryKey{}, delivery)
 	}
@@ -1826,8 +1836,13 @@ func (a *executorAdapter) mapExecutorStreamChunks(ctx context.Context, in <-chan
 			if delivery != nil {
 				if mapped.Err != nil {
 					delivery.stop()
+				} else if !delivery.terminal {
+					if delivery.responsesHTTP {
+						isTerminal = responsesDeliveryTerminal(mapped.Payload)
+					} else {
+						isTerminal = helps.ObservePluginExecutorTerminalChunk(mapped.Payload, &terminalBuf)
+					}
 				}
-				isTerminal = mapped.Err == nil && !delivery.terminal && helps.ObservePluginExecutorTerminalChunk(mapped.Payload, &terminalBuf)
 			}
 			select {
 			case <-ctx.Done():

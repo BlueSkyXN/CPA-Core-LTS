@@ -56,8 +56,8 @@ func (*prematureResponsesStreamExecutor) ExecuteStream(_ context.Context, _ *cor
 		return &coreexecutor.StreamResult{Chunks: chunks}, nil
 	}
 	if req.Model == crossChunkMultilineResponsesModel {
-		chunks <- coreexecutor.StreamChunk{Payload: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",")}
-		chunks <- coreexecutor.StreamChunk{Payload: []byte("data: \"response\":{\"id\":\"resp-1\",\"status\":\"completed\"}}\n\n")}
+		chunks <- coreexecutor.StreamChunk{Payload: []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\r")}
+		chunks <- coreexecutor.StreamChunk{Payload: []byte("\ndata: \"response\":{\"id\":\"resp-1\",\"status\":\"completed\"}}\n\n")}
 		close(chunks)
 		return &coreexecutor.StreamResult{Chunks: chunks}, nil
 	}

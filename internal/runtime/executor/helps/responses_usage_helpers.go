@@ -31,20 +31,22 @@ func EnsureResponsesUsageDetails(payload []byte) []byte {
 		return doc.Bytes()
 	}
 
-	// 2. SSE frames: Scan lines for data: prefixed lines and patch their JSON payloads.
+	return EnsureResponsesSSEUsageDetails(payload)
+}
+
+// EnsureResponsesSSEUsageDetails 仅处理实际 data 字段。未知字段也可能以 '{' 开头，
+// 将它当成独立 JSON 改写会丢掉事件分隔符，吞掉下一条真正的响应。
+func EnsureResponsesSSEUsageDetails(payload []byte) []byte {
 	if bytes.Contains(payload, []byte("data:")) {
 		lines := bytes.Split(payload, []byte("\n"))
 		modified := false
 		for i, line := range lines {
-			trimmedLine := bytes.TrimSpace(line)
-			if !bytes.HasPrefix(trimmedLine, []byte("data:")) {
+			if !bytes.HasPrefix(line, []byte("data:")) {
 				continue
 			}
 			prefixLen := len("data:")
 			if bytes.HasPrefix(line, []byte("data: ")) {
 				prefixLen = len("data: ")
-			} else if bytes.HasPrefix(line, []byte("data:")) {
-				prefixLen = len("data:")
 			}
 			dataPayload := bytes.TrimSpace(line[prefixLen:])
 			if len(dataPayload) == 0 || dataPayload[0] != '{' {

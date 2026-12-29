@@ -33,6 +33,22 @@ client:
 
 只在每个内容块都是非空 `input_text` 时才将委派视为可转换的明文。`encrypted_content` 也可能包装了被客户端误标的明文；字段名本身不能证明字节已经加密。CPA 仍要求明确的明文来源，因此会拒绝部分实际可读但来源无法确认的历史消息。原生 Codex 的加密历史继续保留。
 
+## 流式 Responses 的事件边界
+
+通过 HTTP 向 `POST /v1/responses` 返回原生 `openai-response` 流的插件，请在每个 SSE 字段后保留换行，在每个事件末尾再写一个空行。可以使用 LF、CRLF 或 CR。一次回调可以发送多个事件，也可以在字段名、UTF-8 字符或 JSON 值中间切块。Core 收到完整终帧就能结束交付，无需等插件关闭连接。
+
+例如，以下三块拼接后是一条完整事件：
+
+```json
+["event: response.completed\n", "da", "ta: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[]}}\n\n"]
+```
+
+**旧插件升级时请检查换行。** 如果分两次发送 `event: response.completed` 和 `data: …`，中间没有换行，后者仍是事件名的一部分。Core 不再把回调边界当作换行。这类流可能没有可交付的终帧，也读不到其中的用量。内置逐行执行器会在已知行边界处还原分隔符。原生 WebSocket 继续使用消息边界。
+
+只在流首识别一个 UTF-8 BOM。字段名从行首开始，冒号后只去掉一个 ASCII 空格。例如 `event:  response.failed` 的事件名以空格开头。多行 `data` 按顺序合并，同一事件最后一个 `event` 字段生效。真实的 `response.failed`、`response.error` 或 `error` 事件头优先于成功终帧，正文中的明确错误仍按失败处理。
+
+当 `response.done` 正文的 `response.status` 为 `completed` 且输出为空时，交付层可以从先前的 `response.output_item.done` 恢复工具调用。已有输出保持原样。插件用量从拦截器改写前的原始数据中读取，控制字段或注释中的示例不会计入。
+
 ## 推理回放缓存的自愈重试
 
 Claude→Codex 的推理回放缓存由 CPA 注入。上游以 `thinking_signature_invalid`（含 `invalid_encrypted_content`）拒绝请求、且该次尝试确实注入过缓存条目时，CPA 清除对应缓存，并用不注入缓存的原始客户端历史在同凭据上重试一次。判定条件全部满足才重试：失败分类命中、缓存注入成立、流式请求尚未向客户端交付任何内容（重试只发生在响应状态码检查和流交付前的缓冲扫描阶段）。重试仍失败则按原错误返回，不再重试、不换凭据、不跨模型。

@@ -76,6 +76,11 @@ func (state *ClaudeInputTokenState) FinalizeTranslatedUsage(ctx context.Context,
 	}
 	if responseFormat == sdktranslator.FormatOpenAIResponse {
 		for i, chunk := range chunks {
+			// Codex、xAI、Meta 在此交付的是已经扫描或生成的一行；插件的原始网络分片不走此分支。
+			if state != nil && state.upstreamFormat == sdktranslator.FormatCodex {
+				chunks[i] = frameResponsesLine(EnsureResponsesSSEUsageDetails(chunk))
+				continue
+			}
 			chunks[i] = EnsureResponsesUsageDetails(chunk)
 		}
 	}

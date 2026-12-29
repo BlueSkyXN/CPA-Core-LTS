@@ -341,14 +341,15 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 	}
 	var responseSSEValidator *sseJSONValidationState
 	if responseProtocol == "openai-response" {
-		responseSSEValidator = &sseJSONValidationState{}
+		responseSSEValidator = newSSEJSONValidationState(ctx)
 	}
 	stopDeliverySupport := coreusage.SupportStreamDelivery(execCtx)
 	go func() {
 		completionOutcome := pluginapi.RequestCompletionSucceeded
 		completionStatus := http.StatusOK
 		var completionErr error
-		var streamUsage helps.StreamUsageBuffer
+		var streamUsage pluginExecutorStreamUsage
+		streamUsage.frames.Websocket = coreexecutor.DownstreamWebsocket(ctx)
 		var terminalDelivered bool
 		var terminalBuf []byte
 		defer func() {
@@ -362,6 +363,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 			lifecycle.complete(completionOutcome, completionStatus, completionErr)
 			finalMeasurements := measurementCollector.Finalize()
 			if reporter != nil && !nestedTracker.hasNestedExecution() {
+				streamUsage.finish()
 				if len(finalMeasurements) > 0 {
 					streamUsage.ObserveMeasurements(finalMeasurements)
 				}
@@ -391,7 +393,8 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 			}
 			if !ok {
 				if responseSSEValidator != nil {
-					if errValidate := responseSSEValidator.Finish(); errValidate != nil {
+					tail, errValidate := responseSSEValidator.finishPayload()
+					if errValidate != nil {
 						completionOutcome = pluginapi.RequestCompletionFailed
 						completionStatus = http.StatusBadGateway
 						completionErr = errValidate
@@ -399,11 +402,24 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 						case errChan <- &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: errValidate}:
 						case <-done:
 						}
+					} else if len(tail) > 0 {
+						select {
+						case dataChan <- tail:
+							terminalDelivered = terminalDelivered || helps.ObservePluginExecutorTerminalChunk(tail, &terminalBuf)
+						case <-done:
+							completionOutcome, completionStatus, completionErr = pluginapi.RequestCompletionCanceled, 0, ctx.Err()
+						}
 					}
 				}
 				return
 			}
 			if chunk.Err != nil {
+				if tail := responseSSEValidator.beforeError(); len(tail) > 0 {
+					select {
+					case dataChan <- tail:
+					case <-done:
+					}
+				}
 				errMsg := executionErrorMessage(chunk.Err)
 				completionOutcome = pluginapi.RequestCompletionFailed
 				completionStatus = errMsg.StatusCode
@@ -418,7 +434,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 				continue
 			}
 			observePluginExecutorStreamTTFT(responseProtocol, reporter, chunk.Payload)
-			observePluginExecutorStreamUsage(responseProtocol, chunk.Payload, &streamUsage)
+			streamUsage.observe(responseProtocol, chunk.Payload)
 			payload := cloneBytes(chunk.Payload)
 			if streamInterceptorsActive {
 				chunkReq := pluginapi.StreamChunkInterceptRequest{
@@ -766,7 +782,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 
 	var responseSSEValidator *sseJSONValidationState
 	if responseProtocol == "openai-response" {
-		responseSSEValidator = &sseJSONValidationState{}
+		responseSSEValidator = newSSEJSONValidationState(ctx)
 	}
 
 	// Header initialization and retries are synchronous. Do not capture the full
@@ -845,6 +861,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 				return
 			}
 			if chunk.Err != nil {
+				bootstrapPayload = responseSSEValidator.beforeError()
 				bootstrapStreamErr = chunk.Err
 				return
 			}
@@ -903,7 +920,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	}
 	for bootstrapRetries := 0; !streamCanceledBeforeRead; {
 		readInitialStreamChunks()
-		if streamCanceledBeforeRead || bootstrapErr != nil || bootstrapStreamErr == nil {
+		if streamCanceledBeforeRead || bootstrapErr != nil || bootstrapStreamErr == nil || len(bootstrapPayload) > 0 {
 			break
 		}
 		if bootstrapRetries >= maxBootstrapRetries || !bootstrapEligible(bootstrapStreamErr) {
@@ -949,7 +966,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		bootstrapChunkIndex = 0
 		bootstrapHistoryChunks = nil
 		if responseSSEValidator != nil {
-			responseSSEValidator = &sseJSONValidationState{}
+			responseSSEValidator = newSSEJSONValidationState(ctx)
 		}
 		chunks = retryResult.Chunks
 		if chunks == nil {
@@ -1037,6 +1054,12 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			if streamInterceptorsActive && streamChunkPayloadIncludesHistory(interceptorHost) {
 				historyChunks = appendStreamInterceptorHistory(historyChunks, bootstrapPayload)
 			}
+			if bootstrapStreamErr != nil {
+				errMsg := executionErrorMessage(bootstrapStreamErr)
+				completionOutcome, completionStatus, completionErr = pluginapi.RequestCompletionFailed, errMsg.StatusCode, bootstrapStreamErr
+				_ = sendErr(errMsg)
+				return
+			}
 		}
 		for {
 			chunk, ok, canceled := nextStreamChunk(ctx, nil, &streamClosedBeforeRead, chunks)
@@ -1050,17 +1073,23 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			}
 			if !ok {
 				if responseSSEValidator != nil {
-					if errValidate := responseSSEValidator.Finish(); errValidate != nil {
+					tail, errValidate := responseSSEValidator.finishPayload()
+					if errValidate != nil {
 						errMsg := &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: errValidate}
 						completionOutcome = pluginapi.RequestCompletionFailed
 						completionStatus = errMsg.StatusCode
 						completionErr = errMsg.Error
 						_ = sendErr(errMsg)
+					} else if len(tail) > 0 && !sendData(tail, false) {
+						completionOutcome, completionStatus, completionErr = pluginapi.RequestCompletionCanceled, 0, ctx.Err()
 					}
 				}
 				return
 			}
 			if chunk.Err != nil {
+				if tail := responseSSEValidator.beforeError(); len(tail) > 0 {
+					_ = sendData(tail, chunk.PairedTerminalError)
+				}
 				errMsg := executionErrorMessage(chunk.Err)
 				completionOutcome = pluginapi.RequestCompletionFailed
 				completionStatus = errMsg.StatusCode
@@ -1106,112 +1135,81 @@ func resourceAccessStreamError(err error) <-chan *interfaces.ErrorMessage {
 }
 
 type sseJSONValidationState struct {
-	pending        []byte
-	pendingErr     error
-	prevEndsWithCR bool
+	frames     helps.ResponsesSSEBuffer
+	pendingErr error
 }
 
+func newSSEJSONValidationState(ctx context.Context) *sseJSONValidationState {
+	return &sseJSONValidationState{frames: helps.ResponsesSSEBuffer{Websocket: coreexecutor.DownstreamWebsocket(ctx)}}
+}
+
+// 校验和交付使用同一帧边界。只要还没收到空行，就算 data 恰好是有效 JSON，
+// 同一事件也可能继续携带 data 或显式失败的 event 字段。
 func (s *sseJSONValidationState) AddChunk(chunk []byte) ([]byte, error) {
 	if s.pendingErr != nil {
-		errPending := s.pendingErr
+		err := s.pendingErr
 		s.pendingErr = nil
-		return nil, errPending
+		return nil, err
 	}
-	if len(chunk) == 0 {
-		return nil, nil
-	}
-	if s.prevEndsWithCR {
-		if chunk[0] == '\n' {
-			chunk = chunk[1:]
-		}
-		s.prevEndsWithCR = false
-	}
-	if len(chunk) == 0 {
-		return nil, nil
-	}
-	endsWithCR := chunk[len(chunk)-1] == '\r'
-	chunk = bytes.ReplaceAll(chunk, []byte("\r\n"), []byte("\n"))
-	chunk = bytes.ReplaceAll(chunk, []byte("\r"), []byte("\n"))
-	s.prevEndsWithCR = endsWithCR
-	if len(s.pending) > 0 && !bytes.HasSuffix(s.pending, []byte("\n")) && !bytes.HasPrefix(chunk, []byte("\n")) {
-		first := bytes.TrimSpace(bytes.SplitN(chunk, []byte("\n"), 2)[0])
-		if bytes.HasPrefix(first, []byte("data:")) || bytes.HasPrefix(first, []byte("event:")) {
-			s.pending = append(s.pending, '\n')
-		}
-	}
-	s.pending = append(s.pending, chunk...)
-
+	frames, err := s.frames.Feed(chunk)
 	var output []byte
-	for {
-		frameEnd := bytes.Index(s.pending, []byte("\n\n"))
-		if frameEnd < 0 {
+	for _, frame := range frames {
+		if invalid := validateSSEFrameDataJSON(frame); invalid != nil {
+			err = invalid
 			break
 		}
-		frameEnd += 2
-		frame := s.pending[:frameEnd]
-		if errValidate := validateSSEFrameDataJSON(frame); errValidate != nil {
-			if len(output) > 0 {
-				s.pending = s.pending[:0]
-				s.pendingErr = errValidate
-				return output, nil
-			}
-			return nil, errValidate
+		if len(output) == 0 {
+			output = frame
+		} else {
+			output = append(output, frame...)
 		}
-		output = append(output, frame...)
-		copy(s.pending, s.pending[frameEnd:])
-		s.pending = s.pending[:len(s.pending)-frameEnd]
 	}
-
-	if len(bytes.TrimSpace(s.pending)) == 0 {
-		s.pending = s.pending[:0]
+	if len(output) > 0 {
+		// 已验证的事件先交付，下一次读取或 EOF 再报告随后的格式错误。
+		s.pendingErr = err
 		return output, nil
 	}
-	payload, found := sseJSONValidationDataPayload(s.pending)
-	payload = bytes.TrimSpace(payload)
-	if !found || len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) || json.Valid(payload) {
-		output = append(output, s.pending...)
-		s.pending = s.pending[:0]
+	return nil, err
+}
+
+func (s *sseJSONValidationState) finishPayload() ([]byte, error) {
+	tail := s.frames.Finish()
+	if s.pendingErr != nil {
+		err := s.pendingErr
+		s.pendingErr = nil
+		return nil, err
 	}
-	return output, nil
+	if len(bytes.TrimSpace(tail)) == 0 {
+		return nil, nil
+	}
+	if err := validateSSEFrameDataJSON(tail); err != nil {
+		return nil, err
+	}
+	return tail, nil
 }
 
 func (s *sseJSONValidationState) Finish() error {
-	s.prevEndsWithCR = false
-	if s.pendingErr != nil {
-		errPending := s.pendingErr
-		s.pendingErr = nil
-		s.pending = nil
-		return errPending
-	}
-	if len(bytes.TrimSpace(s.pending)) == 0 {
-		s.pending = nil
-		return nil
-	}
-	errValidate := validateSSEFrameDataJSON(s.pending)
-	s.pending = nil
-	return errValidate
+	_, err := s.finishPayload()
+	return err
 }
 
-func sseJSONValidationDataPayload(frame []byte) ([]byte, bool) {
-	var payload []byte
-	found := false
-	for _, line := range bytes.Split(frame, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if !bytes.HasPrefix(line, []byte("data:")) {
-			continue
-		}
-		if found {
-			payload = append(payload, '\n')
-		}
-		payload = append(payload, bytes.TrimSpace(line[len("data:"):])...)
-		found = true
+// 生产端报错时保留此前完整的数据内容，但不能用单独的控制行提前提交响应。
+func (s *sseJSONValidationState) beforeError() []byte {
+	if s == nil {
+		return nil
 	}
-	return payload, found
+	tail, err := s.finishPayload()
+	if err != nil {
+		return nil
+	}
+	if payload, ok := helps.ResponsesSSEData(tail); ok && len(payload) > 0 {
+		return tail
+	}
+	return nil
 }
 
 func validateSSEFrameDataJSON(frame []byte) error {
-	payload, found := sseJSONValidationDataPayload(frame)
-	payload = bytes.TrimSpace(payload)
+	payload, found := helps.ResponsesSSEData(frame)
 	if !found || len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) || json.Valid(payload) {
 		return nil
 	}

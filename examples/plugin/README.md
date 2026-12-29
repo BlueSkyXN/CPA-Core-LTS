@@ -161,6 +161,20 @@ plugins:
 
 `auth_id` selects a matching candidate when `delegate` is empty. `delegate` accepts `""`, `fill-first`, or `round-robin`; other non-empty values leave the pick unhandled. `deny` returns a scheduler error.
 
+## Native Responses SSE
+
+When an executor streams `openai-response` over HTTP, preserve every SSE line ending and the blank line after each event. The host reads successive `ExecutorStreamChunk.Payload` values as a byte stream. You can split a field across callbacks or send several events in one callback.
+
+```go
+chunks := []pluginapi.ExecutorStreamChunk{
+    {Payload: []byte("event: response.completed\n")},
+    {Payload: []byte("da")},
+    {Payload: []byte("ta: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[]}}\n\n")},
+}
+```
+
+If your plugin previously sent one field per callback without line endings, add LF, CRLF or CR after each field and an empty line after the final field. Without the separator, the next field becomes part of the previous value. The client may miss the completion and the host may miss its usage. Send the terminating blank line as soon as the event is ready so the client can finish while the producer is still open.
+
 ## Plugin Executor Error Handling and HTTP Status
 
 When a plugin executor encounters an upstream failure (such as `401 Unauthorized` for invalid credentials, `403 Forbidden` for model permission/quota limits, or `429 Too Many Requests` for rate limits), it should report the HTTP status code in the error envelope:

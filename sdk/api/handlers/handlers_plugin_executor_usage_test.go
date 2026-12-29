@@ -281,6 +281,84 @@ func TestHandlerPluginExecutorPublishesUsageStreamCodex(t *testing.T) {
 	}
 }
 
+func TestHandlerPluginExecutorSplitResponsesUsageBeforeInterception(t *testing.T) {
+	const pluginID = "test-split-responses-usage"
+	const replacement = "data: " + `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}` + "\n\n"
+	const event = "event: response.completed"
+	const start = `{"type":"response.completed",`
+	const usageStart = `{"service_tier":"default","usage":{"input_to`
+	const usageEnd = `kens":17,"output_tokens":5,"total_tokens":22}}`
+	const data = "data: " + start + `"response":` + usageStart + usageEnd + "}"
+	for name, parts := range map[string][]string{
+		"raw":                 {start + `"response":` + usageStart, usageEnd + "}"},
+		"sse":                 {event + "\r\ndata: " + start + "\r\ndata: " + `"response":` + usageStart, usageEnd + "}"},
+		"nested_before_lf":    {event + "\ndata: " + start + `"response":` + "\ndata: " + usageStart + usageEnd, "\ndata: }\n\n"},
+		"separate_id":         {event + "\n", "id: 9\n", data + "\n\n"},
+		"split_id":            {event, "\nid:", " 9", "\n" + data + "\n\n"},
+		"separate_comment":    {event + "\r", ": ping\r", data + "\r\r"},
+		"separate_retry":      {event + "\r", "\nretry: 50\r", "\n" + data + "\r\n\r\n"},
+		"separate_data_lines": {event + "\n", "data: " + start + "\n", `data: "response":` + usageStart + usageEnd + "}\n\n"},
+		"separate_nested":     {event + "\n", "data: " + start + `"response":`, "\ndata: " + usageStart + usageEnd, "\ndata: }\n\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			capture := newCapturePluginExecutorUsagePlugin(pluginID)
+			registerUsagePluginForTest(t, t.Name(), capture)
+			chunks := make(chan coreexecutor.StreamChunk, len(parts))
+			for _, part := range parts {
+				chunks <- coreexecutor.StreamChunk{Payload: []byte(part)}
+			}
+			close(chunks)
+
+			host := &mockPluginUsageHost{streamResult: &coreexecutor.StreamResult{Chunks: chunks}}
+			host.hasRouters = true
+			host.route = func(context.Context, pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+				return pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetExecutor, Target: pluginID}, true
+			}
+			h := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+			h.SetModelRouterHost(host)
+			h.SetPluginHost(&handlerInterceptorTestHost{
+				interceptStreamChunk: func(_ context.Context, req pluginapi.StreamChunkInterceptRequest) pluginapi.StreamChunkInterceptResponse {
+					if req.ChunkIndex == len(parts)-1 {
+						return pluginapi.StreamChunkInterceptResponse{Body: []byte(replacement)}
+					}
+					return pluginapi.StreamChunkInterceptResponse{DropChunk: req.ChunkIndex >= 0}
+				},
+			})
+			data, _, errs := h.ExecuteStreamWithAuthManager(t.Context(), "openai-response", "fixture", []byte(`{"model":"fixture","stream":true}`), "")
+			var wire []byte
+			for chunk := range data {
+				wire = append(wire, chunk...)
+			}
+			for errMsg := range errs {
+				t.Fatalf("stream error: %v", errMsg)
+			}
+			record := capture.waitRecord(t)
+			if string(wire) != replacement || record.Failed || record.ResponseServiceTier != "default" ||
+				record.Detail.InputTokens != 17 || record.Detail.OutputTokens != 5 || record.Detail.TotalTokens != 22 {
+				t.Fatalf("wire=%q failed=%t tier=%q usage=%+v", wire, record.Failed, record.ResponseServiceTier, record.Detail)
+			}
+			capture.assertNoRecord(t)
+		})
+	}
+}
+
+func TestPluginExecutorResponsesUsageIgnoresControlText(t *testing.T) {
+	const example = `data: {"type":"response.done","response":{"usage":{"input_tokens":17,"output_tokens":5,"total_tokens":22}}}` + "\n\n"
+	for _, prefix := range []string{"", "event: response.created\n"} {
+		for _, field := range []string{": ping ", "id: example ", "retry: ", "event: response.done", "x-note: "} {
+			for cut := 0; cut < len("data:"); cut++ {
+				var u pluginExecutorStreamUsage
+				for _, p := range []string{prefix + field, example[:cut], example[cut:]} {
+					u.observe("openai-response", []byte(p))
+				}
+				if detail, ok := u.Detail(); ok && detail.TotalTokens != 0 {
+					t.Errorf("counted an example inside %q at %d: %+v", prefix+field, cut, detail)
+				}
+			}
+		}
+	}
+}
+
 func TestHandlerPluginExecutorPublishesUsageNonStreamClaude(t *testing.T) {
 	targetPluginID := "custom-claude-plugin"
 	plugin := newCapturePluginExecutorUsagePlugin(targetPluginID)
