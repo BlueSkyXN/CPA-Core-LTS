@@ -132,9 +132,29 @@ func observePluginStreamFailure(buffer *helps.StreamUsageBuffer, err error) {
 type pluginStreamDeliveryKey struct{}
 
 type pluginStreamDelivery struct {
-	done     chan struct{}
-	stop     func()
-	terminal bool // written by the final output producer before closing done
+	done          chan struct{}
+	stop          func()
+	responsesHTTP bool
+	terminal      bool // written by the final output producer before closing done
+}
+
+// 原生 Responses 在转换前已按空行组帧。与 HTTP 交付层一样，先拼齐全部
+// data，再读正文类型。只有正文未指定类型时才采用最后一个 event 字段。
+func responsesDeliveryTerminal(frame []byte) bool {
+	payload, ok := helps.ResponsesSSEData(frame)
+	if !ok || !json.Valid(payload) {
+		return false
+	}
+	event := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String())
+	if event == "" {
+		for line := range bytes.SplitSeq(frame, []byte{'\n'}) {
+			if name, found := helps.ResponsesSSEEventField(line); found {
+				event = name
+			}
+		}
+	}
+	return event == "response.completed" || event == "response.incomplete" ||
+		(event == "response.done" && ojson.GetBytesNoCopy(payload, "response.status").Str == "completed")
 }
 
 func (u *formalPluginStreamUsage) publish(ctx context.Context, err error) {
@@ -160,7 +180,8 @@ func (u *formalPluginStreamUsage) publish(ctx context.Context, err error) {
 					err = ack
 				}
 			}
-			if delivery.terminal && errors.Is(err, context.Canceled) {
+			// 原生 HTTP 的成功确认已在上面清除内部取消。消费者明确报告的取消仍是交付失败。
+			if !delivery.responsesHTTP && delivery.terminal && errors.Is(err, context.Canceled) {
 				err = nil
 			}
 			u.publishResult(ctx, err)
