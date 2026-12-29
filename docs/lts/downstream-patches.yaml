@@ -1985,6 +1985,40 @@ patches:
     state: required
     retire_when: Native HTTP streams preserve explicit failure token counts and attribution once after output, leave missing usage and bootstrap retries unchanged, and the listed regressions pass without this delta.
 
+  - id: codex-responses-nonterminal-event-boundary
+    reason: The Codex line translator added an empty line immediately after a complete JSON value. An event field following that data was lost, so an HTTP client could receive unnamed deltas or private metadata. Keep the fields together until the upstream blank line.
+    introduced_in: 9811446979cd23993ec448be1b369a5674cc5405
+    affected_upstream_range: Through v8.1.38 (41c5a7007). Reproduced on f5d4b53cb after the downstream Responses framing change.
+    files:
+      - internal/runtime/executor/codex_executor_stream.go
+      - internal/runtime/executor/codex_executor_sse_events_test.go
+      - sdk/api/handlers/openai/openai_responses_codex_sse_test.go
+    regression_tests:
+      - TestResponsesCodexNonterminalEventFields
+      - TestCodexResponsesStreamPreservesSSEBoundaries
+      - TestCodexResponsesTerminalFieldsAndUsage
+    upstream_issue_or_pr: downstream-only
+    state: required
+    retire_when: Codex HTTP streams retain the last event field and filter private events across line boundaries, dispatch public events without waiting for the next one, and pass the listed regressions without this delta.
+
+  - id: responses-selected-plugin-multiline-delivery
+    reason: Selected-account plugins inspected individual data lines for completion. When the type spanned lines and the producer stayed open, a successful HTTP delivery was recorded as a client cancellation. Read the full event and respect the HTTP write result, including actual cancellation.
+    introduced_in: b053f5ba5ad5294c9e0796c3641763df2428370a
+    affected_upstream_range: Through v8.1.38 (41c5a7007). Reproduced for response.completed on 767fe397f and for both response.completed and response.done on f5d4b53cb.
+    files:
+      - internal/pluginhost/adapters_executor_usage.go
+      - internal/pluginhost/adapters_executors.go
+      - internal/pluginhost/adapters_executors_usage_test.go
+      - internal/pluginhost/adapters_responses_delivery_test.go
+    regression_tests:
+      - TestSelectedResponsesMultilineDeliveryUsage
+      - TestExecutorAdapterExecuteStreamClientDisconnectBeforeTerminalChunkPublishesFailure
+      - TestExecutorAdapterExecuteStreamDeliveryErrorAfterTerminalChunkPublishesFailure
+      - TestExecutorAdapterExecuteStreamClientDisconnectAfterTerminalChunkPublishesSuccess
+    upstream_issue_or_pr: downstream-only
+    state: required
+    retire_when: The selected account records the original usage once, agrees with HTTP delivery for multiline completions, explicit failures, disconnections and write errors, and passes the listed regressions without this delta.
+
   - id: responses-stream-error-flat-compatibility
     reason: Existing clients consume top-level code and message in Responses error events. Preserve them additively while accepting nested details and exact sequence numbers.
     introduced_in: d59402803da4e46a2300a4947aba96cd153ab64e
