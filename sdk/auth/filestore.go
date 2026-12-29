@@ -329,6 +329,11 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 			if len(auths) == 0 {
 				return nil, nil
 			}
+			// 首次注册可能早于 watcher 的账号快照，不能在此期间放行策略外的模型。
+			policy, valid := cliproxyauth.ParseAccountModelPolicyMetadata(metadata)
+			if !valid {
+				return nil, fmt.Errorf("invalid model_policy: must be an object of allowlist/denylist with enabled flag and string model arrays")
+			}
 			disabled, _ := metadata["disabled"].(bool)
 			for index, auth := range auths {
 				if auth == nil {
@@ -347,6 +352,9 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 				auth.Attributes[cliproxyauth.AttributeSource] = path
 				auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourceFile
 				auth.Attributes[cliproxyauth.AttributePluginOwned] = "true"
+				if policy != nil {
+					cliproxyauth.SetModelPolicyAttribute(auth, policy)
+				}
 				cliproxyauth.InheritFileAuthKind(auth, metadata)
 				normalizePluginFileStoreAuthKind(auth)
 				if disabled {

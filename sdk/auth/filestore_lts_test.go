@@ -62,6 +62,49 @@ func TestFileTokenStoreListReturnsPluginParserErrors(t *testing.T) {
 	}
 }
 
+func TestFileTokenStorePluginModelPolicy(t *testing.T) {
+	dir := t.TempDir()
+	store := NewFileTokenStore()
+	store.SetBaseDir(dir)
+	RegisterPluginAuthParser(fileStoreMultiAuthParserFunc(func(context.Context, pluginapi.AuthParseRequest) ([]*cliproxyauth.Auth, bool, error) {
+		// 插件只返回凭据，文件级策略由 Core 处理，所有虚拟账号应保持一致。
+		return []*cliproxyauth.Auth{{ID: "a", Provider: "ollama-cloud"}, {ID: "b", Provider: "ollama-cloud"}}, true, nil
+	}))
+	t.Cleanup(func() { RegisterPluginAuthParser(nil) })
+	for _, tc := range []struct {
+		name, policy        string
+		invalid, restricted bool
+	}{
+		{"allowlist", `{"allowlist":{"enabled":true,"models":["allowed"]}}`, false, true},
+		{"denylist", `{"denylist":{"enabled":true,"models":["other"]}}`, false, true},
+		{"disabled", `{"allowlist":{"enabled":false,"models":["allowed"]}}`, false, false},
+		{"invalid", `{"allowlist":{"enabled":true,"models":[123]}}`, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(`{"type":"ollama-cloud","model_policy":` + tc.policy + `}`)
+			if err := os.WriteFile(filepath.Join(dir, "plugin.json"), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			auths, err := store.List(context.Background())
+			if tc.invalid {
+				if err == nil || !strings.Contains(err.Error(), "model_policy") || len(auths) != 0 {
+					t.Fatalf("invalid policy returned %d accounts, err = %v", len(auths), err)
+				}
+				return
+			}
+			if err != nil || len(auths) != 2 {
+				t.Fatalf("List() returned %d accounts, err = %v", len(auths), err)
+			}
+			for _, auth := range auths {
+				if !cliproxyauth.EvaluateModelPolicy(nil, auth, auth.Provider, "allowed").Allowed ||
+					cliproxyauth.EvaluateModelPolicy(nil, auth, auth.Provider, "other").Allowed == tc.restricted {
+					t.Fatalf("wrong policy for %s", auth.ID)
+				}
+			}
+		})
+	}
+}
+
 func TestFileTokenStorePluginAuthOwnsPrefix(t *testing.T) {
 	baseDir := t.TempDir()
 	path := filepath.Join(baseDir, "plugin.json")
