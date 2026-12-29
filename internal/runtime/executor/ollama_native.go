@@ -213,13 +213,15 @@ func (w compatRequest) ollamaFrame(frame []byte, reporter *helps.UsageReporter, 
 	if err := ollamaResponseError(payload, name); err != nil {
 		return false, err
 	}
-	if kind == "" || (name != "" && name != kind && name != "message") {
+	// Responses 交付层也认可这一种混合成功帧。保留原始事件头和正文类型。
+	status := root.Get("response.status").Str
+	mixedDone := w.format == tr.FormatOpenAIResponse && name == "response.completed" && kind == "response.done" && status == "completed"
+	if kind == "" || (name != "" && name != kind && name != "message" && !mixedDone) {
 		return false, ollamaBadResponse("inconsistent Ollama Cloud SSE event type")
 	}
 	if w.format == tr.FormatClaude {
 		return kind == "message_stop", send(frame)
 	}
-	status := root.Get("response.status").Str
 	terminal := kind == "response.completed" || kind == "response.incomplete" || kind == "response.done"
 	if status == "failed" || status == "cancelled" || kind == "response.cancelled" ||
 		(terminal && !root.Get("response").IsObject()) ||
@@ -235,14 +237,44 @@ func (w compatRequest) ollamaFrame(frame []byte, reporter *helps.UsageReporter, 
 	if err != nil || (terminal && w.patch.Finish() != nil) {
 		return false, ollamaBadResponse(helps.ApplyPatchUpstreamErrorMessage)
 	}
-	for _, ev := range events {
+	for i, ev := range events {
 		data := frame
-		if !bytes.Equal(ev, payload) {
-			data = common.SSEEventData(ojson.GetBytesNoCopy(ev, "type").Str, ev)
+		// 工具转换可以在原事件之前补发多帧，只有最后一帧继承上游的 id 等字段。
+		if i+1 < len(events) {
+			data = ollamaPatchFrame(nil, kind, ev)
+		} else if !bytes.Equal(ev, payload) {
+			data = ollamaPatchFrame(frame, kind, ev)
 		}
 		if err := send(helps.EnsureResponsesSSEUsageDetails(data)); err != nil {
 			return false, err
 		}
 	}
 	return terminal, nil
+}
+
+func ollamaPatchFrame(source []byte, sourceKind string, event []byte) []byte {
+	// 多个 data 字段合成的 JSON 可能保留物理换行。只折叠字符串外的换行，
+	// 让改写后的完整 JSON 落在同一条 data 行，补丁字符串中的转义换行保持不变。
+	if bytes.IndexByte(event, '\n') >= 0 {
+		event = bytes.ReplaceAll(event, []byte{'\n'}, []byte{' '})
+	}
+	kind := ojson.GetBytesNoCopy(event, "type").Str
+	if len(source) == 0 {
+		return common.SSEEventData(kind, event)
+	}
+	out := make([]byte, 0, len(event)+64)
+	for line := range bytes.SplitSeq(source, []byte{'\n'}) {
+		field, _, _ := bytes.Cut(line, []byte{':'})
+		if len(line) == 0 || bytes.Equal(field, []byte("data")) || (kind != sourceKind && bytes.Equal(field, []byte("event"))) {
+			continue
+		}
+		out = append(out, line...)
+		out = append(out, '\n')
+	}
+	if kind != sourceKind {
+		return common.AppendSSEEventBytes(out, kind, event, 2)
+	}
+	out = append(out, "data: "...)
+	out = append(out, event...)
+	return append(out, '\n', '\n')
 }

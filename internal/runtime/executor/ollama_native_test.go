@@ -14,6 +14,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -130,12 +131,15 @@ func TestOllamaPayloadProtocolAndProviderIsolation(t *testing.T) {
 
 func TestOllamaNativeExecutor(t *testing.T) {
 	const rReq = `{"model":"alias","input":"edit","tools":[{"type":"custom","name":"apply_patch"}],"reasoning":{"effort":"high"}}`
+	const plainReq = `{"model":"alias","input":"edit","reasoning":{"effort":"high"}}`
 	const mReq = `{"model":"alias","max_tokens":256,"messages":[{"role":"user","content":"read"}],"output_config":{"effort":"high"}}`
 	const call = `{"type":"function_call","name":"apply_patch","id":"fc1","call_id":"call1","arguments":"{\"input\":\"edit\"}"}`
 	const response = `{"id":"r1","model":"served","status":"completed","output":[` + call + `],"usage":{"input_tokens":9,"input_tokens_details":{"cached_tokens":4},"output_tokens":3,"total_tokens":12}}`
 	const tool = `{"id":"a","type":"tool_use","name":"read","input":{}}`
 	const message = `{"id":"m1","type":"message","model":"served","content":[` + tool + `],"usage":{"input_tokens":5,"cache_read_input_tokens":4,"output_tokens":3}}`
 	const responsesSSE = "event: response.output_item.done\r\ndata: " + `{"type":"response.output_item.done","output_index":0,"item":` + call + "}\r\n\r\nevent: response.completed\r\ndata: " + `{"type":"response.completed",` + "\r\ndata: " + `"response":` + response + "}\r\n\r\n"
+	mixed := strings.Replace(responsesSSE, `"type":"response.completed"`, `"type":"response.done"`, 1)
+	mixedEmpty := strings.Replace(mixed, `"output":[`+call+`]`, `"output":[]`, 1)
 	const messagesSSE = "event: message_start\ndata: " + `{"type":"message_start","message":{"model":"served","usage":{"input_tokens":5,"cache_read_input_tokens":4}}}` + "\n\n" +
 		"data: " + `{"type":"content_block_start","index":0,"content_block":` + tool + "}\n\n" +
 		"data: " + `{"type":"message_delta","usage":{"output_tokens":3}}` + "\n\n" +
@@ -157,6 +161,13 @@ func TestOllamaNativeExecutor(t *testing.T) {
 		{"invalid-done", tr.FormatOpenAIResponse, rReq, "/v1/responses", "data: " + `{"type":"response.done","response":{"status":"incomplete"}}` + "\n\n", "", true, true, 0},
 		{"error-message", tr.FormatClaude, mReq, "/v1/messages", "event: error\ndata: " + `{"type":"error","error":{"message":"private-arguments","status":429}}` + "\n\n", "", true, true, 0},
 		{"done", tr.FormatOpenAIResponse, rReq, "/v1/responses", strings.ReplaceAll(responsesSSE, "response.completed", "response.done"), "response.done", true, false, 12},
+		{"mixed", tr.FormatOpenAIResponse, plainReq, "/v1/responses", mixed, strings.ReplaceAll(mixed, "\r\n", "\n"), true, false, 12},
+		{"mixed-empty", tr.FormatOpenAIResponse, plainReq, "/v1/responses", mixedEmpty, strings.ReplaceAll(mixedEmpty, "\r\n", "\n"), true, false, 12},
+		{"mixed-error-header", tr.FormatOpenAIResponse, plainReq, "/v1/responses", strings.Replace(mixed, "event: response.completed", "event: response.failed", 1), "", true, true, 12},
+		{"mixed-failed", tr.FormatOpenAIResponse, plainReq, "/v1/responses", strings.Replace(mixed, `"status":"completed"`, `"status":"failed"`, 1), "", true, true, 12},
+		{"mixed-no-status", tr.FormatOpenAIResponse, plainReq, "/v1/responses", strings.Replace(mixed, `"status":"completed",`, "", 1), "", true, true, 12},
+		{"conflicting-header", tr.FormatOpenAIResponse, plainReq, "/v1/responses", strings.Replace(mixed, "event: response.completed", "event: response.incomplete", 1), "", true, true, 12},
+		{"conflicting-body", tr.FormatOpenAIResponse, plainReq, "/v1/responses", strings.Replace(mixed, `"type":"response.done"`, `"type":"response.in_progress"`, 1), "", true, true, 12},
 		{"malformed", tr.FormatOpenAIResponse, rReq, "/v1/responses", "data: {\n\n", "", true, true, 0},
 		{"unclosed", tr.FormatOpenAIResponse, rReq, "/v1/responses", "data: " + `{"type":"response.created"}` + "\n\n", "", true, true, 0},
 		{"invalid-patch", tr.FormatOpenAIResponse, rReq, "/v1/responses", strings.Replace(response, `{\"input\":\"edit\"}`, "{}", 1), "", false, true, 12},
@@ -229,6 +240,55 @@ func TestOllamaNativeExecutor(t *testing.T) {
 				if tools == nil || tools.ToolCallsRequested == nil || *tools.ToolCallsRequested != 1 || record.Detail.CacheReadTokens != 4 || record.ReasoningEffort != "high" || record.ResponseModel != "served" {
 					t.Errorf("usage tools=%+v cache=%d effort=%q served=%q", tools, record.Detail.CacheReadTokens, record.ReasoningEffort, record.ResponseModel)
 				}
+			}
+		})
+	}
+}
+
+func TestOllamaPatchSSEDelivery(t *testing.T) {
+	req := []byte(`{"tools":[{"type":"custom","name":"apply_patch"}]}`)
+	const call = `{"type":"function_call","name":"apply_patch","id":"fc1","call_id":"call1","arguments":"{\"input\":\"a\\nb\"}"}`
+	const done = `{"type":"response.done","response":{"status":"completed","output":[` + call + `],"usage":{"input_tokens":9,"output_tokens":3,"total_tokens":12}}}`
+	for _, tc := range []struct{ name, header, split string }{
+		{"single", "response.done", ""},
+		{"before-response", "response.done", `"response":`},
+		{"inside-usage", "response.done", `"usage":{`},
+		{"before-end", "response.done", `"total_tokens":12}`},
+		{"mixed", "response.completed", `"response":`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := done
+			if tc.split != "" {
+				body = strings.Replace(body, tc.split, tc.split+"\ndata: ", 1)
+			}
+			frame := []byte("event: " + tc.header + "\nid: 42\ndata: " + body + "\n\n")
+			w := compatRequest{format: tr.FormatOpenAIResponse, patch: helps.NewApplyPatchResponsesState(tr.FormatOpenAIResponse, req, req)}
+			var observed helps.StreamUsageBuffer
+			var terminals, ids int
+			terminal, err := w.ollamaFrame(frame, nil, &observed, nil, func(data []byte) error {
+				payload, ok := helps.ResponsesSSEData(data)
+				if !ok || !ojson.ValidBytes(payload) || !bytes.HasSuffix(data, []byte("\n\n")) {
+					t.Fatalf("unparseable SSE frame: %q", data)
+				}
+				ids += bytes.Count(data, []byte("id: 42\n"))
+				item := ojson.ParseBytes(payload)
+				kind := item.Get("type").Str
+				if kind == "response.done" {
+					terminals++
+					kind = tc.header
+					if !bytes.Contains(data, []byte("id: 42\n")) || item.Get("response.output.0.type").Str != "custom_tool_call" ||
+						item.Get("response.output.0.input").Str != "a\nb" || item.Get("response.usage.total_tokens").Int() != 12 {
+						t.Errorf("invalid converted terminal: %q", data)
+					}
+				}
+				if !bytes.Contains(data, []byte("event: "+kind+"\n")) {
+					t.Errorf("incorrect event for %q", data)
+				}
+				return nil
+			})
+			detail, _ := observed.Detail()
+			if err != nil || !terminal || terminals != 1 || ids != 1 || detail.TotalTokens != 12 {
+				t.Fatalf("terminal=%v count=%d ids=%d tokens=%d err=%v", terminal, terminals, ids, detail.TotalTokens, err)
 			}
 		})
 	}
